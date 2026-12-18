@@ -1,0 +1,139 @@
+\documentclass[12pt]{article}
+\usepackage{amsmath,amssymb}
+\usepackage[dvipsnames,svgnames]{xcolor}
+\usepackage{tikz}
+\usepackage{tikz-cd}
+\usepackage{pgfplots}
+\usepackage{circuitikz}
+\usepackage{forest}
+
+\usetikzlibrary{arrows.meta,positioning,calc}
+\pgfplotsset{compat=newest}
+
+\begin{document}
+
+\section*{TikZ Test Samples}
+
+Inline math check: $e^{i\pi} + 1 = 0$, and display math:
+\begin{equation*}
+  \int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}
+\end{equation*}
+
+\subsection*{1. Unit Circle (tikzpicture)}
+\begin{tikzpicture}[scale=2.3, >=Stealth]
+  % Axes
+  \draw[->, gray] (-1.3,0) -- (1.4,0) node[right] {$x$};
+  \draw[->, gray] (0,-1.3) -- (0,1.4) node[above] {$y$};
+
+  % Circle and angle sector
+  \draw[thick] (0,0) circle (1);
+  \coordinate (O) at (0,0);
+  \coordinate (P) at (58:1);
+  \coordinate (X) at ({cos(58)},0);
+
+  \fill[CornflowerBlue, fill opacity=0.22] (O) -- (0.3,0) arc (0:58:0.3) -- cycle;
+  \draw[CornflowerBlue, thick] (0.3,0) arc (0:58:0.3);
+  \node[CornflowerBlue] at (29:0.43) {$\theta$};
+
+  % Right triangle
+  \draw[dashed, MediumSeaGreen, thick] (P) -- (X)
+    node[pos=0.72, right=1pt, font=\small] {$\sin\theta$};
+  \draw[DarkOrange, thick] (O) -- (X)
+    node[midway, below] {$\cos\theta$};
+  \draw[very thick, CornflowerBlue] (O) -- (P)
+    node[midway, above left] {$1$};
+
+  % Right-angle marker and point
+  \draw ($(X)+(-0.08,0)$) -- ($(X)+(-0.08,0.08)$) -- ($(X)+(0,0.08)$);
+  \fill[IndianRed] (P) circle (0.04) node[above right] {$(\cos\theta,\sin\theta)$};
+\end{tikzpicture}
+
+\subsection*{2. Pipeline Flowchart (tikzpicture)}
+\begin{tikzpicture}[
+  node distance=1.1cm,
+  >=Stealth,
+  box/.style={
+    rectangle, rounded corners=4pt, thick,
+    minimum width=1.9cm, minimum height=0.9cm,
+    align=center, draw=#1, fill=#1,
+    fill opacity=0.18, draw opacity=1, text opacity=1
+  }
+]
+  \node[box=CornflowerBlue] (src) {Source\\(\texttt{.tex})};
+  \node[box=MediumSeaGreen, right=of src] (parse) {Parse\\Spans};
+  \node[box=DarkOrange, right=of parse] (tex) {Compile\\TeX};
+  \node[box=MediumPurple, right=of tex] (show) {Render\\Kitty};
+  \node[box=gray, below=0.9cm of tex] (cache) {Disk Cache};
+
+  \draw[->, thick] (src) -- (parse);
+  \draw[->, thick] (parse) -- (tex);
+  \draw[->, thick] (tex) -- (show);
+  \draw[<->, thick, dashed, gray] (tex) -- (cache);
+  \draw[->, thick, rounded corners=6pt, gray]
+    (cache.east) -| node[pos=0.25, below] {\scriptsize hit} (show.south);
+\end{tikzpicture}
+
+\subsection*{3. Commutative Diagram (tikzcd)}
+\begin{tikzcd}[row sep=large, column sep=large]
+  G \arrow[r, "\varphi"] \arrow[d, "\pi"'] & H \\
+  G / \ker\varphi \arrow[r, "\sim"'] & \operatorname{im}\varphi \arrow[u, hook]
+\end{tikzcd}
+
+\subsection*{4. Damped Oscillation (pgfplots)}
+\begin{tikzpicture}
+  \begin{axis}[
+    width=9cm, height=5cm,
+    axis lines=middle,
+    xlabel={$t$}, ylabel={$y(t)$},
+    xlabel style={anchor=west},
+    ylabel style={anchor=south},
+    xmin=-0.3, xmax=10.5,
+    ymin=-1.15, ymax=1.25,
+    grid=major,
+    grid style={dashed, gray, opacity=0.35},
+    samples=140,
+    domain=0:10,
+    legend pos=north east,
+    legend cell align=left,
+    legend style={draw=gray, fill=none, font=\small}
+  ]
+    \addplot[CornflowerBlue, very thick] {exp(-0.25*x)*sin(deg(2.5*x))};
+    \addlegendentry{$e^{-0.25t}\sin(2.5t)$}
+    \addplot[IndianRed, dashed, thick] {exp(-0.25*x)};
+    \addlegendentry{$\pm e^{-0.25t}$}
+    \addplot[IndianRed, dashed, thick, forget plot] {-exp(-0.25*x)};
+  \end{axis}
+\end{tikzpicture}
+
+\subsection*{5. RC Low-Pass Filter (circuitikz)}
+\begin{circuitikz}[american]
+  \draw
+    (0,0) node[left] {$V_{\text{in}}$} to[short, o-] (0.5,0)
+          to[R, l=$R$] (3,0)
+          to[short, -*] (3.5,0)
+          to[short, -o] (4.8,0) node[right] {$V_{\text{out}}$}
+    (3.5,0) to[C, l=$C$] (3.5,-2.2) node[ground] {};
+\end{circuitikz}
+
+\subsection*{6. Expression Tree (forest)}
+\begin{forest}
+  for tree={
+    circle, draw=CornflowerBlue, fill=CornflowerBlue,
+    fill opacity=0.18, draw opacity=1, text opacity=1, thick,
+    minimum size=2em, inner sep=1pt,
+    s sep=18pt, l sep=16pt,
+    edge={-{Stealth[scale=0.8]}, thick}
+  }
+  [{$+$}
+    [{$\times$}
+      [{$a$}]
+      [{$b$}]
+    ]
+    [{$-$}
+      [{$c$}]
+      [{$d$}]
+    ]
+  ]
+\end{forest}
+
+\end{document}

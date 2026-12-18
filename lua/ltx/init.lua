@@ -28,6 +28,18 @@ function M.setup(opts)
         end
       end,
     })
+    -- Also attach to any matching buffer already loaded before setup() ran
+    if display.env().placeholders then
+      local allowed = {} ---@type table<string, boolean>
+      for _, ft in ipairs(cfg.inline.filetypes) do
+        allowed[ft] = true
+      end
+      for _, b in ipairs(vim.api.nvim_list_bufs()) do
+        if vim.api.nvim_buf_is_loaded(b) and allowed[vim.bo[b].filetype] then
+          inline.enable(b)
+        end
+      end
+    end
   end
 
   if cfg.watch.auto_open then
@@ -121,9 +133,17 @@ function M.render_latex(expr, opts)
   render_and_preview("latex", expr, opts)
 end
 
----@param code string
+---@param source string
 ---@param opts? table
-function M.render_tikz(code, opts)
+function M.render_tikz(source, opts)
+  opts = opts or {}
+  local code = source
+  if opts.buf and not code:find("\\documentclass", 1, true) and not code:find("\\begin{document}", 1, true) then
+    local pre = scan.tex_preamble_for_buf(opts.buf)
+    if pre ~= "" then
+      code = pre .. "\n" .. code
+    end
+  end
   render_and_preview("tikz", code, opts)
 end
 
@@ -148,9 +168,16 @@ function M.preview_cursor(opts)
     M.preview_file(span.text, { title = span.title, pin = opts.pin, center = opts.center })
     return
   end
+  local src = span.text
+  if span.kind == "tikz" and not src:find("\\documentclass", 1, true) and not src:find("\\begin{document}", 1, true) then
+    local pre = scan.tex_preamble_for_buf(buf)
+    if pre ~= "" then
+      src = pre .. "\n" .. src
+    end
+  end
   render_and_preview(
     span.kind,
-    span.text,
+    src,
     vim.tbl_extend("force", opts, { display = span.display, title = span.title })
   )
 end
@@ -167,6 +194,12 @@ function M.preview_range(kind, line1, line2, opts)
     return
   end
   local chosen = kind or (scan.is_diagram(text) and "tikz" or "latex")
+  if chosen == "tikz" and not text:find("\\documentclass", 1, true) and not text:find("\\begin{document}", 1, true) then
+    local pre = scan.tex_preamble_for_buf(buf)
+    if pre ~= "" then
+      text = pre .. "\n" .. text
+    end
+  end
   render_and_preview(chosen, text, opts)
 end
 

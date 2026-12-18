@@ -11,6 +11,8 @@ M.ns = ns
 local PLACEHOLDER = vim.fn.nr2char(0x10EEEE)
 local CHUNK_SIZE = 4096
 local MAX_CACHED_IMAGES = 256
+local HAS_CONCEAL_LINES = vim.fn.has("nvim-0.11.4") == 1
+local INLINE_PRIORITY = 1000
 -- Keep image IDs in the upper half of the 14-bit per-process slot (0x2000..0x3FFF)
 -- so they never collide with snacks.image (which starts at 31 in 0x0000..0x1FFF).
 local IMG_SLOT_MIN = 0x2000
@@ -55,6 +57,9 @@ local diacritic_chars = setmetatable({}, {
 ---@field id integer
 ---@field px_w integer
 ---@field px_h integer
+---@field cols? integer
+---@field rows? integer
+---@field vplaced? boolean
 ---@field last_used integer
 ---@field placements table<integer, boolean>
 
@@ -78,6 +83,7 @@ local diacritic_chars = setmetatable({}, {
 ---@field close fun(self: LtxPlacement)
 ---@field hide fun(self: LtxPlacement)
 ---@field show fun(self: LtxPlacement)
+---@field reposition fun(self: LtxPlacement, new_opts: table)
 
 local cached_env = nil ---@type LtxTermEnv?
 local cached_size = nil ---@type LtxTermSize?
@@ -215,6 +221,21 @@ ensure_autocmds = function()
     pattern = "termguicolors",
     callback = function()
       cached_env = nil
+    end,
+  })
+  vim.api.nvim_create_autocmd("ColorScheme", {
+    group = group,
+    callback = function()
+      for _, img in pairs(images) do
+        if img.vplaced and next(img.placements) then
+          vim.api.nvim_set_hl(0, "LtxImage" .. img.id, {
+            fg = img.id,
+            sp = 1,
+            bg = "NONE",
+            nocombine = true,
+          })
+        end
+      end
     end,
   })
   vim.api.nvim_create_autocmd({ "BufWipeout", "BufDelete" }, {
@@ -398,8 +419,9 @@ end
 ---@param max_cols integer
 ---@param max_rows integer
 ---@param pixel_scale? number
+---@param fit_inline_row? boolean
 ---@return integer cols, integer rows
-function M.fit_cells(px_w, px_h, max_cols, max_rows, pixel_scale)
+function M.fit_cells(px_w, px_h, max_cols, max_rows, pixel_scale, fit_inline_row)
   local sz = M.term_size()
   local cw = math.max(1, sz.cell_width)
   local ch = math.max(1, sz.cell_height)
@@ -408,6 +430,14 @@ function M.fit_cells(px_w, px_h, max_cols, max_rows, pixel_scale)
   local th = px_h * s
   local cap_cols = math.max(1, math.min(MAX_GRID, max_cols))
   local cap_rows = math.max(1, math.min(MAX_GRID, max_rows))
+
+  -- Keep slightly-tall single-line inline math (e.g. superscripts) on one row
+  if fit_inline_row and th > ch and th <= ch * 1.45 then
+    local ratio = ch / th
+    tw = tw * ratio
+    th = ch
+  end
+
   local max_px_w = cap_cols * cw
   local max_px_h = cap_rows * ch
 
@@ -480,30 +510,35 @@ local function evict_if_needed()
 end
 
 ---@param path string
+---@param st uv.fs_stat.result
+---@param px_w integer
+---@param px_h integer
+---@param vcols? integer
+---@param vrows? integer
 ---@return LtxCachedImage?, string?
-local function transmit(path)
-  local st = uv.fs_stat(path)
-  if not st or st.type ~= "file" then
-    return nil, "file not found: " .. path
-  end
+local function transmit(path, st, px_w, px_h, vcols, vrows)
   local mtime_s = (st.mtime and st.mtime.sec) or 0
   local mtime_ns = (st.mtime and st.mtime.nsec) or 0
-  local key = ("%s:%d:%d:%d"):format(path, mtime_s, mtime_ns, st.size or 0)
+  -- Key virtual-placeholder images by (cols, rows) so each image ID has at most
+  -- one virtual placement (Neovim omits `sp` without underline=true, so Kitty
+  -- disambiguates by image ID alone rather than placement ID).
+  local size_tag = (vcols and vrows) and (":%dx%d"):format(vcols, vrows) or ""
+  local key = ("%s:%d:%d:%d%s"):format(path, mtime_s, mtime_ns, st.size or 0, size_tag)
   local existing = images[key]
   if existing then
     use_seq = use_seq + 1
     existing.last_used = use_seq
+    if vcols and vrows and not existing.vplaced then
+      kitty_cmd({ a = "p", U = 1, i = existing.id, p = 1, C = 1, c = vcols, r = vrows, q = 2 })
+      existing.vplaced = true
+    end
     return existing, nil
-  end
-
-  local px_w, px_h, derr = M.png_dim(path)
-  if not px_w or not px_h then
-    return nil, derr
   end
 
   evict_if_needed()
   local id = alloc_img_id()
   local e = M.env()
+  local vplaced = false
 
   if e.remote then
     local fd, oerr = io.open(path, "rb")
@@ -525,6 +560,17 @@ local function transmit(path)
         kitty_cmd({ q = 2, m = more }, chunk)
       end
     end
+    if vcols and vrows then
+      kitty_cmd({ a = "p", U = 1, i = id, p = 1, C = 1, c = vcols, r = vrows, q = 2 })
+      vplaced = true
+    end
+  elseif vcols and vrows then
+    -- Single-command transmit + create virtual placement for local files
+    kitty_cmd(
+      { a = "T", U = 1, C = 1, t = "f", f = 100, i = id, p = 1, c = vcols, r = vrows, q = 2 },
+      vim.base64.encode(path)
+    )
+    vplaced = true
   else
     kitty_cmd({ a = "t", t = "f", f = 100, i = id, q = 2 }, vim.base64.encode(path))
   end
@@ -536,11 +582,29 @@ local function transmit(path)
     id = id,
     px_w = px_w,
     px_h = px_h,
+    cols = vcols,
+    rows = vrows,
+    vplaced = vplaced,
     last_used = use_seq,
     placements = {},
   }
   images[key] = entry
   return entry, nil
+end
+
+---@param buf integer
+---@return boolean
+local function buf_can_conceal(buf)
+  local wins = vim.fn.win_findbuf(buf)
+  if #wins == 0 then
+    return false
+  end
+  for _, win in ipairs(wins) do
+    if vim.api.nvim_win_is_valid(win) and (vim.wo[win].conceallevel or 0) < 2 then
+      return false
+    end
+  end
+  return true
 end
 
 ---@param p LtxPlacement
@@ -598,16 +662,20 @@ local function render_extmarks(p)
   local start_row = math.max(1, math.min(end_row, p.opts.start_row or end_row))
   local start_col = math.max(0, p.opts.start_col or 0)
   local end_col = math.max(0, p.opts.end_col or 0)
-  local conceal = p.opts.conceal and "" or nil
+  local can_conceal = (p.opts.conceal == true) and buf_can_conceal(p.buf)
+  local indent = (p.opts.indent and p.opts.indent > 0) and string.rep(" ", p.opts.indent) or ""
 
-  if p.rows == 1 and start_row == end_row and p.opts.inline_single then
+  -- 1. Single-line inline math: replace span in-place only when conceal actually hides it
+  if p.rows == 1 and start_row == end_row and p.opts.inline_single and can_conceal then
     local eid = vim.api.nvim_buf_set_extmark(p.buf, ns, start_row - 1, start_col, {
       end_row = end_row - 1,
       end_col = end_col,
-      conceal = conceal,
+      conceal = "",
       virt_text = { { p.grid[1], p.hl } },
       virt_text_pos = "inline",
-      virt_text_hide = true,
+      virt_text_hide = false,
+      hl_mode = "replace",
+      priority = INLINE_PRIORITY,
       undo_restore = false,
       strict = false,
     })
@@ -615,8 +683,51 @@ local function render_extmarks(p)
     return
   end
 
+  -- 2. Standalone display math / TikZ block: replace row 1 inline and conceal remaining lines
+  if p.opts.standalone and can_conceal and (start_row == end_row or HAS_CONCEAL_LINES) then
+    local first_line = vim.api.nvim_buf_get_lines(p.buf, start_row - 1, start_row, false)[1] or ""
+    local first_end = (start_row == end_row) and math.min(#first_line, end_col) or #first_line
+    local tail_virt = nil ---@type table[]?
+    if #p.grid > 1 then
+      tail_virt = {}
+      for r = 2, #p.grid do
+        if indent ~= "" then
+          tail_virt[#tail_virt + 1] = { { indent }, { p.grid[r], p.hl } }
+        else
+          tail_virt[#tail_virt + 1] = { { p.grid[r], p.hl } }
+        end
+      end
+    end
+    local eid1 = vim.api.nvim_buf_set_extmark(p.buf, ns, start_row - 1, start_col, {
+      end_row = start_row - 1,
+      end_col = first_end,
+      conceal = "",
+      virt_text = { { p.grid[1], p.hl } },
+      virt_text_pos = "inline",
+      virt_text_hide = false,
+      hl_mode = "replace",
+      virt_lines = tail_virt,
+      priority = INLINE_PRIORITY,
+      undo_restore = false,
+      strict = false,
+    })
+    p.eids[#p.eids + 1] = eid1
+
+    if end_row > start_row then
+      local eid2 = vim.api.nvim_buf_set_extmark(p.buf, ns, start_row, 0, {
+        end_row = end_row - 1,
+        conceal_lines = "",
+        priority = INLINE_PRIORITY,
+        undo_restore = false,
+        strict = false,
+      })
+      p.eids[#p.eids + 1] = eid2
+    end
+    return
+  end
+
+  -- 3. Non-concealed fallback: render below in virtual lines so source text is never chopped
   local virt_lines = {} ---@type table[]
-  local indent = p.opts.indent and string.rep(" ", p.opts.indent) or ""
   for _, row_text in ipairs(p.grid) do
     if indent ~= "" then
       virt_lines[#virt_lines + 1] = { { indent }, { row_text, p.hl } }
@@ -628,6 +739,7 @@ local function render_extmarks(p)
   local eid = vim.api.nvim_buf_set_extmark(p.buf, ns, end_row - 1, 0, {
     virt_lines = virt_lines,
     virt_text_hide = false,
+    priority = INLINE_PRIORITY,
     undo_restore = false,
     strict = false,
   })
@@ -676,9 +788,17 @@ function M.place(buf, path, opts)
     return nil, "invalid buffer"
   end
 
-  local img, err = transmit(path)
-  if not img then
-    return nil, err
+  local st = uv.fs_stat(path)
+  if not st or st.type ~= "file" then
+    return nil, "file not found: " .. path
+  end
+  local px_w, px_h = opts.px_w, opts.px_h
+  if not px_w or not px_h then
+    local derr
+    px_w, px_h, derr = M.png_dim(path)
+    if not px_w or not px_h then
+      return nil, derr
+    end
   end
 
   local max_cols = opts.max_cols or math.max(10, vim.o.columns - 4)
@@ -688,7 +808,12 @@ function M.place(buf, path, opts)
     cols = math.max(1, math.min(MAX_GRID, opts.cols))
     rows = math.max(1, math.min(MAX_GRID, opts.rows))
   else
-    cols, rows = M.fit_cells(img.px_w, img.px_h, max_cols, max_rows, opts.pixel_scale or 1.0)
+    cols, rows = M.fit_cells(px_w, px_h, max_cols, max_rows, opts.pixel_scale or 1.0, opts.fit_inline_row == true)
+  end
+
+  local img, err = transmit(path, st, px_w, px_h, e.placeholders and cols or nil, e.placeholders and rows or nil)
+  if not img then
+    return nil, err
   end
 
   next_pid = next_pid + 1
@@ -696,17 +821,18 @@ function M.place(buf, path, opts)
     next_pid = 1
   end
   local pid = next_pid
-  local hl = "LtxImage" .. pid
+  local hl = "LtxImage" .. img.id
   local grid = {} ---@type string[]
 
   if e.placeholders then
-    vim.api.nvim_set_hl(0, hl, {
-      fg = img.id,
-      sp = pid,
-      bg = "NONE",
-      nocombine = true,
-    })
-    kitty_cmd({ a = "p", U = 1, i = img.id, p = pid, C = 1, c = cols, r = rows, q = 2 })
+    if not next(img.placements) then
+      vim.api.nvim_set_hl(0, hl, {
+        fg = img.id,
+        sp = 1,
+        bg = "NONE",
+        nocombine = true,
+      })
+    end
     grid = M.build_grid(cols, rows)
   end
 
@@ -726,13 +852,14 @@ function M.place(buf, path, opts)
     hl = hl,
     mode = mode,
     eids = {},
-    hidden = false,
+    hidden = opts.hidden == true,
     closed = false,
     opts = opts,
     grid = grid,
     close = function() end,
     hide = function() end,
     show = function() end,
+    reposition = function() end,
   }
 
   function p:close()
@@ -741,10 +868,19 @@ function M.place(buf, path, opts)
     end
     self.closed = true
     clear_extmarks(self)
-    kitty_cmd({ a = "d", d = "i", i = self.img_id, p = self.id, q = 2 })
     local cached = images[self.img_key]
     if cached then
       cached.placements[self.id] = nil
+      if not next(cached.placements) then
+        if cached.vplaced then
+          kitty_cmd({ a = "d", d = "i", i = self.img_id, p = 1, q = 2 })
+          cached.vplaced = false
+        else
+          kitty_cmd({ a = "d", d = "i", i = self.img_id, p = self.id, q = 2 })
+        end
+      end
+    else
+      kitty_cmd({ a = "d", d = "i", i = self.img_id, p = e.placeholders and 1 or self.id, q = 2 })
     end
     if buf_placements[self.buf] then
       buf_placements[self.buf][self.id] = nil
@@ -768,6 +904,16 @@ function M.place(buf, path, opts)
     end
     self.hidden = false
     if M.env().placeholders then
+      render_extmarks(self)
+    end
+  end
+
+  function p:reposition(new_opts)
+    if self.closed then
+      return
+    end
+    self.opts = vim.tbl_extend("force", self.opts, new_opts or {})
+    if not self.hidden and M.env().placeholders then
       render_extmarks(self)
     end
   end

@@ -45,15 +45,67 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import tty
 import unicodedata
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Sequence
+from typing import TYPE_CHECKING
 
-from PIL import Image, ImageDraw
+if TYPE_CHECKING:
+    from concurrent.futures import ThreadPoolExecutor
+    from typing import Callable, Sequence
+    from PIL import Image as _PILImage
+
+Image = None  # type: ignore[assignment]
+ImageDraw = None  # type: ignore[assignment]
+_PIL_LOCK = threading.Lock()
+
+
+def _new_pool(max_workers: int, prefix: str = "ltx") -> "ThreadPoolExecutor":
+    from concurrent.futures import ThreadPoolExecutor
+    return ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=prefix)
+
+
+def _pil() -> tuple[object, object]:
+    """Lazily import Pillow so cache-hit and metadata paths skip import cost."""
+    global Image, ImageDraw
+    if Image is None or ImageDraw is None:
+        with _PIL_LOCK:
+            if Image is None or ImageDraw is None:
+                from PIL import Image as _Img, ImageDraw as _ImgDraw
+                Image = _Img  # type: ignore[assignment]
+                ImageDraw = _ImgDraw  # type: ignore[assignment]
+    return Image, ImageDraw
+
+
+def _png_size_bytes(data: bytes) -> tuple[int, int] | None:
+    if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        w, h = struct.unpack(">II", data[16:24])
+        if w > 0 and h > 0:
+            return w, h
+    return None
+
+
+def _png_size_file(path: Path) -> tuple[int, int] | None:
+    try:
+        with open(path, "rb") as f:
+            hdr = f.read(24)
+        return _png_size_bytes(hdr)
+    except OSError:
+        return None
+
+
+def _compile_workers(task_count: int = 8) -> int:
+    env_val = os.environ.get("LTX_WORKERS", "").strip()
+    if env_val.isdigit() and int(env_val) > 0:
+        cap = int(env_val)
+    else:
+        cap = min(8, os.cpu_count() or 1)
+    return max(1, min(cap, max(1, task_count)))
 
 VERSION = 2
 HOME = Path.home()
@@ -61,6 +113,7 @@ THEME_DIR = HOME / ".config" / "theme"
 USER_PREAMBLE = HOME / ".config" / "ltx" / "preamble.tex"
 CACHE_DIR = HOME / ".cache" / "ltx"
 IMG_CACHE_DIR = CACHE_DIR / "img"
+PDF_CACHE_DIR = CACHE_DIR / "pdf"
 FMT_DIR = CACHE_DIR / "fmt"
 RENDER_DIR = CACHE_DIR / "renders"
 HISTORY_FILE = CACHE_DIR / "history"
@@ -188,7 +241,39 @@ UNSAFE_TEX_RE = re.compile(
 # Theme & terminal helpers
 # ---------------------------------------------------------------------------
 
+_THEME_CACHE_LOCK = threading.Lock()
+_THEME_CACHE_SIG: tuple[object, ...] | None = None
+_THEME_CACHE_VAL: dict[str, str] | None = None
+
+
+def _stat_sig(path: Path) -> tuple[int, int] | None:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def load_theme() -> dict[str, str]:
+    global _THEME_CACHE_SIG, _THEME_CACHE_VAL
+    cur_file = THEME_DIR / "current"
+    cur_sig = _stat_sig(cur_file)
+    if cur_sig is None:
+        return {
+            "FG": DEFAULT_FG,
+            "BG": DEFAULT_BG,
+            "ACCENT": DEFAULT_ACCENT,
+            "FG_DARK": DEFAULT_FG_DARK,
+            "BG_SELECTED": DEFAULT_BORDER,
+        }
+    with _THEME_CACHE_LOCK:
+        cached_sig = _THEME_CACHE_SIG
+        cached_val = _THEME_CACHE_VAL
+    if cached_sig is not None and cached_val is not None and cached_sig[0] == cur_sig:
+        conf_path = cached_sig[1]
+        if isinstance(conf_path, Path) and _stat_sig(conf_path) == cached_sig[2]:
+            return dict(cached_val)
+
     pal = {
         "FG": DEFAULT_FG,
         "BG": DEFAULT_BG,
@@ -196,17 +281,23 @@ def load_theme() -> dict[str, str]:
         "FG_DARK": DEFAULT_FG_DARK,
         "BG_SELECTED": DEFAULT_BORDER,
     }
-    cur_file = THEME_DIR / "current"
-    if not cur_file.is_file():
+    try:
+        slug = cur_file.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
         return pal
-    slug = cur_file.read_text(encoding="utf-8", errors="ignore").strip()
     conf = THEME_DIR / "themes" / f"{slug}.conf"
-    if not conf.is_file():
-        return pal
-    for line in conf.read_text(encoding="utf-8", errors="ignore").splitlines():
-        m = re.match(r'^([A-Z0-9_]+)="(#[0-9a-fA-F]{6})"', line.strip())
-        if m and m.group(1) in pal:
-            pal[m.group(1)] = m.group(2)
+    conf_sig = _stat_sig(conf)
+    if conf_sig is not None:
+        try:
+            for line in conf.read_text(encoding="utf-8", errors="ignore").splitlines():
+                m = re.match(r'^([A-Z0-9_]+)="(#[0-9a-fA-F]{6})"', line.strip())
+                if m and m.group(1) in pal:
+                    pal[m.group(1)] = m.group(2)
+        except OSError:
+            return pal
+    with _THEME_CACHE_LOCK:
+        _THEME_CACHE_SIG = (cur_sig, conf, conf_sig)
+        _THEME_CACHE_VAL = dict(pal)
     return pal
 
 
@@ -710,6 +801,36 @@ def _needs_rich_engine(expr: str, is_env: bool) -> bool:
     return bool(RICH_TEX_RE.search(expr))
 
 
+_FMT_LOCKS_GUARD = threading.Lock()
+_FMT_LOCKS: dict[str, threading.Lock] = {}
+_ADDON_FMT_PKGS = frozenset({"pgfplots", "circuitikz", "forest"})
+_ADDON_FMT_INFLIGHT: set[str] = set()
+_ADDON_FMT_FAILED: set[str] = set()
+_ADDON_FMT_GUARD = threading.Lock()
+_INFLIGHT_TIKZ_GUARD = threading.Lock()
+_INFLIGHT_TIKZ: dict[str, threading.Lock] = {}
+_INFLIGHT_PDF_GUARD = threading.Lock()
+_INFLIGHT_PDF: dict[str, threading.Lock] = {}
+_RECORD_LOCK = threading.Lock()
+
+
+def _named_lock(table: dict[str, threading.Lock], guard: threading.Lock, name: str) -> threading.Lock:
+    with guard:
+        lk = table.get(name)
+        if lk is None:
+            if len(table) > 512:
+                for k in list(table):
+                    if not table[k].locked():
+                        del table[k]
+            lk = threading.Lock()
+            table[name] = lk
+        return lk
+
+
+def _atomic_tmp(directory: Path, stem: str, ext: str) -> Path:
+    return directory / f".{stem}.{os.getpid()}.{threading.get_ident()}.{ext}"
+
+
 def _ensure_format(preamble: str, preamble_hash: str, rebuild: bool = False) -> Path | None:
     """Build or reuse a precompiled LaTeX .fmt file for fast batch compilation."""
     FMT_DIR.mkdir(parents=True, exist_ok=True)
@@ -718,8 +839,9 @@ def _ensure_format(preamble: str, preamble_hash: str, rebuild: bool = False) -> 
     if fmt_path.is_file() and not rebuild:
         return fmt_path
 
+    tlock = _named_lock(_FMT_LOCKS, _FMT_LOCKS_GUARD, fmt_name)
     lock_path = FMT_DIR / f"{fmt_name}.lock"
-    with open(lock_path, "w") as lf:
+    with tlock, open(lock_path, "w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
         if fmt_path.is_file() and not rebuild:
             return fmt_path
@@ -748,36 +870,41 @@ def _ensure_format(preamble: str, preamble_hash: str, rebuild: bool = False) -> 
                 return None
             built = tp / f"{fmt_name}.fmt"
             if res.returncode == 0 and built.is_file():
-                tmp_dst = FMT_DIR / f".{fmt_name}.{os.getpid()}.fmt"
+                tmp_dst = _atomic_tmp(FMT_DIR, fmt_name, "fmt")
                 shutil.copy2(built, tmp_dst)
                 os.replace(tmp_dst, fmt_path)
                 return fmt_path
     return None
 
 
-def _ensure_rich_format(rebuild: bool = False) -> Path | None:
+def _ensure_rich_format(rebuild: bool = False, addon_pkg: str | None = None) -> Path | None:
     """Build or reuse a precompiled pdflatex .fmt file for fast TikZ/rich compilation."""
     if not shutil.which("pdflatex"):
         return None
+    if addon_pkg is not None and addon_pkg not in _ADDON_FMT_PKGS:
+        return None
     FMT_DIR.mkdir(parents=True, exist_ok=True)
-    fmt_name = f"ltxrich-v{RICH_VERSION}"
+    fmt_name = f"ltxrich-v{RICH_VERSION}-{addon_pkg}" if addon_pkg else f"ltxrich-v{RICH_VERSION}"
     fmt_path = FMT_DIR / f"{fmt_name}.fmt"
     if fmt_path.is_file() and not rebuild:
         return fmt_path
 
+    tlock = _named_lock(_FMT_LOCKS, _FMT_LOCKS_GUARD, fmt_name)
     lock_path = FMT_DIR / f"{fmt_name}.lock"
-    with open(lock_path, "w") as lf:
+    with tlock, open(lock_path, "w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
         if fmt_path.is_file() and not rebuild:
             return fmt_path
         with tempfile.TemporaryDirectory(prefix="ltxrichfmt-") as td:
             tp = Path(td)
             libs = ",".join(DEFAULT_TIKZ_LIBS)
+            extra = f"\\usepackage{{{addon_pkg}}}\n" if addon_pkg else ""
             src = (
                 "\\documentclass[border=4pt,12pt]{standalone}\n"
                 "\\usepackage[dvipsnames,svgnames]{xcolor}\n"
                 f"\\usepackage{{{BASE_PACKAGES},cancel,tikz,tikz-cd}}\n"
                 f"\\usetikzlibrary{{{libs}}}\n"
+                f"{extra}"
                 "\\dump\n"
             )
             (tp / "fmt.tex").write_text(src, encoding="utf-8")
@@ -788,17 +915,42 @@ def _ensure_rich_format(rebuild: bool = False) -> Path | None:
                     env=_safe_tex_env(),
                     capture_output=True,
                     text=True,
-                    timeout=45,
+                    timeout=60,
                 )
             except (OSError, subprocess.TimeoutExpired):
                 return None
             built = tp / f"{fmt_name}.fmt"
             if res.returncode == 0 and built.is_file():
-                tmp_dst = FMT_DIR / f".{fmt_name}.{os.getpid()}.fmt"
+                tmp_dst = _atomic_tmp(FMT_DIR, fmt_name, "fmt")
                 shutil.copy2(built, tmp_dst)
                 os.replace(tmp_dst, fmt_path)
                 return fmt_path
     return None
+
+
+def _schedule_addon_fmt_build(pkg: str) -> None:
+    """Warm a single-package rich .fmt on a daemon thread without blocking the current compile."""
+    if pkg not in _ADDON_FMT_PKGS:
+        return
+    fmt_path = FMT_DIR / f"ltxrich-v{RICH_VERSION}-{pkg}.fmt"
+    if fmt_path.is_file():
+        return
+    with _ADDON_FMT_GUARD:
+        if pkg in _ADDON_FMT_INFLIGHT or pkg in _ADDON_FMT_FAILED:
+            return
+        _ADDON_FMT_INFLIGHT.add(pkg)
+
+    def _worker() -> None:
+        built = None
+        try:
+            built = _ensure_rich_format(rebuild=False, addon_pkg=pkg)
+        finally:
+            with _ADDON_FMT_GUARD:
+                _ADDON_FMT_INFLIGHT.discard(pkg)
+                if built is None:
+                    _ADDON_FMT_FAILED.add(pkg)
+
+    threading.Thread(target=_worker, name=f"ltx-fmt-{pkg}", daemon=True).start()
 
 
 def _wrap_preview(spec: RenderSpec) -> str:
@@ -810,15 +962,15 @@ def _wrap_preview(spec: RenderSpec) -> str:
     return f"\\begin{{preview}}${expr}$\\end{{preview}}"
 
 
-def _save_cache_entry(key: str, im: Image.Image, depth: int, height: int, has_baseline: bool) -> RenderedGlyph:
+def _save_cache_entry(key: str, im: "_PILImage.Image", depth: int, height: int, has_baseline: bool) -> RenderedGlyph:
     IMG_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     png_path = IMG_CACHE_DIR / f"{key}.png"
     meta_path = IMG_CACHE_DIR / f"{key}.json"
-    tmp_png = IMG_CACHE_DIR / f".{key}.{os.getpid()}.png"
-    tmp_meta = IMG_CACHE_DIR / f".{key}.{os.getpid()}.json"
-    im.save(tmp_png, format="PNG", optimize=False)
+    tmp_png = _atomic_tmp(IMG_CACHE_DIR, key, "png")
+    tmp_meta = _atomic_tmp(IMG_CACHE_DIR, key, "json")
+    im.save(tmp_png, format="PNG", compress_level=1, optimize=False)
     meta = {"w": im.width, "h": im.height, "depth": depth, "height": height, "has_baseline": has_baseline}
-    tmp_meta.write_text(json.dumps(meta), encoding="utf-8")
+    tmp_meta.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
     os.replace(tmp_png, png_path)
     os.replace(tmp_meta, meta_path)
     return RenderedGlyph(png_path=png_path, **meta)
@@ -972,6 +1124,47 @@ def _pdf_to_svg(pdf_path: Path, svg_path: Path, cwd: str) -> str | None:
     return "SVG export requires pdftocairo or dvisvgm"
 
 
+_USEPKG_LINE_RE = re.compile(r"^\\usepackage(?:\[[^\]]*\])?\{([^{}]+)\}$")
+
+
+def _select_rich_fmt(
+    preamble_lines: str,
+    base_fmt: Path | None,
+    *,
+    warm_addon: bool = False,
+) -> tuple[Path | None, str]:
+    """Use an existing single-package addon .fmt when preamble loads one supported heavy package."""
+    lines = preamble_lines.splitlines()
+    found_addons: list[str] = []
+    for ln in lines:
+        st = ln.strip()
+        m = _USEPKG_LINE_RE.match(st)
+        if not m or "[" in st:
+            continue
+        pkgs = [p.strip() for p in m.group(1).split(",") if p.strip()]
+        for p in pkgs:
+            if p in _ADDON_FMT_PKGS and p not in found_addons:
+                found_addons.append(p)
+    if len(found_addons) == 1:
+        pkg = found_addons[0]
+        addon_path = FMT_DIR / f"ltxrich-v{RICH_VERSION}-{pkg}.fmt"
+        if addon_path.is_file():
+            kept: list[str] = []
+            for ln in lines:
+                st = ln.strip()
+                m = _USEPKG_LINE_RE.match(st)
+                if m and "[" not in st:
+                    pkgs = [p.strip() for p in m.group(1).split(",") if p.strip() and p.strip() != pkg]
+                    if pkgs:
+                        kept.append(f"\\usepackage{{{','.join(pkgs)}}}")
+                    continue
+                kept.append(ln)
+            return addon_path, "\n".join(kept)
+        if warm_addon:
+            _schedule_addon_fmt_build(pkg)
+    return base_fmt, preamble_lines
+
+
 def _compile_rich_pdf(
     body: str,
     preamble_lines: str,
@@ -984,8 +1177,15 @@ def _compile_rich_pdf(
     map_white: bool = False,
     page_bg: str | None = None,
     timeout: int = 30,
+    compress_pdf: bool = False,
+    warm_addon_fmt: bool = False,
+    _fallback_preamble: str | None = None,
 ) -> tuple[Path | None, str]:
     """Compile a standalone rich/TikZ document to doc.pdf inside td."""
+    orig_preamble = _fallback_preamble if _fallback_preamble is not None else preamble_lines
+    if fmt_path is not None and _fallback_preamble is None:
+        fmt_path, preamble_lines = _select_rich_fmt(preamble_lines, fmt_path, warm_addon=warm_addon_fmt)
+
     tp = Path(td)
     fg = fg_hex.lstrip("#").upper()
     pal = theme or {}
@@ -1006,6 +1206,7 @@ def _compile_rich_pdf(
         colors += f"\\definecolor{{ltxpagebg}}{{HTML}}{{{pbg}}}\n"
 
     border_str = f"{max(0.0, border):g}pt"
+    compress_line = "" if compress_pdf else "\\pdfcompresslevel=0\\pdfobjcompresslevel=0\n"
     if fmt_path is not None:
         header = (f"\\standaloneconfig{{border={border_str}}}\n" if abs(border - 4.0) > 1e-6 else "")
         cmd = ["pdflatex", "-no-shell-escape", f"-fmt={fmt_path}", "-interaction=nonstopmode", "-halt-on-error", "doc.tex"]
@@ -1029,7 +1230,7 @@ def _compile_rich_pdf(
             doc_setup += "\\colorlet{white}{ltxbg}\n"
 
     pre = (preamble_lines.rstrip() + "\n") if preamble_lines.strip() else ""
-    prefix = f"{header}{pre}{colors}\\begin{{document}}\n{doc_setup}"
+    prefix = f"{header}{compress_line}{pre}{colors}\\begin{{document}}\n{doc_setup}"
     body_offset = prefix.count("\n")
     src = f"{prefix}{body}\n\\end{{document}}\n"
     (tp / "doc.tex").write_text(src, encoding="utf-8")
@@ -1047,8 +1248,10 @@ def _compile_rich_pdf(
         except OSError:
             pass
         return _compile_rich_pdf(
-            body, preamble_lines, fg_hex, border, None, td,
-            theme=theme, adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg, timeout=timeout,
+            body, orig_preamble, fg_hex, border, None, td,
+            theme=theme, adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
+            timeout=timeout, compress_pdf=compress_pdf, warm_addon_fmt=False,
+            _fallback_preamble=orig_preamble,
         )
 
     if r1.returncode == 0 and ("Rerun to get" in r1.stdout or "Please rerun" in r1.stdout):
@@ -1067,6 +1270,8 @@ def _compile_rich_single(
     spec: RenderSpec,
     preamble: str,
     fmt_path: Path | None = None,
+    *,
+    warm_addon_fmt: bool = False,
 ) -> tuple[RenderedGlyph | None, str]:
     """Compile a single rich equation (TikZ, tikz-cd, cancel, xcolor) via pdflatex + gs."""
     key = _spec_key(spec)
@@ -1092,9 +1297,14 @@ def _compile_rich_single(
         extra_pre_parts.append(preamble.strip())
     full_preamble = "\n".join(extra_pre_parts)
 
+    adapt_dark = not is_dark_hex(spec.fg)
     with tempfile.TemporaryDirectory(prefix="ltx-rich-") as td:
         tp = Path(td)
-        pdf, err = _compile_rich_pdf(body, full_preamble, spec.fg, 3.0, fmt_path, td, timeout=25)
+        pdf, err = _compile_rich_pdf(
+            body, full_preamble, spec.fg, 3.0, fmt_path, td,
+            adapt_dark=adapt_dark, map_white=adapt_dark,
+            timeout=25, compress_pdf=False, warm_addon_fmt=warm_addon_fmt,
+        )
         if pdf is None:
             return None, err
 
@@ -1103,7 +1313,8 @@ def _compile_rich_single(
         if rerr is not None:
             return None, rerr
 
-        with Image.open(png) as raw_im:
+        img_mod, _ = _pil()
+        with img_mod.open(png) as raw_im:
             im = raw_im.convert("RGBA")
             bbox = im.getbbox()
             if not bbox:
@@ -1122,6 +1333,7 @@ def _compile_fast_group(
     fg: str,
     preamble: str,
     fmt_path: Path | None,
+    get_rich_fmt: Callable[[], Path | None] | None = None,
 ) -> tuple[dict[str, RenderedGlyph], dict[str, str]]:
     """Compile a batch of fast-path specs (same dpi & fg) with binary-split fault isolation."""
     if not specs:
@@ -1162,7 +1374,7 @@ def _compile_fast_group(
                 fmt_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            return _compile_fast_group(specs, dpi, fg, preamble, None)
+            return _compile_fast_group(specs, dpi, fg, preamble, None, get_rich_fmt=get_rich_fmt)
 
         if rl is None or rl.returncode != 0 or not (tp / "doc.dvi").is_file():
             if len(specs) == 1:
@@ -1171,13 +1383,14 @@ def _compile_fast_group(
                     err_lines = [ln for ln in rl.stdout.splitlines() if ln.startswith("!") or "Error" in ln]
                     err_msg = "\n".join(err_lines[:4]) or "latex failed"
                 # Try rich engine once if latex complained about unknown control sequence
-                glyph, rerr = _compile_rich_single(s, preamble)
+                rfmt = get_rich_fmt() if get_rich_fmt is not None else None
+                glyph, rerr = _compile_rich_single(s, preamble, fmt_path=rfmt)
                 if glyph is not None:
                     return {_spec_key(s): glyph}, {}
                 return {}, {_spec_key(s): err_msg or rerr}
             mid = len(specs) // 2
-            g1, e1 = _compile_fast_group(specs[:mid], dpi, fg, preamble, fmt_path)
-            g2, e2 = _compile_fast_group(specs[mid:], dpi, fg, preamble, fmt_path)
+            g1, e1 = _compile_fast_group(specs[:mid], dpi, fg, preamble, fmt_path, get_rich_fmt=get_rich_fmt)
+            g2, e2 = _compile_fast_group(specs[mid:], dpi, fg, preamble, fmt_path, get_rich_fmt=get_rich_fmt)
             g1.update(g2)
             e1.update(e2)
             return g1, e1
@@ -1204,19 +1417,21 @@ def _compile_fast_group(
 
         ps_warn = "PostScript" in (rd.stderr + rd.stdout) or "warning: unimplemented" in (rd.stderr + rd.stdout).lower()
 
+        img_mod, _ = _pil()
         glyphs: dict[str, RenderedGlyph] = {}
         errors: dict[str, str] = {}
         for idx, s in enumerate(specs, start=1):
             key = _spec_key(s)
             pfile = tp / f"p-{idx}.png"
             if ps_warn or not pfile.is_file():
-                glyph, rerr = _compile_rich_single(s, preamble)
+                rfmt = get_rich_fmt() if get_rich_fmt is not None else None
+                glyph, rerr = _compile_rich_single(s, preamble, fmt_path=rfmt)
                 if glyph is not None:
                     glyphs[key] = glyph
                 else:
                     errors[key] = rerr
                 continue
-            with Image.open(pfile) as raw_im:
+            with img_mod.open(pfile) as raw_im:
                 im = raw_im.convert("RGBA")
                 bbox = im.getbbox()
                 if not bbox:
@@ -1240,11 +1455,13 @@ class LatexRenderer:
         preamble: str = "",
         no_cache: bool = False,
         rebuild_fmt: bool = False,
+        warm_addon_fmt: bool = False,
     ) -> None:
         self.fg = fg
         self.preamble = preamble.strip()
         self.preamble_hash = hashlib.sha256(self.preamble.encode("utf-8")).hexdigest()[:16] if self.preamble else "default"
         self.no_cache = no_cache
+        self.warm_addon_fmt = warm_addon_fmt
         self._rebuild_fast = rebuild_fmt
         self._rebuild_rich = rebuild_fmt
         self._fmt_checked = False
@@ -1252,20 +1469,45 @@ class LatexRenderer:
         self._rich_fmt_checked = False
         self._rich_fmt_path: Path | None = None
         self._mem: dict[str, RenderedGlyph] = {}
+        self._lock = threading.Lock()
 
     def _get_fmt(self) -> Path | None:
-        if not self._fmt_checked:
-            self._fmt_path = _ensure_format(self.preamble, self.preamble_hash, rebuild=self._rebuild_fast)
-            self._fmt_checked = True
+        with self._lock:
+            if self._fmt_checked and not self._rebuild_fast:
+                return self._fmt_path
+            rebuild = self._rebuild_fast
             self._rebuild_fast = False
-        return self._fmt_path
+        built = _ensure_format(self.preamble, self.preamble_hash, rebuild=rebuild)
+        with self._lock:
+            self._fmt_path = built
+            self._fmt_checked = True
+            return self._fmt_path
 
     def _get_rich_fmt(self) -> Path | None:
-        if not self._rich_fmt_checked:
-            self._rich_fmt_path = _ensure_rich_format(rebuild=self._rebuild_rich)
-            self._rich_fmt_checked = True
+        with self._lock:
+            if self._rich_fmt_checked and not self._rebuild_rich:
+                return self._rich_fmt_path
+            rebuild = self._rebuild_rich
             self._rebuild_rich = False
-        return self._rich_fmt_path
+        built = _ensure_rich_format(rebuild=rebuild)
+        with self._lock:
+            self._rich_fmt_path = built
+            self._rich_fmt_checked = True
+            return self._rich_fmt_path
+
+    def lookup_cached(self, spec: RenderSpec) -> RenderedGlyph | None:
+        if self.no_cache:
+            return None
+        key = _spec_key(spec)
+        with self._lock:
+            hit = self._mem.get(key)
+        if hit is not None:
+            return hit
+        cached = _load_cache_entry(key)
+        if cached is not None:
+            with self._lock:
+                self._mem[key] = cached
+        return cached
 
     def render_batch(self, specs: Sequence[RenderSpec]) -> tuple[dict[str, RenderedGlyph], dict[str, str]]:
         results: dict[str, RenderedGlyph] = {}
@@ -1281,15 +1523,10 @@ class LatexRenderer:
             if unsafe is not None:
                 errors[key] = unsafe
                 continue
-            if not self.no_cache:
-                if key in self._mem:
-                    results[key] = self._mem[key]
-                    continue
-                cached = _load_cache_entry(key)
-                if cached is not None:
-                    self._mem[key] = cached
-                    results[key] = cached
-                    continue
+            cached = self.lookup_cached(s)
+            if cached is not None:
+                results[key] = cached
+                continue
             if _needs_rich_engine(s.expr, s.is_env):
                 missing_rich[key] = s
             else:
@@ -1297,21 +1534,53 @@ class LatexRenderer:
 
         if missing_fast:
             fmt = self._get_fmt()
-            for (dpi, fg), group in missing_fast.items():
-                g, e = _compile_fast_group(list(group.values()), dpi, fg, self.preamble, fmt)
+            groups = list(missing_fast.items())
+            if len(groups) == 1:
+                (dpi, fg), group = groups[0]
+                g, e = _compile_fast_group(
+                    list(group.values()), dpi, fg, self.preamble, fmt, get_rich_fmt=self._get_rich_fmt,
+                )
                 results.update(g)
-                self._mem.update(g)
+                with self._lock:
+                    self._mem.update(g)
                 errors.update(e)
+            else:
+                def _run_fast(item: tuple[tuple[int, str], dict[str, RenderSpec]]) -> tuple[dict[str, RenderedGlyph], dict[str, str]]:
+                    (gdpi, gfg), grp = item
+                    return _compile_fast_group(
+                        list(grp.values()), gdpi, gfg, self.preamble, fmt, get_rich_fmt=self._get_rich_fmt,
+                    )
+                with _new_pool(_compile_workers(len(groups))) as pool:
+                    for g, e in pool.map(_run_fast, groups):
+                        results.update(g)
+                        with self._lock:
+                            self._mem.update(g)
+                        errors.update(e)
 
         if missing_rich:
             rich_fmt = self._get_rich_fmt()
-            for key, s in missing_rich.items():
-                glyph, err = _compile_rich_single(s, self.preamble, fmt_path=rich_fmt)
+            rich_items = list(missing_rich.items())
+            def _run_rich(item: tuple[str, RenderSpec]) -> tuple[str, RenderedGlyph | None, str]:
+                k, sp = item
+                gl, er = _compile_rich_single(sp, self.preamble, fmt_path=rich_fmt, warm_addon_fmt=self.warm_addon_fmt)
+                return k, gl, er
+            if len(rich_items) == 1:
+                k, glyph, err = _run_rich(rich_items[0])
                 if glyph is not None:
-                    results[key] = glyph
-                    self._mem[key] = glyph
+                    results[k] = glyph
+                    with self._lock:
+                        self._mem[k] = glyph
                 else:
-                    errors[key] = err
+                    errors[k] = err
+            else:
+                with _new_pool(_compile_workers(len(rich_items))) as pool:
+                    for k, glyph, err in pool.map(_run_rich, rich_items):
+                        if glyph is not None:
+                            results[k] = glyph
+                            with self._lock:
+                                self._mem[k] = glyph
+                        else:
+                            errors[k] = err
 
         return results, errors
 
@@ -1333,7 +1602,8 @@ def layout_inline_glyph(
     bg_hex: str | None = None,
 ) -> tuple[bytes, int, int, bool]:
     """Return (png_bytes, cols, rows, promoted_to_display) padded to exact cell multiples."""
-    with Image.open(glyph.png_path) as raw_im:
+    img_mod, _ = _pil()
+    with img_mod.open(glyph.png_path) as raw_im:
         im = raw_im.convert("RGBA")
 
     ch = tm.ch
@@ -1354,14 +1624,14 @@ def layout_inline_glyph(
         ratio = avail_h / im.height
         new_w = max(1, round(im.width * ratio))
         new_h = max(1, round(im.height * ratio))
-        im = im.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        im = im.resize((new_w, new_h), img_mod.Resampling.LANCZOS)
         depth = round(depth * ratio)
         height = round(height * ratio)
 
     cols = max(1, math.ceil((im.width + pad_x * 2) / cw))
     canvas_w = cols * cw
     canvas_h = ch
-    canvas = Image.new("RGBA", (canvas_w, canvas_h), _bg_rgba(bg_hex))
+    canvas = img_mod.new("RGBA", (canvas_w, canvas_h), _bg_rgba(bg_hex))
 
     paste_x = max(0, (canvas_w - im.width) // 2)
     if glyph.has_baseline:
@@ -1373,7 +1643,7 @@ def layout_inline_glyph(
 
     canvas.alpha_composite(im, (paste_x, paste_y))
     buf = io.BytesIO()
-    canvas.save(buf, format="PNG")
+    canvas.save(buf, format="PNG", compress_level=1, optimize=False)
     return buf.getvalue(), cols, 1, False
 
 
@@ -1386,7 +1656,8 @@ def layout_display_glyph(
     reserve_rows: int = 3,
 ) -> tuple[bytes, int, int]:
     """Return (png_bytes, cols, rows) for a display math block fitted inside terminal width."""
-    with Image.open(glyph.png_path) as raw_im:
+    img_mod, _ = _pil()
+    with img_mod.open(glyph.png_path) as raw_im:
         im = raw_im.convert("RGBA")
 
     cw = tm.cw
@@ -1399,20 +1670,20 @@ def layout_display_glyph(
     if scale < 1.0:
         im = im.resize(
             (max(1, round(im.width * scale)), max(1, round(im.height * scale))),
-            Image.Resampling.LANCZOS,
+            img_mod.Resampling.LANCZOS,
         )
 
     cols = max(1, math.ceil((im.width + pad_x * 2) / cw))
     rows = max(1, math.ceil((im.height + pad_y * 2) / ch))
     canvas_w = cols * cw
     canvas_h = rows * ch
-    canvas = Image.new("RGBA", (canvas_w, canvas_h), _bg_rgba(bg_hex))
+    canvas = img_mod.new("RGBA", (canvas_w, canvas_h), _bg_rgba(bg_hex))
 
     paste_x = max(0, (canvas_w - im.width) // 2)
     paste_y = max(0, (canvas_h - im.height) // 2)
     canvas.alpha_composite(im, (paste_x, paste_y))
     buf = io.BytesIO()
-    canvas.save(buf, format="PNG")
+    canvas.save(buf, format="PNG", compress_level=1, optimize=False)
     return buf.getvalue(), cols, rows
 
 
@@ -1421,38 +1692,50 @@ def render_export_png(
     bg_hex: str | None = None,
     card: bool = False,
     theme: dict[str, str] | None = None,
+    *,
+    pad: int | None = None,
+    crop: bool | None = None,
 ) -> bytes:
-    with Image.open(glyph.png_path) as raw_im:
-        im = raw_im.convert("RGBA")
-        bbox = im.getbbox()
-        if bbox:
-            im = im.crop(bbox)
-    if card:
-        pal = theme or load_theme()
-        bg = bg_hex or pal["BG"]
-        border = pal.get("BG_SELECTED", DEFAULT_BORDER) if is_dark_hex(bg) else "#d0d4dc"
-        pad_x, pad_y = 32, 24
-        cw, ch = im.width + pad_x * 2, im.height + pad_y * 2
-        canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(canvas)
-        r_bg = (*hex_to_rgb(bg), 255)
-        r_bd = (*hex_to_rgb(border), 255)
-        draw.rounded_rectangle((1, 1, cw - 2, ch - 2), radius=18, fill=r_bg, outline=r_bd, width=2)
-        canvas.alpha_composite(im, (pad_x, pad_y))
-        out_im = canvas
-    elif bg_hex:
-        pad = 20
-        canvas = Image.new("RGBA", (im.width + pad * 2, im.height + pad * 2), _bg_rgba(bg_hex))
-        canvas.alpha_composite(im, (pad, pad))
-        out_im = canvas
-    else:
-        pad = 8
-        canvas = Image.new("RGBA", (im.width + pad * 2, im.height + pad * 2), (0, 0, 0, 0))
-        canvas.alpha_composite(im, (pad, pad))
-        out_im = canvas
-    buf = io.BytesIO()
-    out_im.save(buf, format="PNG")
-    return buf.getvalue()
+    if not card and not bg_hex and pad == 0 and (crop is False or not glyph.has_baseline):
+        return glyph.png_path.read_bytes()
+    img_mod, draw_mod = _pil()
+    with img_mod.open(glyph.png_path) as raw_im:
+        im = raw_im.convert("RGBA") if raw_im.mode != "RGBA" else raw_im
+        im.load()
+        should_crop = glyph.has_baseline if crop is None else crop
+        if should_crop:
+            bbox = im.getbbox()
+            if bbox:
+                im = im.crop(bbox)
+        if card:
+            pal = theme or load_theme()
+            bg = bg_hex or pal["BG"]
+            border = pal.get("BG_SELECTED", DEFAULT_BORDER) if is_dark_hex(bg) else "#d0d4dc"
+            pad_x, pad_y = 32, 24
+            cw, ch = im.width + pad_x * 2, im.height + pad_y * 2
+            canvas = img_mod.new("RGBA", (cw, ch), (0, 0, 0, 0))
+            draw = draw_mod.Draw(canvas)
+            r_bg = (*hex_to_rgb(bg), 255)
+            r_bd = (*hex_to_rgb(border), 255)
+            draw.rounded_rectangle((1, 1, cw - 2, ch - 2), radius=18, fill=r_bg, outline=r_bd, width=2)
+            canvas.alpha_composite(im, (pad_x, pad_y))
+            out_im = canvas
+        elif bg_hex:
+            p = 20 if pad is None else max(0, pad)
+            canvas = img_mod.new("RGBA", (im.width + p * 2, im.height + p * 2), _bg_rgba(bg_hex))
+            canvas.alpha_composite(im, (p, p))
+            out_im = canvas
+        else:
+            p = 8 if pad is None else max(0, pad)
+            if p == 0:
+                out_im = im
+            else:
+                canvas = img_mod.new("RGBA", (im.width + p * 2, im.height + p * 2), (0, 0, 0, 0))
+                canvas.alpha_composite(im, (p, p))
+                out_im = canvas
+        buf = io.BytesIO()
+        out_im.save(buf, format="PNG", compress_level=1, optimize=False)
+        return buf.getvalue()
 
 
 def kitty_image_seq(png_bytes: bytes, cols: int, rows: int) -> str:
@@ -2463,6 +2746,26 @@ class TikzJob:
     preamble: str
     diagrams: tuple[str, ...]
     border: float
+    diagram_preambles: tuple[str, ...] = ()
+
+    def preamble_for(self, idx: int) -> str:
+        if 0 <= idx < len(self.diagram_preambles):
+            return self.diagram_preambles[idx]
+        return self.preamble
+
+
+_PRUNABLE_HEAVY_PKGS = frozenset({
+    "pgfplots", "circuitikz", "forest", "tikz-3dplot", "tkz-euclide", "chemfig", "tikz-qtree",
+})
+_PKG_STYLE_OWNER = {
+    "pgfplotsset": "pgfplots",
+    "ctikzset": "circuitikz",
+    "forestset": "forest",
+}
+_PKG_LIB_OWNER = {
+    "usepgfplotslibrary": "pgfplots",
+    "useforestlibrary": "forest",
+}
 
 
 _STANDALONE_CMD_RE = re.compile(r"^\\(?:begin\{|tikz(?![a-zA-Z])|chemfig\b|Tree\b)")
@@ -2564,22 +2867,6 @@ def parse_tikz_source(
         else:
             diagrams.append(f"\\begin{{tikzpicture}}\n{rest}\n\\end{{tikzpicture}}")
 
-    # Assemble deduplicated preamble with packages before libraries/styles
-    pre_parts: list[str] = []
-    seen_pkgs: set[str] = set()
-    for opts, pkg in packages:
-        if pkg not in seen_pkgs:
-            seen_pkgs.add(pkg)
-            pre_parts.append(f"\\usepackage[{opts}]{{{pkg}}}" if opts else f"\\usepackage{{{pkg}}}")
-
-    combined_code = "\n".join(diagrams) + "\n" + "\n".join(extra_lines) + "\n" + " ".join(f"\\{c}" for c, _ in lib_cmds)
-    for pkg in _autodetect_tikz_packages(combined_code, seen_pkgs):
-        seen_pkgs.add(pkg)
-        pre_parts.append(f"\\usepackage{{{pkg}}}")
-
-    if "pgfplots" in seen_pkgs and "compat=" not in "\n".join(extra_lines) and "compat=" not in base_preamble:
-        pre_parts.append("\\pgfplotsset{compat=newest}")
-
     all_libs = list(lib_cmds)
     for raw_lib in cli_libs:
         parsed, lerr = _parse_lib_list(raw_lib)
@@ -2588,21 +2875,71 @@ def parse_tikz_source(
         for lib in parsed:
             all_libs.append(("usetikzlibrary", lib))
 
-    grouped_libs: dict[str, list[str]] = {}
-    seen_libs: set[tuple[str, str]] = {("usetikzlibrary", lib) for lib in DEFAULT_TIKZ_LIBS}
-    for cmd, lib in all_libs:
-        if (cmd, lib) not in seen_libs:
-            seen_libs.add((cmd, lib))
-            grouped_libs.setdefault(cmd, []).append(lib)
-    for cmd, libs in grouped_libs.items():
-        pre_parts.append(f"\\{cmd}{{{','.join(libs)}}}")
+    def _line_owner(line: str) -> str | None:
+        m = _CMD_NAME_RE.match(line.lstrip())
+        return _PKG_STYLE_OWNER.get(m.group(1)) if m else None
 
-    if base_preamble.strip():
-        pre_parts.append(base_preamble.strip())
-    pre_parts.extend(extra_lines)
+    shared_extra = [ln for ln in extra_lines if _line_owner(ln) is None]
+    shared_libs = [c for c, _ in all_libs if c not in _PKG_LIB_OWNER]
+    shared_scope = "\n".join(shared_extra) + "\n" + " ".join(f"\\{c}" for c in shared_libs)
+    base_pre_stripped = base_preamble.strip()
+    has_base_compat = "compat=" in base_pre_stripped
 
+    def _assemble_preamble(scope_bodies: str, prune: bool) -> str:
+        needed_heavy: set[str] | None = None
+        if prune:
+            needed_heavy = set(_autodetect_tikz_packages(scope_bodies + "\n" + shared_scope, set()))
+
+        pre_parts: list[str] = []
+        seen_pkgs: set[str] = set()
+        for opts, pkg in packages:
+            if pkg in seen_pkgs:
+                continue
+            if needed_heavy is not None and not opts and pkg in _PRUNABLE_HEAVY_PKGS and pkg not in needed_heavy:
+                continue
+            seen_pkgs.add(pkg)
+            pre_parts.append(f"\\usepackage[{opts}]{{{pkg}}}" if opts else f"\\usepackage{{{pkg}}}")
+
+        active_extra = [
+            ln for ln in extra_lines
+            if (owner := _line_owner(ln)) is None or not prune or owner in seen_pkgs or (needed_heavy is not None and owner in needed_heavy)
+        ]
+        detect_src = scope_bodies + "\n" + "\n".join(active_extra)
+        if not prune:
+            detect_src += "\n" + " ".join(f"\\{c}" for c, _ in all_libs)
+        for pkg in _autodetect_tikz_packages(detect_src, seen_pkgs):
+            seen_pkgs.add(pkg)
+            pre_parts.append(f"\\usepackage{{{pkg}}}")
+
+        if "pgfplots" in seen_pkgs and not has_base_compat and "compat=" not in "\n".join(active_extra):
+            pre_parts.append("\\pgfplotsset{compat=newest}")
+
+        grouped_libs: dict[str, list[str]] = {}
+        seen_libs: set[tuple[str, str]] = {("usetikzlibrary", lib) for lib in DEFAULT_TIKZ_LIBS}
+        for cmd, lib in all_libs:
+            owner = _PKG_LIB_OWNER.get(cmd)
+            if prune and owner is not None and owner not in seen_pkgs:
+                continue
+            if (cmd, lib) not in seen_libs:
+                seen_libs.add((cmd, lib))
+                grouped_libs.setdefault(cmd, []).append(lib)
+        for cmd, libs in grouped_libs.items():
+            pre_parts.append(f"\\{cmd}{{{','.join(libs)}}}")
+
+        if base_pre_stripped:
+            pre_parts.append(base_pre_stripped)
+        pre_parts.extend(active_extra)
+        return "\n".join(pre_parts)
+
+    full_preamble = _assemble_preamble("\n".join(diagrams), prune=False)
+    diag_preambles = tuple(_assemble_preamble(d, prune=True) for d in diagrams)
     border = border_override if border_override is not None else (doc_border if doc_border is not None else 4.0)
-    return TikzJob(preamble="\n".join(pre_parts), diagrams=tuple(diagrams), border=border), None
+    return TikzJob(
+        preamble=full_preamble,
+        diagrams=tuple(diagrams),
+        border=border,
+        diagram_preambles=diag_preambles,
+    ), None
 
 
 def is_tikz_block_incomplete(text: str) -> bool:
@@ -2659,6 +2996,125 @@ def _tikz_cache_key(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
 
 
+def _compile_tikz_once(
+    body: str,
+    preamble: str,
+    dpi: int,
+    fg: str,
+    border: float,
+    theme: dict[str, str],
+    fmt_path: Path | None,
+    *,
+    adapt_dark: bool,
+    map_white: bool,
+    page_bg: str | None,
+    no_cache: bool,
+    need_glyph: bool,
+    vector_out: Path | None,
+    warm_addon_fmt: bool,
+) -> tuple[RenderedGlyph | None, str]:
+    key = _tikz_cache_key(body, preamble, dpi, fg, border, theme, adapt_dark, map_white, page_bg)
+    if need_glyph and not no_cache and vector_out is None:
+        cached = _load_cache_entry(key)
+        if cached is not None:
+            return cached, ""
+
+    want_compressed_pdf = vector_out is not None and vector_out.suffix.lower() == ".pdf"
+    pdf_key = _tikz_cache_key(body, preamble, 0, fg, border, theme, adapt_dark, map_white, page_bg)
+    cached_pdf = PDF_CACHE_DIR / f"{pdf_key}.pdf"
+
+    img_lock = _named_lock(_INFLIGHT_TIKZ, _INFLIGHT_TIKZ_GUARD, key)
+    with img_lock:
+        if need_glyph and not no_cache and vector_out is None:
+            cached = _load_cache_entry(key)
+            if cached is not None:
+                return cached, ""
+
+        with tempfile.TemporaryDirectory(prefix="ltx-tikz-") as td:
+            tp = Path(td)
+            pdf: Path | None = None
+            if not no_cache and not want_compressed_pdf and cached_pdf.is_file():
+                local_pdf = tp / "doc.pdf"
+                try:
+                    shutil.copy2(cached_pdf, local_pdf)
+                    pdf = local_pdf
+                except OSError:
+                    pdf = None
+
+            if pdf is None:
+                if not shutil.which("pdflatex"):
+                    return None, "pdflatex is not installed (required for TikZ rendering)"
+                pdf_lock = _named_lock(_INFLIGHT_PDF, _INFLIGHT_PDF_GUARD, pdf_key)
+                with pdf_lock:
+                    if not no_cache and not want_compressed_pdf and cached_pdf.is_file():
+                        local_pdf = tp / "doc.pdf"
+                        try:
+                            shutil.copy2(cached_pdf, local_pdf)
+                            pdf = local_pdf
+                        except OSError:
+                            pdf = None
+                    if pdf is None:
+                        pdf, err = _compile_rich_pdf(
+                            body, preamble, fg, border, fmt_path, td,
+                            theme=theme, adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
+                            timeout=30, compress_pdf=want_compressed_pdf, warm_addon_fmt=warm_addon_fmt,
+                        )
+                        if pdf is None:
+                            return None, err
+                        if not no_cache and not want_compressed_pdf:
+                            try:
+                                PDF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                                tmp_pdf = _atomic_tmp(PDF_CACHE_DIR, pdf_key, "pdf")
+                                shutil.copy2(pdf, tmp_pdf)
+                                os.replace(tmp_pdf, cached_pdf)
+                            except OSError:
+                                pass
+
+            if vector_out is not None:
+                ext = vector_out.suffix.lower()
+                vector_out.parent.mkdir(parents=True, exist_ok=True)
+                if ext == ".pdf":
+                    tmp_vec = _atomic_tmp(vector_out.parent, vector_out.stem, "pdf")
+                    shutil.copy2(pdf, tmp_vec)
+                    os.replace(tmp_vec, vector_out)
+                elif ext == ".svg":
+                    svg_tmp = tp / "doc.svg"
+                    serr = _pdf_to_svg(pdf, svg_tmp, td)
+                    if serr is not None:
+                        return None, serr
+                    tmp_vec = _atomic_tmp(vector_out.parent, vector_out.stem, "svg")
+                    shutil.copy2(svg_tmp, tmp_vec)
+                    os.replace(tmp_vec, vector_out)
+                else:
+                    return None, f"unsupported vector export format: {ext}"
+
+            if not need_glyph:
+                return None, ""
+
+            if not no_cache:
+                cached = _load_cache_entry(key)
+                if cached is not None:
+                    return cached, ""
+
+            png = tp / "doc.png"
+            rerr = _rasterize_pdf(pdf, png, dpi, td)
+            if rerr is not None:
+                return None, rerr
+
+            img_mod, _ = _pil()
+            with img_mod.open(png) as raw_im:
+                im = raw_im.convert("RGBA") if raw_im.mode != "RGBA" else raw_im.copy()
+                if page_bg is None:
+                    bbox = im.getbbox()
+                    if not bbox:
+                        return None, "empty render"
+                    im = im.crop(bbox)
+                elif im.width == 0 or im.height == 0:
+                    return None, "empty render"
+                glyph = _save_cache_entry(key, im, depth=0, height=im.height, has_baseline=False)
+                return glyph, ""
+
+
 def compile_tikz_diagram(
     body: str,
     preamble: str,
@@ -2674,64 +3130,24 @@ def compile_tikz_diagram(
     no_cache: bool = False,
     need_glyph: bool = True,
     vector_out: Path | None = None,
+    fallback_preamble: str | None = None,
+    warm_addon_fmt: bool = False,
 ) -> tuple[RenderedGlyph | None, str]:
-    """Compile a single TikZ diagram, caching raster PNGs and optionally writing PDF/SVG."""
-    key = _tikz_cache_key(body, preamble, dpi, fg, border, theme, adapt_dark, map_white, page_bg)
-    if need_glyph and not no_cache and vector_out is None:
-        cached = _load_cache_entry(key)
-        if cached is not None:
-            return cached, ""
-
-    if not shutil.which("pdflatex"):
-        return None, "pdflatex is not installed (required for TikZ rendering)"
-
-    with tempfile.TemporaryDirectory(prefix="ltx-tikz-") as td:
-        tp = Path(td)
-        pdf, err = _compile_rich_pdf(
-            body, preamble, fg, border, fmt_path, td,
-            theme=theme, adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg, timeout=30,
+    """Compile a single TikZ diagram, caching PDFs/PNGs and optionally writing PDF/SVG."""
+    glyph, err = _compile_tikz_once(
+        body, preamble, dpi, fg, border, theme, fmt_path,
+        adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
+        no_cache=no_cache, need_glyph=need_glyph, vector_out=vector_out,
+        warm_addon_fmt=warm_addon_fmt,
+    )
+    if err and fallback_preamble is not None and fallback_preamble != preamble:
+        return _compile_tikz_once(
+            body, fallback_preamble, dpi, fg, border, theme, fmt_path,
+            adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
+            no_cache=no_cache, need_glyph=need_glyph, vector_out=vector_out,
+            warm_addon_fmt=False,
         )
-        if pdf is None:
-            return None, err
-
-        if vector_out is not None:
-            ext = vector_out.suffix.lower()
-            vector_out.parent.mkdir(parents=True, exist_ok=True)
-            if ext == ".pdf":
-                shutil.copy2(pdf, vector_out)
-            elif ext == ".svg":
-                svg_tmp = tp / "doc.svg"
-                serr = _pdf_to_svg(pdf, svg_tmp, td)
-                if serr is not None:
-                    return None, serr
-                shutil.copy2(svg_tmp, vector_out)
-            else:
-                return None, f"unsupported vector export format: {ext}"
-
-        if not need_glyph:
-            return None, ""
-
-        if not no_cache:
-            cached = _load_cache_entry(key)
-            if cached is not None:
-                return cached, ""
-
-        png = tp / "doc.png"
-        rerr = _rasterize_pdf(pdf, png, dpi, td)
-        if rerr is not None:
-            return None, rerr
-
-        with Image.open(png) as raw_im:
-            im = raw_im.convert("RGBA")
-            if page_bg is None:
-                bbox = im.getbbox()
-                if not bbox:
-                    return None, "empty render"
-                im = im.crop(bbox)
-            elif im.width == 0 or im.height == 0:
-                return None, "empty render"
-            glyph = _save_cache_entry(key, im, depth=0, height=im.height, has_baseline=False)
-            return glyph, ""
+    return glyph, err
 
 
 def _resolve_tikz_colors(
@@ -2858,48 +3274,81 @@ def run_tikz(
     dim = ansi_fg(theme["FG_DARK"])
     rst = "\x1b[0m"
 
+    tasks: list[tuple[str, bool, TikzJob, int, str, Path | None, Path | None, bool]] = []
     idx = 0
-    had_err = False
     for label, job in parsed:
-        if not export_mode and len(parsed) > 1:
-            sys.stdout.write(f"{' ' * indent}{dim}{label}{rst}\n")
-        for body in job.diagrams:
+        for b_idx, body in enumerate(job.diagrams):
             idx += 1
             dest = _numbered_out_path(out_path, idx, total_diagrams) if out_path is not None else None
             vec_dest = dest if (dest is not None and is_vector) else None
             need_glyph = (not export_mode) or copy or (dest is not None and not is_vector)
+            tasks.append((label, b_idx == 0, job, b_idx, body, dest, vec_dest, need_glyph))
 
-            glyph, err = compile_tikz_diagram(
-                body, job.preamble, dpi, fg, job.border, theme, fmt_path,
-                adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
-                no_cache=no_cache, need_glyph=need_glyph, vector_out=vec_dest,
-            )
-            if err:
-                sys.stderr.write(f"{prog}: {label}: {err}\n")
+    def _run_task(t: tuple[str, bool, TikzJob, int, str, Path | None, Path | None, bool]) -> tuple[RenderedGlyph | None, str]:
+        _, _, job, b_idx, body, _, vec_dest, need_glyph = t
+        return compile_tikz_diagram(
+            body, job.preamble_for(b_idx), dpi, fg, job.border, theme, fmt_path,
+            adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
+            no_cache=no_cache, need_glyph=need_glyph, vector_out=vec_dest,
+            fallback_preamble=job.preamble,
+        )
+
+    compiled: list[tuple[RenderedGlyph | None, str] | None] = [None] * len(tasks)
+    missing_idx: list[int] = []
+    if not no_cache:
+        for ti, (_, _, job, b_idx, body, _, vec_dest, need_glyph) in enumerate(tasks):
+            if need_glyph and vec_dest is None:
+                k = _tikz_cache_key(body, job.preamble_for(b_idx), dpi, fg, job.border, theme, adapt_dark, map_white, page_bg)
+                hit = _load_cache_entry(k)
+                if hit is not None:
+                    compiled[ti] = (hit, "")
+                    continue
+            missing_idx.append(ti)
+    else:
+        missing_idx = list(range(len(tasks)))
+
+    if len(missing_idx) == 1:
+        ti = missing_idx[0]
+        compiled[ti] = _run_task(tasks[ti])
+    elif len(missing_idx) > 1:
+        with _new_pool(_compile_workers(len(missing_idx))) as pool:
+            for ti, res in zip(missing_idx, pool.map(lambda i: _run_task(tasks[i]), missing_idx)):
+                compiled[ti] = res
+
+    had_err = False
+    for (label, is_first, _, _, _, dest, vec_dest, _), item_res in zip(tasks, compiled):
+        assert item_res is not None
+        glyph, err = item_res
+        if is_first and not export_mode and len(parsed) > 1:
+            sys.stdout.write(f"{' ' * indent}{dim}{label}{rst}\n")
+        if err:
+            sys.stderr.write(f"{prog}: {label}: {err}\n")
+            had_err = True
+            continue
+
+        if vec_dest is not None and not copy:
+            sys.stderr.write(f"Saved {vec_dest}\n")
+
+        exported_png: bytes | None = None
+        if dest is not None and not is_vector and glyph is not None:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            exported_png = render_export_png(glyph, bg_hex=bg, card=card, theme=theme)
+            dest.write_bytes(exported_png)
+            if not copy:
+                sys.stderr.write(f"Saved {dest}\n")
+
+        if copy and glyph is not None:
+            png_bytes = exported_png if exported_png is not None else render_export_png(glyph, bg_hex=bg, card=card, theme=theme)
+            if copy_png_to_clipboard(png_bytes):
+                sys.stderr.write("Copied PNG to clipboard\n")
+            else:
+                sys.stderr.write(f"{prog}: wl-copy/xclip failed\n")
                 had_err = True
-                continue
-
-            if vec_dest is not None and not copy:
+            if vec_dest is not None:
                 sys.stderr.write(f"Saved {vec_dest}\n")
 
-            if dest is not None and not is_vector and glyph is not None:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(render_export_png(glyph, bg_hex=bg, card=card, theme=theme))
-                if not copy:
-                    sys.stderr.write(f"Saved {dest}\n")
-
-            if copy and glyph is not None:
-                png_bytes = render_export_png(glyph, bg_hex=bg, card=card, theme=theme)
-                if copy_png_to_clipboard(png_bytes):
-                    sys.stderr.write("Copied PNG to clipboard\n")
-                else:
-                    sys.stderr.write(f"{prog}: wl-copy/xclip failed\n")
-                    had_err = True
-                if vec_dest is not None:
-                    sys.stderr.write(f"Saved {vec_dest}\n")
-
-            if not export_mode and glyph is not None:
-                _emit_tikz_glyph(glyph, tm, bg, indent, center)
+        if not export_mode and glyph is not None:
+            _emit_tikz_glyph(glyph, tm, bg, indent, center)
 
     return 1 if had_err else 0
 
@@ -3041,28 +3490,39 @@ def run_tikz_watch(
                             parsed_jobs.append((lbl, job))
                         if err_msg is None:
                             total = sum(len(j.diagrams) for _, j in parsed_jobs)
+                            wtasks: list[tuple[str, TikzJob, int, str, Path | None, Path | None]] = []
                             idx = 0
                             for lbl, job in parsed_jobs:
-                                for body in job.diagrams:
+                                for b_idx, body in enumerate(job.diagrams):
                                     idx += 1
                                     dest = _numbered_out_path(out_path, idx, total) if out_path is not None else None
                                     vec_dest = dest if (dest is not None and is_vector) else None
-                                    g, cerr = compile_tikz_diagram(
-                                        body, job.preamble, dpi, fg, job.border, theme, fmt_path,
-                                        adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
-                                        no_cache=no_cache, need_glyph=tm.is_kitty or (dest is not None and not is_vector),
-                                        vector_out=vec_dest,
-                                    )
-                                    if cerr:
-                                        err_msg = f"{lbl}: {cerr}"
-                                        break
-                                    if g is not None:
-                                        if dest is not None and not is_vector:
-                                            dest.parent.mkdir(parents=True, exist_ok=True)
-                                            dest.write_bytes(render_export_png(g, bg_hex=bg, card=card, theme=theme))
-                                        new_glyphs.append((lbl, g))
-                                if err_msg is not None:
+                                    wtasks.append((lbl, job, b_idx, body, dest, vec_dest))
+
+                            def _run_wtask(wt: tuple[str, TikzJob, int, str, Path | None, Path | None]) -> tuple[RenderedGlyph | None, str]:
+                                _, wj, bi, bd, dst, vdst = wt
+                                return compile_tikz_diagram(
+                                    bd, wj.preamble_for(bi), dpi, fg, wj.border, theme, fmt_path,
+                                    adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
+                                    no_cache=no_cache, need_glyph=tm.is_kitty or (dst is not None and not is_vector),
+                                    vector_out=vdst, fallback_preamble=wj.preamble, warm_addon_fmt=True,
+                                )
+
+                            if len(wtasks) <= 1:
+                                wres = [_run_wtask(wt) for wt in wtasks]
+                            else:
+                                with _new_pool(_compile_workers(len(wtasks))) as pool:
+                                    wres = list(pool.map(_run_wtask, wtasks))
+
+                            for (lbl, _, _, _, dest, _), (g, cerr) in zip(wtasks, wres):
+                                if cerr:
+                                    err_msg = f"{lbl}: {cerr}"
                                     break
+                                if g is not None:
+                                    if dest is not None and not is_vector:
+                                        dest.parent.mkdir(parents=True, exist_ok=True)
+                                        dest.write_bytes(render_export_png(g, bg_hex=bg, card=card, theme=theme))
+                                    new_glyphs.append((lbl, g))
                         last_ms = round((time.monotonic() - t0) * 1000)
                         last_ts = datetime.now().strftime("%H:%M:%S")
                         last_err = err_msg
@@ -3506,13 +3966,37 @@ def _mcp_hex(args: dict[str, object], name: str) -> str | None:
     return normalize_hex(val)
 
 
+_PREAMBLE_CACHE_LOCK = threading.Lock()
+_PREAMBLE_CACHE_SIG: tuple[object, ...] | None = None
+_PREAMBLE_CACHE_VAL: str = ""
+
+
 def _mcp_load_preamble(extra_preamble_path: Path | None) -> str:
+    global _PREAMBLE_CACHE_SIG, _PREAMBLE_CACHE_VAL
+    sig = (
+        _stat_sig(USER_PREAMBLE),
+        extra_preamble_path,
+        _stat_sig(extra_preamble_path) if extra_preamble_path is not None else None,
+    )
+    with _PREAMBLE_CACHE_LOCK:
+        if _PREAMBLE_CACHE_SIG == sig:
+            return _PREAMBLE_CACHE_VAL
     parts: list[str] = []
-    if USER_PREAMBLE.is_file():
-        parts.append(USER_PREAMBLE.read_text(encoding="utf-8", errors="ignore"))
-    if extra_preamble_path is not None and extra_preamble_path.is_file():
-        parts.append(extra_preamble_path.read_text(encoding="utf-8", errors="ignore"))
-    return "\n".join(p.strip() for p in parts if p.strip())
+    if sig[0] is not None:
+        try:
+            parts.append(USER_PREAMBLE.read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            pass
+    if extra_preamble_path is not None and sig[2] is not None:
+        try:
+            parts.append(extra_preamble_path.read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            pass
+    val = "\n".join(p.strip() for p in parts if p.strip())
+    with _PREAMBLE_CACHE_LOCK:
+        _PREAMBLE_CACHE_SIG = sig
+        _PREAMBLE_CACHE_VAL = val
+    return val
 
 
 def _mcp_write_render_png(
@@ -3521,28 +4005,44 @@ def _mcp_write_render_png(
     card: bool,
     theme: dict[str, str],
     no_cache: bool,
+    *,
+    pad: int | None = None,
+    crop: bool | None = None,
+    need_bytes: bool = True,
 ) -> tuple[Path, bytes, tuple[int, int]]:
+    if not card and not bg_hex and pad == 0 and (crop is False or not glyph.has_baseline) and glyph.png_path.is_file():
+        data = glyph.png_path.read_bytes() if need_bytes else b""
+        return glyph.png_path, data, (glyph.w, glyph.h)
+
     RENDER_DIR.mkdir(parents=True, exist_ok=True)
+    extra = f"|{pad}|{crop}" if (pad is not None or crop is not None) else ""
     key = hashlib.sha256(
         f"render-v{RICH_VERSION}|{glyph.png_path.name}|{bg_hex or ''}|{card}|"
-        f"{theme.get('BG', '')}|{theme.get('BG_SELECTED', '')}".encode("utf-8")
+        f"{theme.get('BG', '')}|{theme.get('BG_SELECTED', '')}{extra}".encode("utf-8")
     ).hexdigest()[:24]
     out_path = RENDER_DIR / f"{key}.png"
     if not no_cache and out_path.is_file():
+        if not need_bytes:
+            sz = _png_size_file(out_path)
+            if sz is not None:
+                return out_path, b"", sz
         data = out_path.read_bytes()
     else:
-        data = render_export_png(glyph, bg_hex=bg_hex, card=card, theme=theme)
-        tmp = RENDER_DIR / f".{key}.{os.getpid()}.png"
+        data = render_export_png(glyph, bg_hex=bg_hex, card=card, theme=theme, pad=pad, crop=crop)
+        tmp = _atomic_tmp(RENDER_DIR, key, "png")
         tmp.write_bytes(data)
         os.replace(tmp, out_path)
-    with Image.open(io.BytesIO(data)) as im:
-        size = im.size
-    return out_path, data, size
+    sz = _png_size_bytes(data)
+    if sz is None:
+        img_mod, _ = _pil()
+        with img_mod.open(io.BytesIO(data)) as im:
+            sz = im.size
+    return out_path, data if need_bytes else b"", sz
 
 
 def _mcp_atomic_write_json(path: Path, payload: object) -> None:
     data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    tmp = _atomic_tmp(path.parent, path.name, "tmp")
     tmp.write_bytes(data)
     os.replace(tmp, path)
 
@@ -3559,54 +4059,117 @@ def _mcp_record_render(
 ) -> None:
     if os.environ.get("LTX_MCP_NO_RECORD") == "1":
         return
-    try:
-        os.utime(out_path, None)
-        entry = {
-            "path": str(out_path),
-            "kind": kind,
-            "title": title,
-            "width": width,
-            "height": height,
-            "dpi": dpi,
-            "source": source.strip()[:500],
-            "timestamp": time.time(),
-            "pid": os.getpid(),
-        }
-        hist_path = RENDER_DIR / "history.json"
-        history: list[dict[str, object]] = []
-        if hist_path.is_file():
-            try:
-                loaded = json.loads(hist_path.read_text(encoding="utf-8", errors="replace"))
-                if isinstance(loaded, list):
-                    history = [
-                        item for item in loaded
-                        if isinstance(item, dict) and item.get("path") != entry["path"]
-                    ]
-            except (OSError, ValueError):
-                history = []
-        history.insert(0, entry)
-        del history[MCP_HISTORY_LIMIT:]
-        _mcp_atomic_write_json(hist_path, history)
-        _mcp_atomic_write_json(RENDER_DIR / "latest.json", entry)
-    except OSError:
-        pass
+    with _RECORD_LOCK:
+        try:
+            os.utime(out_path, None)
+            entry = {
+                "path": str(out_path),
+                "kind": kind,
+                "title": title,
+                "width": width,
+                "height": height,
+                "dpi": dpi,
+                "source": source.strip()[:500],
+                "timestamp": time.time(),
+                "pid": os.getpid(),
+            }
+            hist_path = RENDER_DIR / "history.json"
+            history: list[dict[str, object]] = []
+            if hist_path.is_file():
+                try:
+                    loaded = json.loads(hist_path.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(loaded, list):
+                        history = [
+                            item for item in loaded
+                            if isinstance(item, dict) and item.get("path") != entry["path"]
+                        ]
+                except (OSError, ValueError):
+                    history = []
+            history.insert(0, entry)
+            del history[MCP_HISTORY_LIMIT:]
+            _mcp_atomic_write_json(hist_path, history)
+            _mcp_atomic_write_json(RENDER_DIR / "latest.json", entry)
+        except OSError:
+            pass
 
 
 def _mcp_tool_error(message: str) -> dict[str, object]:
     return {"content": [{"type": "text", "text": message}], "isError": True}
 
 
-def _mcp_handle_render_latex(
-    args: dict[str, object],
-    extra_preamble_path: Path | None,
-    no_cache: bool,
+def _mcp_include_inline_image() -> bool:
+    return os.environ.get("LTX_MCP_NO_INLINE_IMAGE") != "1"
+
+
+def _mcp_state_lock(state: dict[str, object]) -> threading.Lock:
+    lk = state.get("_lock")
+    if isinstance(lk, threading.Lock):
+        return lk
+    lk = threading.Lock()
+    state["_lock"] = lk
+    return lk
+
+
+def _mcp_get_renderer(
     state: dict[str, object],
-) -> dict[str, object]:
+    fg: str,
+    preamble: str,
+    no_cache: bool,
+) -> LatexRenderer:
+    lk = _mcp_state_lock(state)
+    with lk:
+        rebuild = bool(state.get("rebuild_latex"))
+        renderer: LatexRenderer | None = state.get("renderer")  # type: ignore[assignment]
+        if renderer is None or renderer.preamble != preamble or renderer.no_cache != no_cache or rebuild:
+            renderer = LatexRenderer(
+                fg=fg, preamble=preamble, no_cache=no_cache, rebuild_fmt=rebuild, warm_addon_fmt=True,
+            )
+            state["renderer"] = renderer
+            state["rebuild_latex"] = False
+        else:
+            renderer.fg = fg
+        return renderer
+
+
+def _mcp_get_rich_fmt(state: dict[str, object]) -> Path | None:
+    lk = _mcp_state_lock(state)
+    with lk:
+        if state.get("rich_fmt_checked") and not state.get("rebuild_rich"):
+            return state.get("rich_fmt")  # type: ignore[return-value]
+        rebuild = bool(state.get("rebuild_rich"))
+        state["rebuild_rich"] = False
+    fmt_path = _ensure_rich_format(rebuild=rebuild)
+    with lk:
+        state["rich_fmt"] = fmt_path
+        state["rich_fmt_checked"] = True
+        return fmt_path
+
+
+@dataclass(frozen=True)
+class _ParsedLatexReq:
+    inner: str
+    disp: bool
+    is_env: bool
+    card: bool
+    dpi: int
+    fg: str
+    bg: str | None
+    alt: str
+    theme: dict[str, str]
+    spec: RenderSpec
+    key: str
+
+
+def _mcp_parse_latex_req(
+    args: dict[str, object],
+    renderer_preamble_hash: str,
+    theme: dict[str, str],
+) -> tuple[_ParsedLatexReq | None, dict[str, object] | None]:
     raw = args.get("latex")
     if not isinstance(raw, str) or not raw.strip():
-        return _mcp_tool_error("latex must be a non-empty string")
+        return None, _mcp_tool_error("latex must be a non-empty string")
     if len(raw) > MCP_MAX_SOURCE_LEN:
-        return _mcp_tool_error(f"latex exceeds maximum length of {MCP_MAX_SOURCE_LEN} characters")
+        return None, _mcp_tool_error(f"latex exceeds maximum length of {MCP_MAX_SOURCE_LEN} characters")
 
     try:
         card = _mcp_bool(args, "card", True)
@@ -3616,46 +4179,101 @@ def _mcp_handle_render_latex(
         bg_arg = _mcp_hex(args, "bg")
         display_arg = None if args.get("display") is None else _mcp_bool(args, "display", True)
     except ValueError as exc:
-        return _mcp_tool_error(str(exc))
+        return None, _mcp_tool_error(str(exc))
 
     alt = _mcp_alt_text(args.get("title"), "Rendered LaTeX")
-    theme = load_theme()
     fg = fg_arg or (DEFAULT_LIGHT_FG if light else theme["FG"])
     bg = bg_arg or (DEFAULT_LIGHT_BG if light else None)
-
-    preamble = _mcp_load_preamble(extra_preamble_path)
     inner, forced_disp, is_env = strip_outer_delims(raw)
     if not inner:
-        return _mcp_tool_error("latex expression is empty")
+        return None, _mcp_tool_error("latex expression is empty")
     disp = display_arg if display_arg is not None else (True if forced_disp is None else forced_disp)
+    spec = RenderSpec(inner, disp or is_env, is_env, dpi, fg, renderer_preamble_hash)
+    return _ParsedLatexReq(inner, disp, is_env, card, dpi, fg, bg, alt, theme, spec, _spec_key(spec)), None
 
-    rebuild = bool(state.get("rebuild_latex"))
-    renderer: LatexRenderer | None = state.get("renderer")  # type: ignore[assignment]
-    if renderer is None or renderer.preamble != preamble or renderer.no_cache != no_cache or rebuild:
-        renderer = LatexRenderer(fg=fg, preamble=preamble, no_cache=no_cache, rebuild_fmt=rebuild)
-        state["renderer"] = renderer
-        state["rebuild_latex"] = False
+
+def _mcp_finish_latex_req(
+    req: _ParsedLatexReq,
+    glyph: RenderedGlyph,
+    no_cache: bool,
+    need_image: bool,
+) -> dict[str, object]:
+    if not req.card and req.bg is None:
+        pad = 2 if (req.disp or req.is_env) else 0
+        crop: bool | None = None if (req.disp or req.is_env) else False
     else:
-        renderer.fg = fg
+        pad = None
+        crop = None
+    out_path, png_bytes, (w, h) = _mcp_write_render_png(
+        glyph, req.bg, req.card, req.theme, no_cache, pad=pad, crop=crop, need_bytes=need_image,
+    )
+    _mcp_record_render(out_path, kind="latex", title=req.alt, width=w, height=h, dpi=req.dpi, source=req.inner)
+    note = f"Saved PNG ({w}x{h}): {out_path}\nMarkdown: ![{req.alt}]({out_path.as_uri()})"
+    content: list[dict[str, object]] = []
+    if need_image:
+        content.append({"type": "image", "data": base64.b64encode(png_bytes).decode("ascii"), "mimeType": "image/png"})
+    content.append({"type": "text", "text": note})
+    return {"content": content, "isError": False}
 
-    spec = RenderSpec(inner, disp or is_env, is_env, dpi, fg, renderer.preamble_hash)
-    glyphs, errors = renderer.render_batch([spec])
-    key = _spec_key(spec)
-    glyph = glyphs.get(key)
+
+def _mcp_handle_render_latex(
+    args: dict[str, object],
+    extra_preamble_path: Path | None,
+    no_cache: bool,
+    state: dict[str, object],
+) -> dict[str, object]:
+    theme = load_theme()
+    preamble = _mcp_load_preamble(extra_preamble_path)
+    renderer = _mcp_get_renderer(state, theme["FG"], preamble, no_cache)
+    req, err_res = _mcp_parse_latex_req(args, renderer.preamble_hash, theme)
+    if err_res is not None or req is None:
+        return err_res or _mcp_tool_error("invalid latex request")
+
+    glyph = renderer.lookup_cached(req.spec)
     if glyph is None:
-        return _mcp_tool_error(errors.get(key, "LaTeX render failed"))
+        glyphs, errors = renderer.render_batch([req.spec])
+        glyph = glyphs.get(req.key)
+        if glyph is None:
+            return _mcp_tool_error(errors.get(req.key, "LaTeX render failed"))
+    return _mcp_finish_latex_req(req, glyph, no_cache, _mcp_include_inline_image())
 
-    out_path, png_bytes, (w, h) = _mcp_write_render_png(glyph, bg, card, theme, no_cache)
-    _mcp_record_render(out_path, kind="latex", title=alt, width=w, height=h, dpi=dpi, source=inner)
-    b64 = base64.b64encode(png_bytes).decode("ascii")
-    note = f"Saved PNG ({w}x{h}): {out_path}\nMarkdown: ![{alt}]({out_path.as_uri()})"
-    return {
-        "content": [
-            {"type": "image", "data": b64, "mimeType": "image/png"},
-            {"type": "text", "text": note},
-        ],
-        "isError": False,
-    }
+
+def _mcp_handle_render_latex_batch(
+    items: Sequence[tuple[object, dict[str, object]]],
+    extra_preamble_path: Path | None,
+    no_cache: bool,
+    state: dict[str, object],
+    emit: Callable[[object, dict[str, object]], None],
+) -> None:
+    """Serve cached LaTeX requests immediately and compile all misses in one batched call."""
+    theme = load_theme()
+    preamble = _mcp_load_preamble(extra_preamble_path)
+    renderer = _mcp_get_renderer(state, theme["FG"], preamble, no_cache)
+    need_image = _mcp_include_inline_image()
+
+    pending: list[tuple[object, _ParsedLatexReq]] = []
+    specs: list[RenderSpec] = []
+    for req_id, args in items:
+        req, err_res = _mcp_parse_latex_req(args, renderer.preamble_hash, theme)
+        if err_res is not None or req is None:
+            emit(req_id, err_res or _mcp_tool_error("invalid latex request"))
+            continue
+        cached = renderer.lookup_cached(req.spec)
+        if cached is not None:
+            emit(req_id, _mcp_finish_latex_req(req, cached, no_cache, need_image))
+            continue
+        pending.append((req_id, req))
+        specs.append(req.spec)
+
+    if not pending:
+        return
+    glyphs, errors = renderer.render_batch(specs)
+    for req_id, req in pending:
+        glyph = glyphs.get(req.key)
+        if glyph is None:
+            emit(req_id, _mcp_tool_error(errors.get(req.key, "LaTeX render failed")))
+        else:
+            emit(req_id, _mcp_finish_latex_req(req, glyph, no_cache, need_image))
 
 
 def _mcp_handle_render_tikz(
@@ -3701,37 +4319,67 @@ def _mcp_handle_render_tikz(
     if perr or job is None:
         return _mcp_tool_error(perr or "failed to parse TikZ source")
 
-    fmt_path: Path | None = state.get("rich_fmt")  # type: ignore[assignment]
-    if not state.get("rich_fmt_checked") or state.get("rebuild_rich"):
-        fmt_path = _ensure_rich_format(rebuild=bool(state.get("rebuild_rich")))
-        state["rich_fmt"] = fmt_path
-        state["rich_fmt_checked"] = True
-        state["rebuild_rich"] = False
-
+    fmt_path = _mcp_get_rich_fmt(state)
+    need_image = _mcp_include_inline_image()
+    # When rendering inline for a local viewer (no card, no explicit bg, dark theme),
+    # map white -> ltxbg so circuitikz/node white fills blend with the dark terminal.
+    for_display = (not need_image) and (not card) and (bg_arg is None) and (not light)
     fg, bg, adapt_dark, map_white, page_bg = _resolve_tikz_colors(
-        theme, fg_arg, bg_arg, light, raw_colors, for_display=False, card=card,
+        theme, fg_arg, bg_arg, light, raw_colors, for_display=for_display, card=card,
     )
     RENDER_DIR.mkdir(parents=True, exist_ok=True)
-    content: list[dict[str, object]] = []
-    notes: list[str] = []
+    lk = _mcp_state_lock(state)
+    with lk:
+        tikz_mem: dict[str, RenderedGlyph] = state.setdefault("tikz_mem", {})  # type: ignore[assignment]
 
-    for body in job.diagrams:
+    def _compile_one(idx: int, body: str) -> tuple[str, Path | None, RenderedGlyph | None, str]:
+        diag_pre = job.preamble_for(idx)
+        eff_page_bg = page_bg
         vec_path: Path | None = None
         if fmt_name in ("svg", "pdf"):
-            vkey = _tikz_cache_key(body, job.preamble, 0, fg, job.border, theme, adapt_dark, map_white, bg)
+            vkey = _tikz_cache_key(body, diag_pre, 0, fg, job.border, theme, adapt_dark, map_white, bg)
             vec_path = RENDER_DIR / f"{vkey[:24]}.{fmt_name}"
+            if bg:
+                eff_page_bg = bg
+        tkey = _tikz_cache_key(body, diag_pre, dpi, fg, job.border, theme, adapt_dark, map_white, eff_page_bg)
+        if not no_cache and vec_path is None:
+            with lk:
+                hit = tikz_mem.get(tkey)
+            if hit is not None and hit.png_path.is_file():
+                return body, None, hit, ""
         glyph, err = compile_tikz_diagram(
-            body, job.preamble, dpi, fg, job.border, theme, fmt_path,
-            adapt_dark=adapt_dark, map_white=map_white, page_bg=bg if (vec_path and bg) else page_bg,
+            body, diag_pre, dpi, fg, job.border, theme, fmt_path,
+            adapt_dark=adapt_dark, map_white=map_white, page_bg=eff_page_bg,
             no_cache=no_cache, need_glyph=True, vector_out=vec_path,
+            fallback_preamble=job.preamble, warm_addon_fmt=True,
         )
+        if glyph is not None and not no_cache and vec_path is None:
+            with lk:
+                if len(tikz_mem) > 512:
+                    tikz_mem.clear()
+                tikz_mem[tkey] = glyph
+        return body, vec_path, glyph, err
+
+    if len(job.diagrams) <= 1:
+        compiled = [_compile_one(0, job.diagrams[0])]
+    else:
+        with _new_pool(_compile_workers(len(job.diagrams))) as pool:
+            futs = [pool.submit(_compile_one, i, b) for i, b in enumerate(job.diagrams)]
+            compiled = [f.result() for f in futs]
+
+    content: list[dict[str, object]] = []
+    notes: list[str] = []
+    pad = 4 if (not card and bg is None) else None
+    for body, vec_path, glyph, err in compiled:
         if err or glyph is None:
             return _mcp_tool_error(err or "TikZ render failed")
 
-        out_png, png_bytes, (w, h) = _mcp_write_render_png(glyph, bg, card, theme, no_cache)
+        out_png, png_bytes, (w, h) = _mcp_write_render_png(
+            glyph, bg, card, theme, no_cache, pad=pad, need_bytes=need_image,
+        )
         _mcp_record_render(out_png, kind="tikz", title=alt, width=w, height=h, dpi=dpi, source=body)
-        b64 = base64.b64encode(png_bytes).decode("ascii")
-        content.append({"type": "image", "data": b64, "mimeType": "image/png"})
+        if need_image:
+            content.append({"type": "image", "data": base64.b64encode(png_bytes).decode("ascii"), "mimeType": "image/png"})
         if vec_path is not None:
             notes.append(f"Saved {fmt_name.upper()}: {vec_path}")
             notes.append(f"Saved PNG preview ({w}x{h}): {out_png}")
@@ -3813,28 +4461,150 @@ def _mcp_dispatch_one(
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
 
 
+def _mcp_extract_tool_call(msg: object) -> tuple[bool, object, str, dict[str, object] | None, dict[str, object] | None]:
+    """Return (is_valid_tool_call, req_id, name, targs, immediate_reply_or_none)."""
+    if not isinstance(msg, dict) or msg.get("method") != "tools/call":
+        return False, None, "", None, None
+    if "id" not in msg:
+        return False, None, "", None, None
+    req_id = msg.get("id")
+    params = msg.get("params")
+    if params is not None and not isinstance(params, dict):
+        return False, req_id, "", None, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params"}}
+    params = params or {}
+    name = params.get("name")
+    targs = params.get("arguments")
+    if not isinstance(name, str) or (targs is not None and not isinstance(targs, dict)):
+        return False, req_id, "", None, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params"}}
+    targs = targs or {}
+    tool_def = next((t for t in MCP_TOOLS if t["name"] == name), None)
+    if tool_def is None:
+        return False, req_id, "", None, {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown tool: {name}"}}
+    allowed = set(tool_def["inputSchema"]["properties"])  # type: ignore[index,arg-type]
+    unknown = sorted(set(targs) - allowed)
+    if unknown:
+        return False, req_id, "", None, {
+            "jsonrpc": "2.0", "id": req_id, "result": _mcp_tool_error(f"unknown parameter(s): {', '.join(unknown)}"),
+        }
+    return True, req_id, name, targs, None
+
+
 def run_mcp_server(
     extra_preamble_path: Path | None,
     *,
     no_cache: bool,
     rebuild_fmt: bool,
 ) -> int:
-    """Serve render_latex and render_tikz over stdio using MCP (JSON-RPC 2.0, NDJSON)."""
+    """Serve render_latex and render_tikz concurrently over stdio using MCP (JSON-RPC 2.0, NDJSON)."""
     in_stream = sys.stdin.buffer
     out_stream = sys.stdout.buffer
     orig_stdout = sys.stdout
-    state: dict[str, object] = {"rebuild_latex": rebuild_fmt, "rebuild_rich": rebuild_fmt}
+    state: dict[str, object] = {
+        "rebuild_latex": rebuild_fmt,
+        "rebuild_rich": rebuild_fmt,
+        "_lock": threading.Lock(),
+    }
+    send_lock = threading.Lock()
+    closed = threading.Event()
 
     def send(payload: object) -> None:
+        if closed.is_set():
+            return
         line = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        out_stream.write(line)
-        out_stream.flush()
+        with send_lock:
+            if closed.is_set():
+                return
+            try:
+                out_stream.write(line)
+                out_stream.flush()
+            except BrokenPipeError:
+                closed.set()
+
+    def emit_result(req_id: object, result: dict[str, object]) -> None:
+        send({"jsonrpc": "2.0", "id": req_id, "result": result})
+
+    try:
+        in_fd: int | None = in_stream.fileno()
+    except (AttributeError, OSError, io.UnsupportedOperation):
+        in_fd = None
+
+    raw_buf = bytearray()
+    eof = False
+
+    def read_line(timeout: float | None) -> bytes | None:
+        nonlocal eof
+        if in_fd is None:
+            if timeout is not None:
+                return None
+            ln = in_stream.readline()
+            return ln if ln else None
+        while True:
+            nl = raw_buf.find(b"\n")
+            if nl != -1:
+                ln = bytes(raw_buf[:nl + 1])
+                del raw_buf[:nl + 1]
+                return ln
+            if eof:
+                if raw_buf:
+                    ln = bytes(raw_buf)
+                    raw_buf.clear()
+                    return ln
+                return None
+            try:
+                r, _, _ = select.select([in_fd], [], [], timeout)
+            except (InterruptedError, OSError, ValueError):
+                return None
+            if not r:
+                return None
+            try:
+                chunk = os.read(in_fd, 65536)
+            except InterruptedError:
+                continue
+            except OSError:
+                eof = True
+                return None
+            if not chunk:
+                eof = True
+                continue
+            raw_buf.extend(chunk)
+
+    deferred: deque[bytes] = deque()
+
+    def pop_line(timeout: float | None) -> bytes | None:
+        if deferred:
+            return deferred.popleft()
+        return read_line(timeout)
+
+    def run_latex_batch(batch: list[tuple[object, dict[str, object]]]) -> None:
+        sent_ids: set[int] = set()
+        def _emit(idx: int, rid: object, res: dict[str, object]) -> None:
+            sent_ids.add(idx)
+            emit_result(rid, res)
+        try:
+            id_to_idx: dict[int, int] = {i: i for i in range(len(batch))}
+            indexed_items = [(i, args) for i, (_, args) in enumerate(batch)]
+            _mcp_handle_render_latex_batch(
+                indexed_items, extra_preamble_path, no_cache, state,
+                lambda idx, res: _emit(id_to_idx[int(idx)], batch[int(idx)][0], res),  # type: ignore[arg-type]
+            )
+        except Exception as exc:
+            for i, (rid, _) in enumerate(batch):
+                if i not in sent_ids:
+                    send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": str(exc)}})
+
+    def run_tikz_one(req_id: object, targs: dict[str, object]) -> None:
+        try:
+            res = _mcp_handle_render_tikz(targs, extra_preamble_path, no_cache, state)
+            emit_result(req_id, res)
+        except Exception as exc:
+            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": str(exc)}})
 
     # Keep stdout strictly reserved for JSON-RPC messages while tool code runs
     sys.stdout = sys.stderr
+    pool = _new_pool(_compile_workers(8), prefix="ltx-mcp")
     try:
-        while True:
-            raw_line = in_stream.readline()
+        while not closed.is_set():
+            raw_line = pop_line(None)
             if not raw_line:
                 break
             text = raw_line.decode("utf-8", errors="replace").strip()
@@ -3850,28 +4620,93 @@ def run_mcp_server(
                 if not msg:
                     send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
                     continue
-                replies = []
-                for item in msg:
+                total_items = len(msg)
+                slots: list[dict[str, object] | None] = [None] * total_items
+                rem = [total_items]
+                block = threading.Lock()
+
+                def _batch_item(idx: int, item: object) -> None:
                     try:
                         rep = _mcp_dispatch_one(item, extra_preamble_path, no_cache, state)
                     except Exception as exc:
                         rid = item.get("id") if isinstance(item, dict) else None
                         rep = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": str(exc)}}
-                    if rep is not None:
-                        replies.append(rep)
-                if replies:
-                    send(replies)
-            else:
-                try:
-                    rep = _mcp_dispatch_one(msg, extra_preamble_path, no_cache, state)
-                except Exception as exc:
-                    rid = msg.get("id") if isinstance(msg, dict) else None
-                    rep = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": str(exc)}} if (isinstance(msg, dict) and "id" in msg) else None
-                if rep is not None:
-                    send(rep)
+                    with block:
+                        slots[idx] = rep
+                        rem[0] -= 1
+                        done = rem[0] == 0
+                    if done:
+                        replies = [r for r in slots if r is not None]
+                        if replies:
+                            send(replies)
+
+                for idx, item in enumerate(msg):
+                    pool.submit(_batch_item, idx, item)
+                continue
+
+            ok_tc, req_id, name, targs, imm = _mcp_extract_tool_call(msg)
+            if imm is not None:
+                send(imm)
+                continue
+            if ok_tc and targs is not None:
+                if name == "render_tikz":
+                    pool.submit(run_tikz_one, req_id, targs)
+                    continue
+                # Micro-batch back-to-back render_latex requests into one latex+dvipng run
+                batch: list[tuple[object, dict[str, object]]] = [(req_id, targs)]
+                for _ in range(len(deferred)):
+                    if len(batch) >= 64:
+                        break
+                    nxt = deferred.popleft()
+                    ntext = nxt.decode("utf-8", errors="replace").strip()
+                    if not ntext:
+                        continue
+                    try:
+                        nmsg = json.loads(ntext)
+                    except json.JSONDecodeError:
+                        deferred.append(nxt)
+                        continue
+                    nok, nrid, nname, ntargs, nimm = _mcp_extract_tool_call(nmsg)
+                    if nok and nimm is None and nname == "render_latex" and ntargs is not None:
+                        batch.append((nrid, ntargs))
+                    else:
+                        deferred.append(nxt)
+                deadline = time.monotonic() + 0.004
+                while len(batch) < 64:
+                    wait_s = max(0.0, deadline - time.monotonic())
+                    nxt = read_line(wait_s)
+                    if not nxt:
+                        break
+                    ntext = nxt.decode("utf-8", errors="replace").strip()
+                    if not ntext:
+                        continue
+                    try:
+                        nmsg = json.loads(ntext)
+                    except json.JSONDecodeError:
+                        deferred.append(nxt)
+                        break
+                    nok, nrid, nname, ntargs, nimm = _mcp_extract_tool_call(nmsg)
+                    if nok and nimm is None and nname == "render_latex" and ntargs is not None:
+                        batch.append((nrid, ntargs))
+                    else:
+                        deferred.append(nxt)
+                        if wait_s == 0.0 and b"\n" not in raw_buf:
+                            break
+                pool.submit(run_latex_batch, batch)
+                continue
+
+            try:
+                rep = _mcp_dispatch_one(msg, extra_preamble_path, no_cache, state)
+            except Exception as exc:
+                rid = msg.get("id") if isinstance(msg, dict) else None
+                rep = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": str(exc)}} if (isinstance(msg, dict) and "id" in msg) else None
+            if rep is not None:
+                send(rep)
     except (KeyboardInterrupt, BrokenPipeError):
+        closed.set()
         return 0
     finally:
+        pool.shutdown(wait=not closed.is_set(), cancel_futures=closed.is_set())
         sys.stdout = orig_stdout
     return 0
 

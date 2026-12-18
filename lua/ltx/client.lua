@@ -23,6 +23,7 @@ local M = {}
 local PROTOCOL_VERSION = "2025-06-18"
 local CLIENT_VERSION = "0.1.0"
 local MAX_STDERR_LINES = 20
+local MAX_RESULT_CACHE = 256
 
 local proc = nil ---@type vim.SystemObj?
 local state = "stopped" ---@type "stopped"|"starting"|"ready"
@@ -32,7 +33,57 @@ local stderr_lines = {} ---@type string[]
 local pending = {} ---@type table<integer, LtxPending>
 local queue = {} ---@type { method: string, params: table, cb: fun(err: string?, result: table?) }[]
 local inflight = {} ---@type table<string, (fun(err: string?, result: LtxRenderResult?))[]>
+local result_cache = {} ---@type table<string, { res: LtxRenderResult, used: integer }>
+local result_seq = 0
 local augroup_created = false
+
+---@param val any
+---@return string
+local function canonical_key(val)
+  local t = type(val)
+  if t ~= "table" then
+    return t .. ":" .. tostring(val)
+  end
+  local keys = {} ---@type string[]
+  local map = {} ---@type table<string, any>
+  for k, v in pairs(val) do
+    local ks = type(k) .. ":" .. tostring(k)
+    keys[#keys + 1] = ks
+    map[ks] = v
+  end
+  table.sort(keys)
+  local parts = {} ---@type string[]
+  for i = 1, #keys do
+    local ks = keys[i]
+    parts[i] = ks .. "=" .. canonical_key(map[ks])
+  end
+  return "{" .. table.concat(parts, ",") .. "}"
+end
+
+local function evict_result_cache()
+  local count = vim.tbl_count(result_cache)
+  if count < MAX_RESULT_CACHE then
+    return
+  end
+  local entries = {} ---@type { key: string, used: integer }[]
+  for k, v in pairs(result_cache) do
+    entries[#entries + 1] = { key = k, used = v.used }
+  end
+  table.sort(entries, function(a, b)
+    return a.used < b.used
+  end)
+  for _, e in ipairs(entries) do
+    result_cache[e.key] = nil
+    count = count - 1
+    if count < math.floor(MAX_RESULT_CACHE * 0.75) then
+      break
+    end
+  end
+end
+
+function M.clear_cache()
+  result_cache = {}
+end
 
 local function close_timer(t)
   if t and not t:is_closing() then
@@ -174,10 +225,17 @@ local function ensure_cleanup_autocmd()
     return
   end
   augroup_created = true
+  local group = vim.api.nvim_create_augroup("ltx.client", { clear = true })
   vim.api.nvim_create_autocmd("VimLeavePre", {
-    group = vim.api.nvim_create_augroup("ltx.client", { clear = true }),
+    group = group,
     callback = function()
       M.stop()
+    end,
+  })
+  vim.api.nvim_create_autocmd("ColorScheme", {
+    group = group,
+    callback = function()
+      M.clear_cache()
     end,
   })
 end
@@ -203,9 +261,12 @@ local function start_server()
   stdout_buf = ""
   stderr_lines = {}
 
-  local env = nil
+  local env = {
+    -- ltx.nvim displays saved PNG paths directly and discards inline base64 blocks
+    LTX_MCP_NO_INLINE_IMAGE = "1",
+  }
   if cfg.watch.ignore_self then
-    env = { LTX_MCP_NO_RECORD = "1" }
+    env.LTX_MCP_NO_RECORD = "1"
   end
 
   local started_proc = nil ---@type vim.SystemObj?
@@ -333,21 +394,40 @@ end
 ---@param meta { kind: "latex"|"tikz", title: string, dpi?: integer }
 ---@param cb fun(err: string?, result: LtxRenderResult?)
 function M.call_tool(tool, arguments, meta, cb)
-  local key_ok, key = pcall(vim.json.encode, { tool, arguments })
-  if key_ok and inflight[key] then
+  ensure_cleanup_autocmd()
+  local key = tool .. "|" .. canonical_key(arguments)
+  local can_cache = arguments.format == nil or arguments.format == "png"
+  if can_cache then
+    local cached = result_cache[key]
+    if cached and cached.res and cached.res.path then
+      local st = uv.fs_stat(cached.res.path)
+      if st and st.type == "file" then
+        result_seq = result_seq + 1
+        cached.used = result_seq
+        local res = cached.res
+        vim.schedule(function()
+          cb(nil, res)
+        end)
+        return
+      end
+      result_cache[key] = nil
+    end
+  end
+  if inflight[key] then
     inflight[key][#inflight[key] + 1] = cb
     return
   end
-  if key_ok then
-    inflight[key] = { cb }
-  end
+  inflight[key] = { cb }
 
   local function finish(err, res)
-    local cbs = key_ok and inflight[key] or { cb }
-    if key_ok then
-      inflight[key] = nil
+    local cbs = inflight[key] or { cb }
+    inflight[key] = nil
+    if not err and res and can_cache then
+      evict_result_cache()
+      result_seq = result_seq + 1
+      result_cache[key] = { res = res, used = result_seq }
     end
-    for _, fn in ipairs(cbs or {}) do
+    for _, fn in ipairs(cbs) do
       fn(err, res)
     end
   end
@@ -491,6 +571,7 @@ function M.stop()
   proc = nil
   state = "stopped"
   stdout_buf = ""
+  result_cache = {}
   if old and not old:is_closing() then
     pcall(function()
       old:kill("sigterm")

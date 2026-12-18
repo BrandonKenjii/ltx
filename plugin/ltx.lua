@@ -42,7 +42,7 @@ vim.api.nvim_create_user_command("LtxTikz", function(opts)
     local pos = vim.api.nvim_win_get_cursor(0)
     local span = require("ltx.scan").at_cursor(buf, pos[1], pos[2])
     if span and span.kind ~= "image" then
-      ltx().render_tikz(span.text, { pin = pin, title = span.title or "TikZ" })
+      ltx().render_tikz(span.text, { buf = buf, pin = pin, title = span.title or "TikZ" })
     else
       local all = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
       ltx().render_tikz(table.concat(all, "\n"), { pin = pin })
