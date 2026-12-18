@@ -1,0 +1,1985 @@
+#!/usr/bin/env python3
+"""ltx / texcat / texmd — Theme-synced inline LaTeX rendering for Kitty.
+
+Modes (selected automatically by argv[0], arguments, or flags):
+  ltx 'EXPR'              Render a single LaTeX expression inline in Kitty
+  ltx 'Let $x^2=4$...'    Render mixed prose + inline/display math
+  ltx                     Interactive REPL (on TTY) or stream filter (on pipe)
+  ltx --overlay           Kitty overlay viewer (reads stdin, waits for q/Esc)
+  texcat [FILES...]       Stream/file filter: renders $...$, \\(...\\), $$...$$,
+                          \\[...\\], and math environments inline in Kitty
+  texmd [FILES...]        Markdown viewer: formats via glow with inline &
+                          display LaTeX rendered via Kitty graphics
+
+Features:
+  - Fast batched latex + precompiled .fmt + dvipng --truecolor (~250ms cold)
+  - Pixel-accurate baseline alignment for inline math using dvipng --depth
+  - Automatic pdflatex + Ghostscript fallback for tikz/tikz-cd/cancel/color
+  - Persistent disk cache (~/.cache/ltx/) keyed by source, theme FG, DPI, & mode
+  - Auto-synced with ~/.config/theme/current (or override with --fg / --bg)
+  - Optional user macros in ~/.config/ltx/preamble.tex
+  - Safe by default: -no-shell-escape, openin_any=p, openout_any=p, gs -dSAFER
+  - Skips fenced code blocks, inline code spans, escaped \\$, and $5 currency
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import codecs
+import fcntl
+import hashlib
+import io
+import json
+import math
+import os
+import re
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import termios
+import tty
+import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
+
+from PIL import Image, ImageDraw
+
+VERSION = 2
+HOME = Path.home()
+THEME_DIR = HOME / ".config" / "theme"
+USER_PREAMBLE = HOME / ".config" / "ltx" / "preamble.tex"
+CACHE_DIR = HOME / ".cache" / "ltx"
+IMG_CACHE_DIR = CACHE_DIR / "img"
+FMT_DIR = CACHE_DIR / "fmt"
+HISTORY_FILE = CACHE_DIR / "history"
+
+DEFAULT_FG = "#e3dcc8"
+DEFAULT_BG = "#1a1e1c"
+DEFAULT_ACCENT = "#8ec07c"
+DEFAULT_FG_DARK = "#7d8b82"
+DEFAULT_BORDER = "#3d5343"
+
+# JetBrainsMono baseline fraction inside cell height (tuned for cell_height 108%)
+BASELINE_RATIO = 0.77
+MAX_INLINE_MATH_LEN = 2000
+MAX_INLINE_HEIGHT_RATIO = 1.65  # taller inline spans (e.g. matrices) auto-promote
+MAX_INLINE_ROWS = 1
+
+BASE_PACKAGES = "amsmath,amssymb,amsfonts,mathtools,bm"
+
+MATH_ENVS = frozenset({
+    "equation", "equation*",
+    "align", "align*",
+    "alignat", "alignat*",
+    "gather", "gather*",
+    "multline", "multline*",
+    "flalign", "flalign*",
+    "eqnarray", "eqnarray*",
+    "displaymath",
+    "tikzcd", "tikzpicture",
+    "cd", "CD",
+})
+
+RICH_TEX_RE = re.compile(
+    r"\\(?:begin\{(?:tikzcd|tikzpicture|pgfpicture|axis)\}|"
+    r"tikz|cancel|bcancel|xcancel|cancelto|"
+    r"color|textcolor|colorbox|fcolorbox|pagecolor|definecolor|"
+    r"rotatebox|scalebox|resizebox|reflectbox|includegraphics|"
+    r"usetikzlibrary|pgf)"
+)
+
+ANSI_RE = re.compile(
+    r"\x1b(?:"
+    r"\[[0-?]*[ -/]*[@-~]"          # CSI
+    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC
+    r"|_[^\x1b]*\x1b\\"             # APC (e.g. existing Kitty graphics)
+    r"|P[^\x1b]*\x1b\\"             # DCS
+    r"|[@-Z\\-_]"                   # 2-byte escape
+    r")"
+)
+SGR_RE = re.compile(r"\x1b\[[0-9;:]*m")
+
+UNICODE_MATH_MAP = str.maketrans({
+    "\u2212": "-",            # minus sign
+    "\u00d7": r" \times ",    # multiplication sign
+    "\u00b7": r" \cdot ",     # middle dot
+    "\u2264": r" \le ",       # <=
+    "\u2265": r" \ge ",       # >=
+    "\u2260": r" \ne ",       # !=
+    "\u2248": r" \approx ",
+    "\u2261": r" \equiv ",
+    "\u221e": r" \infty ",
+    "\u2192": r" \to ",
+    "\u21d2": r" \Rightarrow ",
+    "\u21d4": r" \Leftrightarrow ",
+    "\u2208": r" \in ",
+    "\u2209": r" \notin ",
+    "\u2282": r" \subset ",
+    "\u2286": r" \subseteq ",
+    "\u222a": r" \cup ",
+    "\u2229": r" \cap ",
+    "\u2205": r" \emptyset ",
+    "\u2200": r" \forall ",
+    "\u2203": r" \exists ",
+    "\u00b1": r" \pm ",
+    "\u2213": r" \mp ",
+    "\u2026": r" \dots ",
+    "\u22ef": r" \cdots ",
+})
+
+ENV_BEGIN_RE = re.compile(r"\\begin\{([A-Za-z*]+)\}")
+
+UNSAFE_TEX_RE = re.compile(
+    r"\\(?:write18|write|immediate|openin|openout|closein|closeout|"
+    r"newwrite|newread|read|readline|input|@@input|include|InputIfFileExists|"
+    r"IfFileExists|verbatiminput|lstinputlisting|includegraphics|"
+    r"directlua|luaexec|latelua|pdffiledump|pdffilemoddate|pdffilesize|"
+    r"pdfmdfivesum|pdfobj|pdfximage|special|catcode|csname|usepackage|"
+    r"RequirePackage|documentclass|LoadClass)\b"
+)
+
+
+# ---------------------------------------------------------------------------
+# Theme & terminal helpers
+# ---------------------------------------------------------------------------
+
+def load_theme() -> dict[str, str]:
+    pal = {
+        "FG": DEFAULT_FG,
+        "BG": DEFAULT_BG,
+        "ACCENT": DEFAULT_ACCENT,
+        "FG_DARK": DEFAULT_FG_DARK,
+        "BG_SELECTED": DEFAULT_BORDER,
+    }
+    cur_file = THEME_DIR / "current"
+    if not cur_file.is_file():
+        return pal
+    slug = cur_file.read_text(encoding="utf-8", errors="ignore").strip()
+    conf = THEME_DIR / "themes" / f"{slug}.conf"
+    if not conf.is_file():
+        return pal
+    for line in conf.read_text(encoding="utf-8", errors="ignore").splitlines():
+        m = re.match(r'^([A-Z0-9_]+)="(#[0-9a-fA-F]{6})"', line.strip())
+        if m and m.group(1) in pal:
+            pal[m.group(1)] = m.group(2)
+    return pal
+
+
+def normalize_hex(value: str) -> str:
+    v = value.strip().lstrip("#")
+    if len(v) == 3 and all(c in "0123456789abcdefABCDEF" for c in v):
+        v = "".join(c * 2 for c in v)
+    if len(v) != 6 or not all(c in "0123456789abcdefABCDEF" for c in v):
+        raise ValueError(f"Invalid hex color: {value!r}")
+    return f"#{v.lower()}"
+
+
+def hex_to_rgb(h: str) -> tuple[int, int, int]:
+    v = h.lstrip("#")
+    return int(v[0:2], 16), int(v[2:4], 16), int(v[4:6], 16)
+
+
+def ansi_fg(h: str) -> str:
+    r, g, b = hex_to_rgb(h)
+    return f"\x1b[38;2;{r};{g};{b}m"
+
+
+@dataclass(frozen=True)
+class TermMetrics:
+    rows: int
+    cols: int
+    cw: int
+    ch: int
+    is_kitty: bool
+
+
+def detect_kitty(force: bool = False) -> bool:
+    if force:
+        return True
+    if not sys.stdout.isatty():
+        return False
+    term = os.environ.get("TERM", "")
+    if term == "dumb":
+        return False
+    if term in ("xterm-kitty", "kitty") or os.environ.get("KITTY_WINDOW_ID"):
+        return True
+    return False
+
+
+def get_term_metrics(force_kitty: bool = False) -> TermMetrics:
+    rows, cols, xpx, ypx = 36, 120, 0, 0
+    fds: list[int] = []
+    tty_fd: int | None = None
+    for stream in (sys.stdout, sys.stderr, sys.stdin):
+        try:
+            if stream.isatty():
+                fds.append(stream.fileno())
+        except Exception:
+            pass
+    if not fds:
+        try:
+            tty_fd = os.open("/dev/tty", os.O_RDONLY)
+            fds.append(tty_fd)
+        except OSError:
+            pass
+    try:
+        for fd in fds:
+            try:
+                buf = fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\x00" * 8)
+                r, c, x, y = struct.unpack("HHHH", buf)
+                if r > 0 and c > 0:
+                    rows, cols = r, c
+                if x > 0 and y > 0:
+                    xpx, ypx = x, y
+                    break
+            except OSError:
+                continue
+    finally:
+        if tty_fd is not None:
+            os.close(tty_fd)
+
+    if xpx > 0 and ypx > 0 and cols > 0 and rows > 0:
+        cw = max(4, round(xpx / cols))
+        ch = max(8, round(ypx / rows))
+    else:
+        # Sensible fallback for 12pt JetBrainsMono at 1.5x scale (108% cell height)
+        cw, ch = 15, 34
+
+    return TermMetrics(rows=rows, cols=cols, cw=cw, ch=ch, is_kitty=detect_kitty(force_kitty))
+
+
+def char_display_width(ch: str) -> int:
+    if not ch or ch in ("\n", "\r"):
+        return 0
+    cat = unicodedata.category(ch)
+    if cat in ("Mn", "Me", "Cf", "Cc") or unicodedata.combining(ch):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    cp = ord(ch)
+    if 0x1F300 <= cp <= 0x1FAFF or 0x2600 <= cp <= 0x27BF or 0x231A <= cp <= 0x23FF:
+        return 2
+    return 1
+
+
+def strip_ansi_with_map(raw: str) -> tuple[str, list[int]]:
+    """Strip ANSI escape sequences, returning (plain, idx_map).
+
+    idx_map[i] is the starting byte/char index in `raw` of `plain[i]`, with
+    len(idx_map) == len(plain) + 1 and idx_map[-1] == len(raw).
+    """
+    plain_parts: list[str] = []
+    idx_map: list[int] = []
+    pos = 0
+    for m in ANSI_RE.finditer(raw):
+        start, end = m.span()
+        if start > pos:
+            seg = raw[pos:start]
+            plain_parts.append(seg)
+            idx_map.extend(range(pos, start))
+        pos = end
+    if pos < len(raw):
+        seg = raw[pos:]
+        plain_parts.append(seg)
+        idx_map.extend(range(pos, len(raw)))
+    idx_map.append(len(raw))
+    return "".join(plain_parts), idx_map
+
+
+def extract_sgr(raw: str) -> str:
+    return "".join(SGR_RE.findall(raw))
+
+
+# ---------------------------------------------------------------------------
+# Math scanner (safe against code blocks, inline code, \$ and $5 currency)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class MathSpan:
+    start: int       # start index in plain text
+    end: int         # end index in plain text
+    expr: str        # inner LaTeX expression (or full \begin{env}...\end{env})
+    display: bool
+    is_env: bool = False
+    is_whole_line: bool = False
+
+
+def _preceding_backslashes(text: str, pos: int) -> int:
+    n = 0
+    i = pos - 1
+    while i >= 0 and text[i] == "\\":
+        n += 1
+        i -= 1
+    return n
+
+
+def _is_escaped(text: str, pos: int) -> bool:
+    return (_preceding_backslashes(text, pos) % 2) == 1
+
+
+def _find_fence_open(text: str, line_start: int) -> tuple[str, int, int] | None:
+    """If line starting at line_start opens a markdown code fence, return (char, count, line_end)."""
+    n = len(text)
+    i = line_start
+    # Allow up to 3 leading spaces or optional blockquote prefixes
+    while i < n and text[i] in " \t":
+        if i - line_start >= 4 and text[i] == " ":
+            return None
+        i += 1
+    if i >= n or text[i] not in ("`", "~"):
+        return None
+    fc = text[i]
+    j = i
+    while j < n and text[j] == fc:
+        j += 1
+    count = j - i
+    if count < 3:
+        return None
+    nl = text.find("\n", j)
+    line_end = n if nl == -1 else nl + 1
+    # Backtick info string cannot contain backticks
+    if fc == "`" and "`" in text[j:line_end]:
+        return None
+    return fc, count, line_end
+
+
+def _find_fence_close(text: str, start: int, fc: str, count: int) -> int:
+    n = len(text)
+    pos = start
+    while pos < n:
+        nl = text.find("\n", pos)
+        line_end = n if nl == -1 else nl + 1
+        line = text[pos:line_end].rstrip("\r\n")
+        stripped = line.lstrip(" ")
+        if len(line) - len(stripped) <= 3 and stripped.startswith(fc * count):
+            rest = stripped.lstrip(fc)
+            if rest.strip(" \t") == "":
+                return line_end
+        pos = line_end
+    return n
+
+
+def scan_math(plain: str) -> list[MathSpan]:
+    """Scan plain text for inline and display LaTeX spans."""
+    spans: list[MathSpan] = []
+    n = len(plain)
+    i = 0
+    at_line_start = True
+
+    while i < n:
+        ch = plain[i]
+
+        if ch == "\n":
+            at_line_start = True
+            i += 1
+            continue
+
+        # 1. Fenced code block (``` or ~~~)
+        if at_line_start:
+            fence = _find_fence_open(plain, i)
+            if fence is not None:
+                fc, count, body_start = fence
+                i = _find_fence_close(plain, body_start, fc, count)
+                at_line_start = True
+                continue
+        if ch not in (" ", "\t"):
+            at_line_start = False
+
+        # 2. Inline code span (`...` or ``...``)
+        if ch == "`" and not _is_escaped(plain, i):
+            j = i
+            while j < n and plain[j] == "`":
+                j += 1
+            tick_len = j - i
+            limit = plain.find("\n\n", j)
+            if limit == -1:
+                limit = n
+            k = j
+            closed = -1
+            while k < limit:
+                if plain[k] == "`":
+                    m = k
+                    while m < limit and plain[m] == "`":
+                        m += 1
+                    if m - k == tick_len:
+                        closed = m
+                        break
+                    k = m
+                else:
+                    k += 1
+            i = closed if closed != -1 else j
+            continue
+
+        # 3. Backslash-delimited math: \[...\], \(...\), \begin{env}...\end{env}
+        if ch == "\\" and not _is_escaped(plain, i) and i + 1 < n:
+            nxt = plain[i + 1]
+            if nxt in ("[", "("):
+                close_tok = r"\]" if nxt == "[" else r"\)"
+                is_disp = nxt == "["
+                j = i + 2
+                found = -1
+                while j < n - 1:
+                    k = plain.find(close_tok, j)
+                    if k == -1:
+                        break
+                    if not _is_escaped(plain, k):
+                        found = k
+                        break
+                    j = k + 2
+                if found != -1:
+                    inner = plain[i + 2:found].strip()
+                    if inner:
+                        spans.append(MathSpan(i, found + 2, inner, display=is_disp))
+                        i = found + 2
+                        continue
+            elif plain.startswith("\\begin{", i):
+                em = ENV_BEGIN_RE.match(plain, i)
+                if em and em.group(1) in MATH_ENVS:
+                    env = em.group(1)
+                    end_tok = f"\\end{{{env}}}"
+                    k = plain.find(end_tok, em.end())
+                    while k != -1 and _is_escaped(plain, k):
+                        k = plain.find(end_tok, k + 1)
+                    if k != -1:
+                        end_pos = k + len(end_tok)
+                        spans.append(MathSpan(i, end_pos, plain[i:end_pos].strip(), display=True, is_env=True))
+                        i = end_pos
+                        continue
+
+        # 4. Dollar-delimited math: $$...$$ and $...$
+        if ch == "$" and not _is_escaped(plain, i):
+            j = i
+            while j < n and plain[j] == "$":
+                j += 1
+            dlen = j - i
+            if dlen == 2:
+                # Display math $$...$$
+                k = j
+                found = -1
+                while k < n - 1:
+                    k = plain.find("$$", k)
+                    if k == -1:
+                        break
+                    if not _is_escaped(plain, k) and (k + 2 >= n or plain[k + 2] != "$"):
+                        found = k
+                        break
+                    k += 2
+                if found != -1:
+                    inner = plain[j:found].strip()
+                    if inner:
+                        spans.append(MathSpan(i, found + 2, inner, display=True))
+                        i = found + 2
+                        continue
+                i = j
+                continue
+            elif dlen == 1:
+                # Inline math $...$ (Pandoc/GitHub-style rules to avoid $5 currency & $VAR)
+                if j < n and not plain[j].isspace():
+                    # Reject obvious standalone currency tokens like $12, $9.99, $1,000
+                    if re.match(r"\d+(?:,\d{3})*(?:\.\d+)?(?:[\s,.;:!?)}\]]|$)", plain[j:]):
+                        i = j
+                        continue
+                    limit = min(n, j + MAX_INLINE_MATH_LEN)
+                    blank = re.search(r"\n[ \t]*\n", plain[j:limit])
+                    if blank:
+                        limit = j + blank.start()
+                    k = j
+                    found = -1
+                    while k < limit:
+                        if plain[k] == "`":
+                            break
+                        if plain[k] == "$" and not _is_escaped(plain, k):
+                            # An unescaped $ can never appear inside valid inline math: either close or abort
+                            if plain[k - 1].isspace() or (k + 1 < n and (plain[k + 1] == "$" or plain[k + 1].isdigit())):
+                                break
+                            found = k
+                            break
+                        k += 1
+                    if found != -1:
+                        inner = plain[j:found].strip()
+                        if inner and not inner.isdigit():
+                            spans.append(MathSpan(i, found + 1, inner, display=False))
+                            i = found + 1
+                            continue
+                i = j
+                continue
+            else:
+                i = j
+                continue
+
+        i += 1
+
+    # Annotate whether a display span occupies its whole line (aside from whitespace)
+    out: list[MathSpan] = []
+    for sp in spans:
+        if sp.display:
+            ls = plain.rfind("\n", 0, sp.start) + 1
+            le = plain.find("\n", sp.end)
+            if le == -1:
+                le = n
+            whole = plain[ls:sp.start].strip() == "" and plain[sp.end:le].strip() == ""
+            out.append(MathSpan(sp.start, sp.end, sp.expr, sp.display, sp.is_env, whole))
+        else:
+            out.append(sp)
+    return out
+
+
+def has_unclosed_block(text: str) -> bool:
+    """Return True if streaming buffer ends inside an open fence or display math block."""
+    plain, _ = strip_ansi_with_map(text)
+    n = len(plain)
+    i = 0
+    at_line_start = True
+    while i < n:
+        ch = plain[i]
+        if ch == "\n":
+            at_line_start = True
+            i += 1
+            continue
+        if at_line_start:
+            fence = _find_fence_open(plain, i)
+            if fence is not None:
+                fc, count, body_start = fence
+                end = _find_fence_close(plain, body_start, fc, count)
+                if end == n and not plain[body_start:].rstrip().endswith(fc * count):
+                    return True
+                i = end
+                at_line_start = True
+                continue
+        if ch not in (" ", "\t"):
+            at_line_start = False
+
+        if ch == "`" and not _is_escaped(plain, i):
+            j = i
+            while j < n and plain[j] == "`":
+                j += 1
+            tlen = j - i
+            k = j
+            while k < n:
+                if plain[k] == "`":
+                    m = k
+                    while m < n and plain[m] == "`":
+                        m += 1
+                    if m - k == tlen:
+                        i = m
+                        break
+                    k = m
+                else:
+                    k += 1
+            else:
+                i = j
+            continue
+
+        if ch == "\\" and not _is_escaped(plain, i):
+            if plain.startswith(r"\[", i):
+                k = plain.find(r"\]", i + 2)
+                while k != -1 and _is_escaped(plain, k):
+                    k = plain.find(r"\]", k + 2)
+                if k == -1:
+                    return True
+                i = k + 2
+                continue
+            if plain.startswith("\\begin{", i):
+                em = ENV_BEGIN_RE.match(plain, i)
+                if em and em.group(1) in MATH_ENVS:
+                    end_tok = f"\\end{{{em.group(1)}}}"
+                    k = plain.find(end_tok, em.end())
+                    while k != -1 and _is_escaped(plain, k):
+                        k = plain.find(end_tok, k + 1)
+                    if k == -1:
+                        return True
+                    i = k + len(end_tok)
+                    continue
+
+        if ch == "$" and not _is_escaped(plain, i) and plain.startswith("$$", i) and not plain.startswith("$$$", i):
+            k = plain.find("$$", i + 2)
+            while k != -1 and (_is_escaped(plain, k) or (k + 2 < n and plain[k + 2] == "$")):
+                k = plain.find("$$", k + 2)
+            if k == -1:
+                return True
+            i = k + 2
+            continue
+
+        i += 1
+    return False
+
+
+# ---------------------------------------------------------------------------
+# LaTeX compilation & caching
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class RenderSpec:
+    expr: str
+    display: bool
+    is_env: bool
+    dpi: int
+    fg: str
+    preamble_hash: str
+
+
+@dataclass(frozen=True)
+class RenderedGlyph:
+    png_path: Path
+    w: int
+    h: int
+    depth: int       # pixels below baseline (from dvipng, 0 for pdflatex)
+    height: int      # pixels above baseline
+    has_baseline: bool
+
+
+def _safe_tex_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["openout_any"] = "p"
+    env["openin_any"] = "p"
+    env["max_print_line"] = "10000"
+    return env
+
+
+def sanitize_expr(expr: str) -> str:
+    return expr.translate(UNICODE_MATH_MAP).strip()
+
+
+def _spec_key(spec: RenderSpec) -> str:
+    payload = f"v{VERSION}|{spec.display}|{spec.is_env}|{spec.dpi}|{spec.fg}|{spec.preamble_hash}|{spec.expr}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+
+def _check_unsafe(expr: str) -> str | None:
+    m = UNSAFE_TEX_RE.search(expr)
+    if m:
+        return f"blocked unsafe TeX command: {m.group(0)}"
+    return None
+
+
+def _needs_rich_engine(expr: str, is_env: bool) -> bool:
+    if is_env and re.match(r"\\begin\{(?:tikzcd|tikzpicture|pgfpicture|axis)\}", expr):
+        return True
+    return bool(RICH_TEX_RE.search(expr))
+
+
+def _ensure_format(preamble: str, preamble_hash: str, rebuild: bool = False) -> Path | None:
+    """Build or reuse a precompiled LaTeX .fmt file for fast batch compilation."""
+    FMT_DIR.mkdir(parents=True, exist_ok=True)
+    fmt_name = f"ltxfmt-v{VERSION}-{preamble_hash[:12]}"
+    fmt_path = FMT_DIR / f"{fmt_name}.fmt"
+    if fmt_path.is_file() and not rebuild:
+        return fmt_path
+
+    lock_path = FMT_DIR / f"{fmt_name}.lock"
+    with open(lock_path, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        if fmt_path.is_file() and not rebuild:
+            return fmt_path
+        with tempfile.TemporaryDirectory(prefix="ltxfmt-") as td:
+            tp = Path(td)
+            src = (
+                "\\documentclass[12pt]{article}\n"
+                f"\\usepackage{{{BASE_PACKAGES}}}\n"
+                "\\usepackage[active,tightpage]{preview}\n"
+                "\\usepackage{varwidth}\n"
+                "\\pagestyle{empty}\n"
+                f"{preamble}\n"
+                "\\dump\n"
+            )
+            (tp / "fmt.tex").write_text(src, encoding="utf-8")
+            try:
+                res = subprocess.run(
+                    ["latex", "-no-shell-escape", "-ini", f"-jobname={fmt_name}", "&latex", r"\input{fmt.tex}"],
+                    cwd=td,
+                    env=_safe_tex_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+            built = tp / f"{fmt_name}.fmt"
+            if res.returncode == 0 and built.is_file():
+                tmp_dst = FMT_DIR / f".{fmt_name}.{os.getpid()}.fmt"
+                shutil.copy2(built, tmp_dst)
+                os.replace(tmp_dst, fmt_path)
+                return fmt_path
+    return None
+
+
+def _wrap_preview(spec: RenderSpec) -> str:
+    expr = sanitize_expr(spec.expr)
+    if spec.is_env:
+        return f"\\begin{{preview}}\\begin{{varwidth}}{{44em}}{expr}\\end{{varwidth}}\\end{{preview}}"
+    if spec.display:
+        return f"\\begin{{preview}}$\\displaystyle {expr}$\\end{{preview}}"
+    return f"\\begin{{preview}}${expr}$\\end{{preview}}"
+
+
+def _save_cache_entry(key: str, im: Image.Image, depth: int, height: int, has_baseline: bool) -> RenderedGlyph:
+    IMG_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    png_path = IMG_CACHE_DIR / f"{key}.png"
+    meta_path = IMG_CACHE_DIR / f"{key}.json"
+    tmp_png = IMG_CACHE_DIR / f".{key}.{os.getpid()}.png"
+    tmp_meta = IMG_CACHE_DIR / f".{key}.{os.getpid()}.json"
+    im.save(tmp_png, format="PNG", optimize=False)
+    meta = {"w": im.width, "h": im.height, "depth": depth, "height": height, "has_baseline": has_baseline}
+    tmp_meta.write_text(json.dumps(meta), encoding="utf-8")
+    os.replace(tmp_png, png_path)
+    os.replace(tmp_meta, meta_path)
+    return RenderedGlyph(png_path=png_path, **meta)
+
+
+def _load_cache_entry(key: str) -> RenderedGlyph | None:
+    png_path = IMG_CACHE_DIR / f"{key}.png"
+    meta_path = IMG_CACHE_DIR / f"{key}.json"
+    if not (png_path.is_file() and meta_path.is_file()):
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        return RenderedGlyph(
+            png_path=png_path,
+            w=int(meta["w"]),
+            h=int(meta["h"]),
+            depth=int(meta["depth"]),
+            height=int(meta["height"]),
+            has_baseline=bool(meta["has_baseline"]),
+        )
+    except Exception:
+        return None
+
+
+def _compile_rich_single(spec: RenderSpec, preamble: str) -> tuple[RenderedGlyph | None, str]:
+    """Compile a single rich equation (TikZ, tikz-cd, cancel, xcolor) via pdflatex + gs."""
+    key = _spec_key(spec)
+    expr = sanitize_expr(spec.expr)
+    fg_hex = spec.fg.lstrip("#").upper()
+    if spec.is_env:
+        body = expr
+    elif spec.display:
+        body = f"$\\displaystyle {expr}$"
+    else:
+        body = f"${expr}$"
+
+    src = (
+        "\\documentclass[border=3pt,12pt]{standalone}\n"
+        f"\\usepackage{{{BASE_PACKAGES}}}\n"
+        "\\usepackage{xcolor,cancel,tikz,tikz-cd}\n"
+        f"\\definecolor{{ltxfg}}{{HTML}}{{{fg_hex}}}\n"
+        f"{preamble}\n"
+        "\\begin{document}\n"
+        f"\\color{{ltxfg}}{body}\n"
+        "\\end{document}\n"
+    )
+    with tempfile.TemporaryDirectory(prefix="ltx-rich-") as td:
+        tp = Path(td)
+        (tp / "doc.tex").write_text(src, encoding="utf-8")
+        try:
+            r1 = subprocess.run(
+                ["pdflatex", "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error", "doc.tex"],
+                cwd=td,
+                env=_safe_tex_env(),
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return None, str(exc)
+        if r1.returncode != 0 or not (tp / "doc.pdf").is_file():
+            err = "\n".join(ln for ln in r1.stdout.splitlines() if ln.startswith("!") or "Error" in ln)[:400]
+            return None, err or "pdflatex failed"
+
+        try:
+            r2 = subprocess.run(
+                [
+                    "gs", "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER",
+                    "-sDEVICE=pngalpha", f"-r{spec.dpi}",
+                    "-dTextAlphaBits=4", "-dGraphicsAlphaBits=4",
+                    "-sOutputFile=doc.png", "doc.pdf",
+                ],
+                cwd=td,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return None, str(exc)
+        png = tp / "doc.png"
+        if r2.returncode != 0 or not png.is_file():
+            return None, r2.stderr.strip() or "gs failed"
+
+        with Image.open(png) as raw_im:
+            im = raw_im.convert("RGBA")
+            bbox = im.getbbox()
+            if not bbox:
+                return None, "empty render"
+            im = im.crop(bbox)
+            glyph = _save_cache_entry(key, im, depth=0, height=im.height, has_baseline=False)
+            return glyph, ""
+
+
+DVIPNG_PAGE_RE = re.compile(r"\[(\d+)\b[^\]]*?depth=(-?\d+)\s+height=(-?\d+)\]")
+
+
+def _compile_fast_group(
+    specs: Sequence[RenderSpec],
+    dpi: int,
+    fg: str,
+    preamble: str,
+    fmt_path: Path | None,
+) -> tuple[dict[str, RenderedGlyph], dict[str, str]]:
+    """Compile a batch of fast-path specs (same dpi & fg) with binary-split fault isolation."""
+    if not specs:
+        return {}, {}
+
+    r, g, b = hex_to_rgb(fg)
+    fg_arg = f"rgb {r / 255:.4f} {g / 255:.4f} {b / 255:.4f}"
+    body = "\n".join(_wrap_preview(s) for s in specs)
+    if fmt_path is not None:
+        src = f"\\begin{{document}}\n{body}\n\\end{{document}}\n"
+        cmd = ["latex", "-no-shell-escape", f"-fmt={fmt_path}", "-interaction=nonstopmode", "-halt-on-error", "doc.tex"]
+    else:
+        src = (
+            "\\documentclass[12pt]{article}\n"
+            f"\\usepackage{{{BASE_PACKAGES}}}\n"
+            "\\usepackage[active,tightpage]{preview}\n"
+            "\\usepackage{varwidth}\n"
+            "\\pagestyle{empty}\n"
+            f"{preamble}\n"
+            f"\\begin{{document}}\n{body}\n\\end{{document}}\n"
+        )
+        cmd = ["latex", "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error", "doc.tex"]
+
+    with tempfile.TemporaryDirectory(prefix="ltx-fast-") as td:
+        tp = Path(td)
+        (tp / "doc.tex").write_text(src, encoding="utf-8")
+        try:
+            rl = subprocess.run(cmd, cwd=td, env=_safe_tex_env(), capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            rl = None
+            err_msg = str(exc)
+        else:
+            err_msg = ""
+
+        # If a precompiled format failed due to a stale TeX Live engine, retry without fmt once
+        if rl is not None and rl.returncode != 0 and fmt_path is not None and "stymied" in rl.stdout.lower():
+            try:
+                fmt_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return _compile_fast_group(specs, dpi, fg, preamble, None)
+
+        if rl is None or rl.returncode != 0 or not (tp / "doc.dvi").is_file():
+            if len(specs) == 1:
+                s = specs[0]
+                if not err_msg and rl is not None:
+                    err_lines = [ln for ln in rl.stdout.splitlines() if ln.startswith("!") or "Error" in ln]
+                    err_msg = "\n".join(err_lines[:4]) or "latex failed"
+                # Try rich engine once if latex complained about unknown control sequence
+                glyph, rerr = _compile_rich_single(s, preamble)
+                if glyph is not None:
+                    return {_spec_key(s): glyph}, {}
+                return {}, {_spec_key(s): err_msg or rerr}
+            mid = len(specs) // 2
+            g1, e1 = _compile_fast_group(specs[:mid], dpi, fg, preamble, fmt_path)
+            g2, e2 = _compile_fast_group(specs[mid:], dpi, fg, preamble, fmt_path)
+            g1.update(g2)
+            e1.update(e2)
+            return g1, e1
+
+        try:
+            rd = subprocess.run(
+                [
+                    "dvipng", "--truecolor", "-D", str(dpi),
+                    "-T", "tight", "-bg", "Transparent",
+                    "-fg", fg_arg, "--depth", "--height",
+                    "-o", "p-%d.png", "doc.dvi",
+                ],
+                cwd=td,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {}, {_spec_key(s): str(exc) for s in specs}
+
+        metrics: dict[int, tuple[int, int]] = {}
+        for pm in DVIPNG_PAGE_RE.finditer(rd.stdout):
+            metrics[int(pm.group(1))] = (int(pm.group(2)), int(pm.group(3)))
+
+        ps_warn = "PostScript" in (rd.stderr + rd.stdout) or "warning: unimplemented" in (rd.stderr + rd.stdout).lower()
+
+        glyphs: dict[str, RenderedGlyph] = {}
+        errors: dict[str, str] = {}
+        for idx, s in enumerate(specs, start=1):
+            key = _spec_key(s)
+            pfile = tp / f"p-{idx}.png"
+            if ps_warn or not pfile.is_file():
+                glyph, rerr = _compile_rich_single(s, preamble)
+                if glyph is not None:
+                    glyphs[key] = glyph
+                else:
+                    errors[key] = rerr
+                continue
+            with Image.open(pfile) as raw_im:
+                im = raw_im.convert("RGBA")
+                bbox = im.getbbox()
+                if not bbox:
+                    errors[key] = "empty render"
+                    continue
+                if s.display or s.is_env:
+                    im = im.crop(bbox)
+                    glyphs[key] = _save_cache_entry(key, im, depth=0, height=im.height, has_baseline=False)
+                else:
+                    # Crop horizontally only so dvipng vertical baseline metrics remain exact
+                    im = im.crop((bbox[0], 0, bbox[2], im.height))
+                    depth, height = metrics.get(idx, (0, im.height))
+                    glyphs[key] = _save_cache_entry(key, im, depth=depth, height=height, has_baseline=(idx in metrics))
+        return glyphs, errors
+
+
+class LatexRenderer:
+    def __init__(
+        self,
+        fg: str,
+        preamble: str = "",
+        no_cache: bool = False,
+        rebuild_fmt: bool = False,
+    ) -> None:
+        self.fg = fg
+        self.preamble = preamble.strip()
+        self.preamble_hash = hashlib.sha256(self.preamble.encode("utf-8")).hexdigest()[:16] if self.preamble else "default"
+        self.no_cache = no_cache
+        self.rebuild_fmt = rebuild_fmt
+        self._fmt_checked = False
+        self._fmt_path: Path | None = None
+        self._mem: dict[str, RenderedGlyph] = {}
+
+    def _get_fmt(self) -> Path | None:
+        if not self._fmt_checked:
+            self._fmt_path = _ensure_format(self.preamble, self.preamble_hash, rebuild=self.rebuild_fmt)
+            self._fmt_checked = True
+            self.rebuild_fmt = False
+        return self._fmt_path
+
+    def render_batch(self, specs: Sequence[RenderSpec]) -> tuple[dict[str, RenderedGlyph], dict[str, str]]:
+        results: dict[str, RenderedGlyph] = {}
+        errors: dict[str, str] = {}
+        missing_fast: dict[tuple[int, str], dict[str, RenderSpec]] = {}
+        missing_rich: dict[str, RenderSpec] = {}
+
+        for s in specs:
+            key = _spec_key(s)
+            if key in results or key in errors:
+                continue
+            unsafe = _check_unsafe(s.expr)
+            if unsafe is not None:
+                errors[key] = unsafe
+                continue
+            if not self.no_cache:
+                if key in self._mem:
+                    results[key] = self._mem[key]
+                    continue
+                cached = _load_cache_entry(key)
+                if cached is not None:
+                    self._mem[key] = cached
+                    results[key] = cached
+                    continue
+            if _needs_rich_engine(s.expr, s.is_env):
+                missing_rich[key] = s
+            else:
+                missing_fast.setdefault((s.dpi, s.fg), {})[key] = s
+
+        if missing_fast:
+            fmt = self._get_fmt()
+            for (dpi, fg), group in missing_fast.items():
+                g, e = _compile_fast_group(list(group.values()), dpi, fg, self.preamble, fmt)
+                results.update(g)
+                self._mem.update(g)
+                errors.update(e)
+
+        for key, s in missing_rich.items():
+            glyph, err = _compile_rich_single(s, self.preamble)
+            if glyph is not None:
+                results[key] = glyph
+                self._mem[key] = glyph
+            else:
+                errors[key] = err
+
+        return results, errors
+
+
+# ---------------------------------------------------------------------------
+# Canvas placement & Kitty graphics protocol
+# ---------------------------------------------------------------------------
+
+def _bg_rgba(bg_hex: str | None) -> tuple[int, int, int, int]:
+    if not bg_hex:
+        return (0, 0, 0, 0)
+    r, g, b = hex_to_rgb(bg_hex)
+    return (r, g, b, 255)
+
+
+def layout_inline_glyph(
+    glyph: RenderedGlyph,
+    tm: TermMetrics,
+    bg_hex: str | None = None,
+) -> tuple[bytes, int, int, bool]:
+    """Return (png_bytes, cols, rows, promoted_to_display) padded to exact cell multiples."""
+    with Image.open(glyph.png_path) as raw_im:
+        im = raw_im.convert("RGBA")
+
+    ch = tm.ch
+    cw = tm.cw
+    max_w = max(cw * 2, (tm.cols - 2) * cw)
+    pad_x = 2
+    depth = glyph.depth
+    height = glyph.height
+
+    # Auto-promote very tall inline expressions (e.g. matrices, displaystyle integrals)
+    if im.height > ch * MAX_INLINE_HEIGHT_RATIO or im.width + pad_x * 2 > max_w:
+        png, cols, rows = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=2)
+        return png, cols, rows, True
+
+    # Gently scale down if slightly taller than 1 terminal cell so adjacent lines never overlap
+    avail_h = max(8, ch - 2)
+    if im.height > avail_h:
+        ratio = avail_h / im.height
+        new_w = max(1, round(im.width * ratio))
+        new_h = max(1, round(im.height * ratio))
+        im = im.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        depth = round(depth * ratio)
+        height = round(height * ratio)
+
+    cols = max(1, math.ceil((im.width + pad_x * 2) / cw))
+    canvas_w = cols * cw
+    canvas_h = ch
+    canvas = Image.new("RGBA", (canvas_w, canvas_h), _bg_rgba(bg_hex))
+
+    paste_x = max(0, (canvas_w - im.width) // 2)
+    if glyph.has_baseline:
+        baseline_y = round(BASELINE_RATIO * ch)
+        paste_y = baseline_y - height
+        paste_y = max(0, min(canvas_h - im.height, paste_y))
+    else:
+        paste_y = max(0, (canvas_h - im.height) // 2)
+
+    canvas.alpha_composite(im, (paste_x, paste_y))
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG")
+    return buf.getvalue(), cols, 1, False
+
+
+def layout_display_glyph(
+    glyph: RenderedGlyph,
+    tm: TermMetrics,
+    bg_hex: str | None = None,
+    indent: int = 2,
+) -> tuple[bytes, int, int]:
+    """Return (png_bytes, cols, rows) for a display math block fitted inside terminal width."""
+    with Image.open(glyph.png_path) as raw_im:
+        im = raw_im.convert("RGBA")
+
+    cw = tm.cw
+    ch = tm.ch
+    pad_x = 6
+    pad_y = 6
+    max_w = max(cw * 8, (tm.cols - indent - 1) * cw - pad_x * 2)
+    max_h = max(ch * 4, (tm.rows - 3) * ch - pad_y * 2)
+
+    scale = min(1.0, max_w / max(1, im.width), max_h / max(1, im.height))
+    if scale < 1.0:
+        im = im.resize(
+            (max(1, round(im.width * scale)), max(1, round(im.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+
+    cols = max(1, math.ceil((im.width + pad_x * 2) / cw))
+    rows = max(1, math.ceil((im.height + pad_y * 2) / ch))
+    canvas_w = cols * cw
+    canvas_h = rows * ch
+    canvas = Image.new("RGBA", (canvas_w, canvas_h), _bg_rgba(bg_hex))
+
+    paste_x = max(0, (canvas_w - im.width) // 2)
+    paste_y = max(0, (canvas_h - im.height) // 2)
+    canvas.alpha_composite(im, (paste_x, paste_y))
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG")
+    return buf.getvalue(), cols, rows
+
+
+def render_export_png(
+    glyph: RenderedGlyph,
+    bg_hex: str | None = None,
+    card: bool = False,
+    theme: dict[str, str] | None = None,
+) -> bytes:
+    with Image.open(glyph.png_path) as raw_im:
+        im = raw_im.convert("RGBA")
+        bbox = im.getbbox()
+        if bbox:
+            im = im.crop(bbox)
+    if card:
+        pal = theme or load_theme()
+        bg = bg_hex or pal["BG"]
+        border = pal.get("BG_SELECTED", DEFAULT_BORDER)
+        pad_x, pad_y = 32, 24
+        cw, ch = im.width + pad_x * 2, im.height + pad_y * 2
+        canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(canvas)
+        r_bg = (*hex_to_rgb(bg), 255)
+        r_bd = (*hex_to_rgb(border), 255)
+        draw.rounded_rectangle((1, 1, cw - 2, ch - 2), radius=18, fill=r_bg, outline=r_bd, width=2)
+        canvas.alpha_composite(im, (pad_x, pad_y))
+        out_im = canvas
+    elif bg_hex:
+        pad = 20
+        canvas = Image.new("RGBA", (im.width + pad * 2, im.height + pad * 2), _bg_rgba(bg_hex))
+        canvas.alpha_composite(im, (pad, pad))
+        out_im = canvas
+    else:
+        pad = 8
+        canvas = Image.new("RGBA", (im.width + pad * 2, im.height + pad * 2), (0, 0, 0, 0))
+        canvas.alpha_composite(im, (pad, pad))
+        out_im = canvas
+    buf = io.BytesIO()
+    out_im.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def kitty_image_seq(png_bytes: bytes, cols: int, rows: int) -> str:
+    b64 = base64.b64encode(png_bytes).decode("ascii")
+    chunk_size = 4096
+    parts: list[str] = []
+    total = len(b64)
+    offset = 0
+    first = True
+    while offset < total:
+        chunk = b64[offset:offset + chunk_size]
+        offset += chunk_size
+        more = 1 if offset < total else 0
+        if first:
+            parts.append(f"\x1b_Ga=T,f=100,t=d,q=2,c={cols},r={rows},m={more};{chunk}\x1b\\")
+            first = False
+        else:
+            parts.append(f"\x1b_Gm={more};{chunk}\x1b\\")
+    if not parts:
+        return ""
+    return "".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Text emitter (tracks cursor column for clean wrapping around inline images)
+# ---------------------------------------------------------------------------
+
+def advance_col(raw: str, col: int, term_cols: int) -> int:
+    pos = 0
+    for m in ANSI_RE.finditer(raw):
+        s, e = m.span()
+        if s > pos:
+            col = _advance_plain_col(raw[pos:s], col, term_cols)
+        pos = e
+    if pos < len(raw):
+        col = _advance_plain_col(raw[pos:], col, term_cols)
+    return col
+
+
+def _advance_plain_col(seg: str, col: int, term_cols: int) -> int:
+    for ch in seg:
+        if ch == "\n" or ch == "\r":
+            col = 0
+        elif ch == "\t":
+            col = ((col // 8) + 1) * 8
+        else:
+            col += char_display_width(ch)
+        if col >= term_cols and term_cols > 0:
+            col %= term_cols
+    return col
+
+
+def extract_tex_preamble(text: str) -> tuple[str, str]:
+    """For .tex files with \\begin{document}, extract macro definitions and body."""
+    m_begin = re.search(r"\\begin\{document\}", text)
+    if not m_begin:
+        return "", text
+    head = text[:m_begin.start()]
+    body = text[m_begin.end():]
+    m_end = re.search(r"\\end\{document\}", body)
+    if m_end:
+        body = body[:m_end.start()]
+    macros: list[str] = []
+    for line in head.splitlines():
+        st = line.strip()
+        if re.match(r"^\\(?:newcommand|renewcommand|providecommand|DeclareMathOperator|DeclarePairedDelimiter)\b", st):
+            macros.append(st)
+    return "\n".join(macros), body
+
+
+def render_text_chunk(
+    raw: str,
+    renderer: LatexRenderer,
+    tm: TermMetrics,
+    inline_dpi: int,
+    display_dpi: int,
+    bg_hex: str | None = None,
+    indent: int = 2,
+    center: bool = False,
+    strict: bool = False,
+    col: int = 0,
+    stats: dict[str, int] | None = None,
+) -> tuple[str, int, list[str]]:
+    """Render all LaTeX spans inside `raw` into Kitty graphics sequences."""
+    if not tm.is_kitty:
+        return raw, advance_col(raw, col, tm.cols), []
+
+    plain, idx_map = strip_ansi_with_map(raw)
+    spans = scan_math(plain)
+    if not spans:
+        return raw, advance_col(raw, col, tm.cols), []
+
+    specs = [
+        RenderSpec(
+            expr=sp.expr,
+            display=sp.display,
+            is_env=sp.is_env,
+            dpi=display_dpi if sp.display else inline_dpi,
+            fg=renderer.fg,
+            preamble_hash=renderer.preamble_hash,
+        )
+        for sp in spans
+    ]
+    glyphs, errors = renderer.render_batch(specs)
+
+    out: list[str] = []
+    err_list: list[str] = []
+    cursor = 0
+
+    for sp, spec in zip(spans, specs):
+        raw_start = idx_map[sp.start]
+        raw_end = idx_map[sp.end]
+        if raw_start > cursor:
+            before = raw[cursor:raw_start]
+            out.append(before)
+            col = advance_col(before, col, tm.cols)
+
+        key = _spec_key(spec)
+        glyph = glyphs.get(key)
+        if glyph is None:
+            if strict and key in errors:
+                err_list.append(f"{sp.expr!r}: {errors[key]}")
+            raw_span = raw[raw_start:raw_end]
+            out.append(raw_span)
+            col = advance_col(raw_span, col, tm.cols)
+            cursor = raw_end
+            continue
+
+        if stats is not None:
+            stats["rendered"] = stats.get("rendered", 0) + 1
+
+        inner_sgr = extract_sgr(raw[raw_start:raw_end])
+
+        if sp.display:
+            png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent)
+            if sp.is_whole_line and out:
+                # Drop leading indentation on a display-only line so we don't emit a spurious blank line
+                last = out[-1]
+                nl_pos = last.rfind("\n")
+                prefix = last[:nl_pos + 1] if nl_pos != -1 else ""
+                suffix = last[nl_pos + 1:]
+                if strip_ansi_with_map(suffix)[0].strip() == "":
+                    out[-1] = prefix + extract_sgr(suffix)
+                    col = 0
+            if col > 0:
+                out.append("\n")
+                col = 0
+            pad_cols = max(0, (tm.cols - ic) // 2) if center else indent
+            if pad_cols > 0:
+                out.append(" " * pad_cols)
+            out.append(kitty_image_seq(png, ic, ir))
+            if inner_sgr:
+                out.append(inner_sgr)
+            out.append("\n")
+            col = 0
+            # Skip a single immediately following newline so we don't double-blank display blocks
+            if raw_end < len(raw) and raw[raw_end] == "\n":
+                raw_end += 1
+        else:
+            png, ic, ir, promoted = layout_inline_glyph(glyph, tm, bg_hex=bg_hex)
+            if promoted:
+                if col > 0:
+                    out.append("\n")
+                    col = 0
+                pad_cols = max(0, (tm.cols - ic) // 2) if center else indent
+                if pad_cols > 0:
+                    out.append(" " * pad_cols)
+                out.append(kitty_image_seq(png, ic, ir))
+                if inner_sgr:
+                    out.append(inner_sgr)
+                out.append("\n")
+                col = 0
+            else:
+                if col > 0 and col + ic > tm.cols:
+                    out.append("\n")
+                    col = 0
+                out.append(kitty_image_seq(png, ic, ir))
+                if inner_sgr:
+                    out.append(inner_sgr)
+                col += ic
+                if col >= tm.cols:
+                    col = tm.cols
+
+        cursor = raw_end
+
+    if cursor < len(raw):
+        tail = raw[cursor:]
+        out.append(tail)
+        col = advance_col(tail, col, tm.cols)
+
+    return "".join(out), col, err_list
+
+
+# ---------------------------------------------------------------------------
+# Markdown (glow) + inline LaTeX mode (texmd)
+# ---------------------------------------------------------------------------
+
+TRAILING_ANSI_SPACE_RE = re.compile(r"(?:\x1b\[(?:[0-9;]*3[0-9][0-9;]*|38;[^m]*|0*)m|[ \t])+$")
+
+
+def _strip_glow_padding(line: str) -> str:
+    m = TRAILING_ANSI_SPACE_RE.search(line)
+    if not m:
+        return line
+    head = line[:m.start()]
+    # Only strip if the trailing match didn't contain a background color code
+    tail = m.group(0)
+    if re.search(r"\x1b\[[0-9;]*4[0-9]", tail):
+        return line
+    return head + ("\x1b[0m" if "\x1b[" in tail and head else "")
+
+
+def render_markdown(
+    text: str,
+    renderer: LatexRenderer,
+    tm: TermMetrics,
+    inline_dpi: int,
+    display_dpi: int,
+    bg_hex: str | None = None,
+    indent: int = 2,
+    center: bool = False,
+    width: int | None = None,
+) -> str:
+    glow = shutil.which("glow")
+    if not glow or not tm.is_kitty:
+        rendered, _, _ = render_text_chunk(text, renderer, tm, inline_dpi, display_dpi, bg_hex, indent, center)
+        return rendered
+
+    spans = scan_math(text)
+    if not spans:
+        env = os.environ.copy()
+        env["CLICOLOR_FORCE"] = "1"
+        w = width or max(40, min(110, tm.cols - 2))
+        res = subprocess.run([glow, "-s", "dark", "-w", str(w), "-"], input=text, text=True, capture_output=True, env=env)
+        return res.stdout if res.returncode == 0 else text
+
+    specs = [
+        RenderSpec(
+            expr=sp.expr,
+            display=sp.display,
+            is_env=sp.is_env,
+            dpi=display_dpi if sp.display else inline_dpi,
+            fg=renderer.fg,
+            preamble_hash=renderer.preamble_hash,
+        )
+        for sp in spans
+    ]
+    glyphs, _ = renderer.render_batch(specs)
+
+    # Pre-layout and substitute width-matched alphanumeric placeholders (safe from markdown emphasis)
+    replacements: dict[str, tuple[str, bool, int]] = {}
+    masked: list[str] = []
+    cur = 0
+    for idx, (sp, spec) in enumerate(zip(spans, specs)):
+        masked.append(text[cur:sp.start])
+        glyph = glyphs.get(_spec_key(spec))
+        if glyph is None:
+            masked.append(text[sp.start:sp.end])
+            cur = sp.end
+            continue
+        if sp.display:
+            token = f"LTXDP{idx}Z"
+            png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent)
+            replacements[token] = (kitty_image_seq(png, ic, ir), True, ic)
+            masked.append(f"\n\n{token}\n\n")
+        else:
+            png, ic, ir, promoted = layout_inline_glyph(glyph, tm, bg_hex=bg_hex)
+            if promoted:
+                token = f"LTXDP{idx}Z"
+                replacements[token] = (kitty_image_seq(png, ic, ir), True, ic)
+                masked.append(f"\n\n{token}\n\n")
+            else:
+                base = f"LTXIN{idx}"
+                pad_n = max(1, ic - len(base) - 1)
+                token = f"{base}{'Q' * pad_n}Z"
+                replacements[token] = (kitty_image_seq(png, ic, ir), False, ic)
+                masked.append(token)
+        cur = sp.end
+    masked.append(text[cur:])
+
+    env = os.environ.copy()
+    env["CLICOLOR_FORCE"] = "1"
+    w = width or max(40, min(110, tm.cols - 2))
+    res = subprocess.run([glow, "-s", "dark", "-w", str(w), "-"], input="".join(masked), text=True, capture_output=True, env=env)
+    styled = res.stdout if res.returncode == 0 else "".join(masked)
+
+    if not replacements:
+        return styled
+
+    tok_re = re.compile("|".join(re.escape(k) for k in replacements))
+    out_lines: list[str] = []
+    for line in styled.splitlines():
+        clean_line = _strip_glow_padding(line)
+        plain_line, _ = strip_ansi_with_map(clean_line)
+        stripped_plain = plain_line.strip()
+        if stripped_plain in replacements and replacements[stripped_plain][1]:
+            seq, _, ic = replacements[stripped_plain]
+            pad_cols = max(0, (tm.cols - ic) // 2) if center else indent
+            out_lines.append(f"{' ' * pad_cols}{seq}")
+        else:
+            out_lines.append(tok_re.sub(lambda m: replacements[m.group(0)][0], clean_line))
+    return "\n".join(out_lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Streaming, Overlay, & Interactive REPL
+# ---------------------------------------------------------------------------
+
+def stream_stdin(
+    renderer: LatexRenderer,
+    tm: TermMetrics,
+    inline_dpi: int,
+    display_dpi: int,
+    bg_hex: str | None,
+    indent: int,
+    center: bool,
+    strict: bool,
+) -> int:
+    fd = sys.stdin.fileno()
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    buf = ""
+    col = 0
+    had_err = False
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            buf += decoder.decode(b"", final=True)
+            break
+        buf += decoder.decode(chunk)
+        # Coalesce immediately available bytes (so cat/echo/pipes batch into a single latex call)
+        while select.select([fd], [], [], 0.015)[0]:
+            more = os.read(fd, 65536)
+            if not more:
+                break
+            buf += decoder.decode(more)
+
+        if "\n" not in buf:
+            continue
+        last_nl = buf.rfind("\n") + 1
+        candidate = buf[:last_nl]
+        if has_unclosed_block(candidate) and len(candidate) < 65536:
+            continue
+        buf = buf[last_nl:]
+        rendered, col, errs = render_text_chunk(
+            candidate, renderer, tm, inline_dpi, display_dpi, bg_hex, indent, center, strict, col
+        )
+        sys.stdout.write(rendered)
+        sys.stdout.flush()
+        for e in errs:
+            had_err = True
+            sys.stderr.write(f"ltx: {e}\n")
+
+    if buf:
+        rendered, _, errs = render_text_chunk(
+            buf, renderer, tm, inline_dpi, display_dpi, bg_hex, indent, center, strict, col
+        )
+        sys.stdout.write(rendered)
+        sys.stdout.flush()
+        for e in errs:
+            had_err = True
+            sys.stderr.write(f"ltx: {e}\n")
+    return 1 if had_err else 0
+
+
+def run_overlay(
+    renderer: LatexRenderer,
+    tm: TermMetrics,
+    theme: dict[str, str],
+    inline_dpi: int,
+    display_dpi: int,
+    bg_hex: str | None,
+    indent: int,
+    center: bool,
+) -> int:
+    dim = ansi_fg(theme["FG_DARK"])
+    acc = ansi_fg(theme["ACCENT"])
+    rst = "\x1b[0m"
+
+    raw = sys.stdin.read()
+    # Trim trailing blank lines (including ANSI-only whitespace lines)
+    lines = raw.splitlines()
+    while lines and strip_ansi_with_map(lines[-1])[0].strip() == "":
+        lines.pop()
+    raw = "\n".join(lines) + ("\n" if lines else "")
+
+    sys.stdout.write(f"\r{dim}Rendering LaTeX…{rst}")
+    sys.stdout.flush()
+
+    stats: dict[str, int] = {"rendered": 0}
+    if raw:
+        rendered, _, _ = render_text_chunk(
+            raw, renderer, tm, inline_dpi, display_dpi, bg_hex, indent, center, False, 0, stats
+        )
+    else:
+        rendered = f"\n  {dim}Nothing on screen to render.{rst}\n"
+
+    sys.stdout.write("\r\x1b[2K")
+    sys.stdout.write(rendered)
+    count = stats["rendered"]
+    noun = "equation" if count == 1 else "equations"
+    rule_w = max(20, tm.cols)
+    label = f" ltx · {count} {noun} rendered · q / Esc close · wheel / Shift+PgUp scroll "
+    dash_n = max(2, rule_w - len(label))
+    left_d = dash_n // 2
+    right_d = dash_n - left_d
+    if not rendered.endswith("\n"):
+        sys.stdout.write("\n")
+    sys.stdout.write(f"\n{dim}{'─' * left_d}{acc} ltx {dim}· {count} {noun} rendered · q / Esc close · wheel / Shift+PgUp scroll {'─' * right_d}{rst}")
+    sys.stdout.flush()
+
+    # Wait on /dev/tty in cbreak mode (keeps Kitty normal-screen scrollback active)
+    try:
+        tfd = os.open("/dev/tty", os.O_RDONLY)
+    except OSError:
+        return 0
+    old = termios.tcgetattr(tfd)
+    try:
+        tty.setcbreak(tfd)
+        while True:
+            ch = os.read(tfd, 1)
+            if not ch or ch in (b"q", b"Q", b"\x03", b"\x04", b"\r", b"\n"):
+                break
+            if ch == b"\x1b":
+                # Ignore arrow/function/mouse escape sequences; close on standalone Esc
+                if select.select([tfd], [], [], 0.025)[0]:
+                    os.read(tfd, 64)
+                    continue
+                break
+    finally:
+        termios.tcsetattr(tfd, termios.TCSADRAIN, old)
+        os.close(tfd)
+    return 0
+
+
+def copy_png_to_clipboard(png_bytes: bytes) -> bool:
+    wl_copy = shutil.which("wl-copy")
+    if wl_copy:
+        res = subprocess.run([wl_copy, "-t", "image/png"], input=png_bytes, capture_output=True)
+        return res.returncode == 0
+    xclip = shutil.which("xclip")
+    if xclip:
+        res = subprocess.run([xclip, "-selection", "clipboard", "-t", "image/png"], input=png_bytes, capture_output=True)
+        return res.returncode == 0
+    return False
+
+
+def strip_outer_delims(expr: str) -> tuple[str, bool | None, bool]:
+    """If expr is a single wrapped LaTeX span, return (inner, forced_display, is_env)."""
+    s = expr.strip()
+    if s.startswith("$$") and s.endswith("$$") and len(s) > 4:
+        return s[2:-2].strip(), True, False
+    if s.startswith(r"\[") and s.endswith(r"\]") and len(s) > 4:
+        return s[2:-2].strip(), True, False
+    if s.startswith(r"\(") and s.endswith(r"\)") and len(s) > 4:
+        return s[2:-2].strip(), False, False
+    if s.startswith("$") and s.endswith("$") and len(s) > 2 and not s.startswith("$$"):
+        if "$" not in s[1:-1].replace(r"\$", ""):
+            return s[1:-1].strip(), False, False
+    em = ENV_BEGIN_RE.match(s)
+    if em and em.group(1) in MATH_ENVS and s.endswith(f"\\end{{{em.group(1)}}}"):
+        return s, True, True
+    return s, None, False
+
+
+def run_repl(
+    renderer: LatexRenderer,
+    theme: dict[str, str],
+    scale: float,
+    bg_hex: str | None,
+    indent: int,
+    center: bool,
+    force_kitty: bool,
+) -> int:
+    try:
+        import readline
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        if HISTORY_FILE.is_file():
+            readline.read_history_file(HISTORY_FILE)
+        readline.set_history_length(500)
+    except Exception:
+        readline = None
+
+    acc = ansi_fg(theme["ACCENT"])
+    dim = ansi_fg(theme["FG_DARK"])
+    red = ansi_fg("#e68183")
+    grn = ansi_fg("#8ec07c")
+    rst = "\x1b[0m"
+    # Wrap ANSI escapes in \001/\002 so readline calculates prompt width accurately
+    prompt = f"\x01{acc}\x02ltx\x01{rst}\x02 \x01{dim}\x02❯\x01{rst}\x02 "
+
+    display_mode = True
+    last_spec: RenderSpec | None = None
+    print(f"{acc}ltx{rst} {dim}interactive LaTeX · :d display · :i inline · :copy · :scale N · :fg #hex · :clear · :q{rst}")
+
+    try:
+        while True:
+            try:
+                line = input(prompt).strip()
+            except EOFError:
+                print()
+                break
+            except KeyboardInterrupt:
+                print()
+                continue
+            if not line:
+                continue
+            if line in (":q", ":quit", ":exit"):
+                break
+            if line == ":clear":
+                sys.stdout.write("\x1b[2J\x1b[H")
+                sys.stdout.flush()
+                continue
+            if line == ":d":
+                display_mode = True
+                print(f"{dim}mode: display{rst}")
+                continue
+            if line == ":i":
+                display_mode = False
+                print(f"{dim}mode: inline{rst}")
+                continue
+            if line.startswith(":scale "):
+                try:
+                    scale = max(0.3, min(4.0, float(line.split(None, 1)[1])))
+                    print(f"{dim}scale: {scale}{rst}")
+                except ValueError:
+                    print(f"{red}invalid scale{rst}")
+                continue
+            if line.startswith(":fg "):
+                try:
+                    renderer.fg = normalize_hex(line.split(None, 1)[1])
+                    print(f"{dim}fg: {renderer.fg}{rst}")
+                except ValueError as exc:
+                    print(f"{red}{exc}{rst}")
+                continue
+            if line in (":copy", ":card"):
+                if last_spec is None:
+                    print(f"{dim}nothing rendered yet{rst}")
+                    continue
+                hi_spec = RenderSpec(last_spec.expr, last_spec.display, last_spec.is_env, 300, last_spec.fg, last_spec.preamble_hash)
+                g, e = renderer.render_batch([hi_spec])
+                glyph = g.get(_spec_key(hi_spec))
+                if glyph and copy_png_to_clipboard(render_export_png(glyph, bg_hex=bg_hex, card=(line == ":card"), theme=theme)):
+                    print(f"{grn}copied PNG to clipboard{rst}")
+                else:
+                    print(f"{red}copy failed{rst}")
+                continue
+            if line.startswith(":save "):
+                if last_spec is None:
+                    print(f"{dim}nothing rendered yet{rst}")
+                    continue
+                dest = Path(line.split(None, 1)[1]).expanduser()
+                hi_spec = RenderSpec(last_spec.expr, last_spec.display, last_spec.is_env, 300, last_spec.fg, last_spec.preamble_hash)
+                g, _ = renderer.render_batch([hi_spec])
+                glyph = g.get(_spec_key(hi_spec))
+                if glyph:
+                    dest.write_bytes(render_export_png(glyph, bg_hex=bg_hex, theme=theme))
+                    print(f"{grn}saved {dest}{rst}")
+                continue
+            if line == ":help":
+                print(f"{dim}:d display | :i inline | :scale N | :fg #hex | :copy | :card | :save FILE | :clear | :q{rst}")
+                continue
+
+            tm = get_term_metrics(force_kitty)
+            inline_dpi = max(72, round(5.2 * tm.ch * scale))
+            display_dpi = max(96, round(6.5 * tm.ch * scale))
+            spans = scan_math(line)
+            if spans and not (len(spans) == 1 and spans[0].start == 0 and spans[0].end == len(line)):
+                rendered, _, errs = render_text_chunk(line + "\n", renderer, tm, inline_dpi, display_dpi, bg_hex, indent, center, True)
+                sys.stdout.write(rendered)
+                sys.stdout.flush()
+                for e in errs:
+                    print(f"{red}{e}{rst}")
+                continue
+
+            inner, forced_disp, is_env = strip_outer_delims(line)
+            disp = display_mode if forced_disp is None else forced_disp
+            spec = RenderSpec(inner, disp or is_env, is_env, display_dpi if (disp or is_env) else inline_dpi, renderer.fg, renderer.preamble_hash)
+            g, e = renderer.render_batch([spec])
+            key = _spec_key(spec)
+            glyph = g.get(key)
+            if glyph is None:
+                print(f"{red}{e.get(key, 'render failed')}{rst}")
+                continue
+            last_spec = spec
+            if not tm.is_kitty:
+                print(inner)
+                continue
+            if disp or is_env:
+                png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent)
+                pad = " " * (max(0, (tm.cols - ic) // 2) if center else indent)
+                sys.stdout.write(f"{pad}{kitty_image_seq(png, ic, ir)}\n")
+            else:
+                png, ic, ir, _ = layout_inline_glyph(glyph, tm, bg_hex=bg_hex)
+                sys.stdout.write(f"{' ' * indent}{kitty_image_seq(png, ic, ir)}\n")
+            sys.stdout.flush()
+    finally:
+        if readline is not None:
+            try:
+                readline.write_history_file(HISTORY_FILE)
+            except OSError:
+                pass
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint
+# ---------------------------------------------------------------------------
+
+def build_parser(prog: str) -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog=prog,
+        description="Theme-synced inline LaTeX renderer for Kitty (via graphics protocol).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "examples:\n"
+            "  ltx '\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}'\n"
+            "  ltx 'Let $R/I \\cong S$ be a ring isomorphism.'\n"
+            "  ltx --card --copy '\\sum_{n=1}^\\infty \\frac{1}{n^2} = \\frac{\\pi^2}{6}'\n"
+            "  ltx                       # interactive REPL\n"
+            "  texcat notes.md           # render file with inline & display math\n"
+            "  cmd | texcat              # stream-render command output\n"
+            "  texmd notes.md            # render Markdown via glow + inline LaTeX\n"
+            "\n"
+            "Optional custom macros: ~/.config/ltx/preamble.tex\n"
+        ),
+    )
+    p.add_argument("inputs", nargs="*", help="LaTeX expression(s) (ltx) or file path(s) (texcat/texmd)")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("-f", "--filter", action="store_true", help="Treat inputs as files/stdin and render embedded math (texcat)")
+    mode.add_argument("-m", "--md", action="store_true", help="Render Markdown via glow with embedded math (texmd)")
+    mode.add_argument("-r", "--repl", action="store_true", help="Start interactive LaTeX REPL")
+    mode.add_argument("--overlay", action="store_true", help="Kitty overlay mode (read stdin, render, wait for q/Esc)")
+
+    style = p.add_mutually_exclusive_group()
+    style.add_argument("-d", "--display", action="store_true", help="Force display-style math for direct expression")
+    style.add_argument("-i", "--inline", action="store_true", help="Force inline-style math for direct expression")
+
+    p.add_argument("--fg", help="Foreground hex color (default: active ~/.config/theme FG)")
+    p.add_argument("--bg", help="Background hex color (default: transparent)")
+    p.add_argument("--card", action="store_true", help="With --copy/--out, render on a rounded theme-colored card")
+    p.add_argument("-s", "--scale", type=float, default=1.0, help="Size multiplier relative to terminal cell (default: 1.0)")
+    p.add_argument("--dpi", type=int, help="Explicit DPI (overrides auto cell-height scaling)")
+    p.add_argument("--center", action="store_true", help="Center display equations horizontally")
+    p.add_argument("--indent", type=int, default=2, help="Left indent (columns) for display equations (default: 2)")
+    p.add_argument("-w", "--width", type=int, help="Wrap width for texmd (default: terminal width up to 110)")
+    p.add_argument("-p", "--preamble", type=Path, help="Extra LaTeX macro preamble file")
+    p.add_argument("--tex", action="store_true", help="Extract macros/body from \\begin{document}..\\\\end{document}")
+    p.add_argument("-o", "--out", type=Path, help="Save rendered PNG of direct expression to file")
+    p.add_argument("-c", "--copy", action="store_true", help="Copy rendered PNG of direct expression to clipboard")
+    p.add_argument("--force", action="store_true", help="Emit Kitty graphics sequences even if stdout is not a TTY")
+    p.add_argument("--strict", action="store_true", help="Report LaTeX compile errors in filter mode")
+    p.add_argument("--no-cache", action="store_true", help="Bypass cached PNGs")
+    p.add_argument("--rebuild-fmt", action="store_true", help="Rebuild precompiled LaTeX format cache")
+    p.add_argument("--clear-cache", action="store_true", help="Remove cached PNGs and format files")
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    prog = Path(sys.argv[0]).name if sys.argv else "ltx"
+    parser = build_parser(prog)
+    args = parser.parse_args(argv)
+
+    if args.clear_cache:
+        if CACHE_DIR.exists():
+            shutil.rmtree(CACHE_DIR, ignore_errors=True)
+        print(f"Cleared {CACHE_DIR}")
+        if not args.inputs and not args.rebuild_fmt:
+            return 0
+
+    theme = load_theme()
+    try:
+        fg = normalize_hex(args.fg) if args.fg else theme["FG"]
+        bg = normalize_hex(args.bg) if args.bg else None
+    except ValueError as exc:
+        sys.stderr.write(f"{prog}: {exc}\n")
+        return 2
+
+    preamble_parts: list[str] = []
+    if USER_PREAMBLE.is_file():
+        preamble_parts.append(USER_PREAMBLE.read_text(encoding="utf-8", errors="ignore"))
+    if args.preamble:
+        if not args.preamble.is_file():
+            sys.stderr.write(f"{prog}: preamble not found: {args.preamble}\n")
+            return 2
+        preamble_parts.append(args.preamble.read_text(encoding="utf-8", errors="ignore"))
+    base_preamble = "\n".join(p.strip() for p in preamble_parts if p.strip())
+
+    renderer = LatexRenderer(fg=fg, preamble=base_preamble, no_cache=args.no_cache, rebuild_fmt=args.rebuild_fmt)
+
+    if args.rebuild_fmt and not args.inputs and not args.repl and not args.overlay and not args.filter and not args.md:
+        fmt = renderer._get_fmt()
+        if fmt is None:
+            sys.stderr.write(f"{prog}: failed to build precompiled LaTeX format\n")
+            return 1
+        print(f"Built {fmt}")
+        return 0
+
+    is_md = args.md or prog == "texmd"
+    is_filter = args.filter or prog == "texcat"
+
+    tm = get_term_metrics(force_kitty=args.force or args.overlay)
+    scale = max(0.3, min(4.0, args.scale))
+    inline_dpi = args.dpi if args.dpi else max(72, round(5.2 * tm.ch * scale))
+    display_dpi = args.dpi if args.dpi else max(96, round(6.5 * tm.ch * scale))
+
+    if args.overlay:
+        return run_overlay(renderer, tm, theme, inline_dpi, display_dpi, bg, args.indent, args.center)
+
+    if args.repl or (not is_filter and not is_md and not args.inputs and sys.stdin.isatty()):
+        return run_repl(renderer, theme, scale, bg, args.indent, args.center, args.force)
+
+    # Markdown mode (texmd)
+    if is_md:
+        if args.inputs and args.inputs != ["-"]:
+            chunks = []
+            for fp in args.inputs:
+                pth = Path(fp)
+                if not pth.is_file():
+                    sys.stderr.write(f"{prog}: {fp}: No such file\n")
+                    return 1
+                chunks.append(pth.read_text(encoding="utf-8", errors="replace"))
+            content = "\n".join(chunks)
+        else:
+            content = sys.stdin.read()
+        sys.stdout.write(render_markdown(content, renderer, tm, inline_dpi, display_dpi, bg, args.indent, args.center, args.width))
+        sys.stdout.flush()
+        return 0
+
+    # Filter mode (texcat, or ltx reading from pipe with no args)
+    if is_filter or (not args.inputs and not sys.stdin.isatty()):
+        if not args.inputs or args.inputs == ["-"]:
+            if args.tex:
+                raw = sys.stdin.read()
+                macros, body = extract_tex_preamble(raw)
+                r_use = LatexRenderer(fg, (base_preamble + "\n" + macros).strip(), args.no_cache) if macros else renderer
+                rendered, _, errs = render_text_chunk(body, r_use, tm, inline_dpi, display_dpi, bg, args.indent, args.center, args.strict)
+                sys.stdout.write(rendered)
+                for e in errs:
+                    sys.stderr.write(f"{prog}: {e}\n")
+                return 1 if errs else 0
+            return stream_stdin(renderer, tm, inline_dpi, display_dpi, bg, args.indent, args.center, args.strict)
+
+        had_err = False
+        for fp in args.inputs:
+            if fp == "-":
+                if stream_stdin(renderer, tm, inline_dpi, display_dpi, bg, args.indent, args.center, args.strict) != 0:
+                    had_err = True
+                continue
+            pth = Path(fp)
+            if not pth.is_file():
+                sys.stderr.write(f"{prog}: {fp}: No such file\n")
+                had_err = True
+                continue
+            raw = pth.read_text(encoding="utf-8", errors="replace")
+            r_use = renderer
+            if args.tex or pth.suffix.lower() == ".tex":
+                macros, raw = extract_tex_preamble(raw)
+                if macros:
+                    r_use = LatexRenderer(fg, (base_preamble + "\n" + macros).strip(), args.no_cache)
+            rendered, _, errs = render_text_chunk(raw, r_use, tm, inline_dpi, display_dpi, bg, args.indent, args.center, args.strict)
+            sys.stdout.write(rendered)
+            sys.stdout.flush()
+            for e in errs:
+                had_err = True
+                sys.stderr.write(f"{prog}: {fp}: {e}\n")
+        return 1 if had_err else 0
+
+    # Direct expression mode (ltx '...')
+    text = " ".join(args.inputs).strip()
+    if not text:
+        return 0
+
+    # If user passed mixed prose with embedded delimiters (and not --out/--copy/--display/--inline), render inline prose
+    if not (args.out or args.copy or args.display or args.inline):
+        spans = scan_math(text)
+        if spans and not (len(spans) == 1 and spans[0].start == 0 and spans[0].end == len(text)):
+            rendered, _, errs = render_text_chunk(text, renderer, tm, inline_dpi, display_dpi, bg, args.indent, args.center, True)
+            sys.stdout.write(rendered + "\n")
+            sys.stdout.flush()
+            for e in errs:
+                sys.stderr.write(f"{prog}: {e}\n")
+            return 1 if errs else 0
+
+    inner, forced_disp, is_env = strip_outer_delims(text)
+    if args.inline:
+        disp = False
+    elif args.display:
+        disp = True
+    elif forced_disp is not None:
+        disp = forced_disp
+    else:
+        disp = True
+
+    export_mode = bool(args.out or args.copy)
+    dpi = args.dpi if args.dpi else (300 if export_mode else (display_dpi if (disp or is_env) else inline_dpi))
+    spec = RenderSpec(inner, disp or is_env, is_env, dpi, fg, renderer.preamble_hash)
+    glyphs, errors = renderer.render_batch([spec])
+    key = _spec_key(spec)
+    glyph = glyphs.get(key)
+    if glyph is None:
+        sys.stderr.write(f"{prog}: {errors.get(key, 'render failed')}\n")
+        return 1
+
+    if export_mode:
+        png = render_export_png(glyph, bg_hex=bg, card=args.card, theme=theme)
+        if args.out:
+            args.out.write_bytes(png)
+            if not args.copy:
+                sys.stderr.write(f"Saved {args.out}\n")
+        if args.copy:
+            if copy_png_to_clipboard(png):
+                sys.stderr.write("Copied PNG to clipboard\n")
+            else:
+                sys.stderr.write(f"{prog}: wl-copy/xclip failed\n")
+                return 1
+        return 0
+
+    if not tm.is_kitty:
+        sys.stdout.write(text + "\n")
+        return 0
+
+    if disp or is_env:
+        png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg, indent=0 if args.center else args.indent)
+        pad = " " * (max(0, (tm.cols - ic) // 2) if args.center else args.indent)
+        sys.stdout.write(f"{pad}{kitty_image_seq(png, ic, ir)}\n")
+    else:
+        png, ic, ir, _ = layout_inline_glyph(glyph, tm, bg_hex=bg)
+        sys.stdout.write(f"{kitty_image_seq(png, ic, ir)}\n")
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except BrokenPipeError:
+        raise SystemExit(0)
