@@ -12,6 +12,7 @@ Modes (selected automatically by argv[0], arguments, or flags):
                           display LaTeX rendered via Kitty graphics
   tikz [FILES...|CODE]    TikZ renderer for snippets, .tikz/.tex files, stdin,
                           live --watch preview, PNG/SVG/PDF export, and REPL
+  ltx --mcp               Run as a stdio MCP server (render_latex, render_tikz)
 
 Features:
   - Fast batched latex + precompiled .fmt + dvipng --truecolor (~250ms cold)
@@ -61,9 +62,14 @@ USER_PREAMBLE = HOME / ".config" / "ltx" / "preamble.tex"
 CACHE_DIR = HOME / ".cache" / "ltx"
 IMG_CACHE_DIR = CACHE_DIR / "img"
 FMT_DIR = CACHE_DIR / "fmt"
+RENDER_DIR = CACHE_DIR / "renders"
 HISTORY_FILE = CACHE_DIR / "history"
 TIKZ_HISTORY_FILE = CACHE_DIR / "tikz_history"
 RICH_VERSION = 3
+MCP_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+MCP_SERVER_VERSION = "1.0.0"
+MCP_MAX_SOURCE_LEN = 50_000
+MCP_HISTORY_LIMIT = 50
 
 DEFAULT_FG = "#e3dcc8"
 DEFAULT_BG = "#1a1e1c"
@@ -3294,6 +3300,583 @@ def run_tikz_repl(
 
 
 # ---------------------------------------------------------------------------
+# MCP stdio server (JSON-RPC 2.0) for CLI agents
+# ---------------------------------------------------------------------------
+
+MCP_INSTRUCTIONS = (
+    "Render LaTeX math equations and TikZ diagrams (including tikz-cd, pgfplots, "
+    "circuitikz, and forest) into theme-synced rounded card PNG images (plus optional "
+    "SVG or PDF output for TikZ). Use render_latex for equations or multi-line math "
+    "environments and render_tikz for diagrams or plots you want to show visually in "
+    "chat. Both tools return an inline image/png content block along with the saved "
+    "file path and a Markdown image reference under ~/.cache/ltx/renders/."
+)
+
+MCP_TOOLS: list[dict[str, object]] = [
+    {
+        "name": "render_latex",
+        "description": (
+            "Render a LaTeX math expression or math environment (such as align*, "
+            "pmatrix, tikzcd, or \\cancel) to a PNG image (default: rounded "
+            "theme-colored card). Returns an inline PNG image block, the saved file "
+            "path, and a Markdown image reference."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "latex": {
+                    "type": "string",
+                    "description": "LaTeX math expression or environment. Outer $...$, $$...$$, \\(...\\), or \\[...\\] delimiters are stripped automatically.",
+                },
+                "display": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Render in display style (true) or inline style (false).",
+                },
+                "card": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Render on a rounded theme-colored card for readability on any chat background. Set false for a transparent (or solid bg) PNG.",
+                },
+                "light": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Use a white background with dark foreground (unless fg/bg override it).",
+                },
+                "dpi": {
+                    "type": "integer",
+                    "default": 300,
+                    "minimum": 72,
+                    "maximum": 600,
+                    "description": "Output resolution in DPI (72–600).",
+                },
+                "fg": {
+                    "type": "string",
+                    "description": "Foreground hex color (e.g. #e3dcc8). Defaults to the active theme foreground.",
+                },
+                "bg": {
+                    "type": "string",
+                    "description": "Background/card hex color (e.g. #1a1e1c). Defaults to the active theme background when card is true.",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Short alt-text label used in the returned Markdown image reference.",
+                },
+            },
+            "required": ["latex"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "title": "Render LaTeX",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "render_tikz",
+        "description": (
+            "Render a TikZ diagram (or tikz-cd, pgfplots/axis, circuitikz, forest, "
+            "tikz-3dplot, or standalone .tex snippet) to a PNG image (default: rounded "
+            "theme-colored card), optionally also saving SVG or PDF. arrows.meta, "
+            "positioning, and calc are preloaded; black/white are adapted for dark "
+            "themes unless light or raw_colors is true."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": "Bare TikZ commands, a diagram environment, or a standalone .tex snippet.",
+                },
+                "libraries": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Extra TikZ libraries to load (e.g. [\"shapes.geometric\", \"decorations.pathreplacing\"]).",
+                },
+                "card": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Render the PNG on a rounded theme-colored card.",
+                },
+                "light": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Render on a white background with dark foreground (disables dark-theme color adaptation).",
+                },
+                "raw_colors": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Keep explicit black/white colors unchanged on dark themes.",
+                },
+                "dpi": {
+                    "type": "integer",
+                    "default": 220,
+                    "minimum": 72,
+                    "maximum": 600,
+                    "description": "PNG raster resolution in DPI (72–600).",
+                },
+                "border": {
+                    "type": "number",
+                    "default": 4,
+                    "minimum": 0,
+                    "maximum": 72,
+                    "description": "Standalone border padding in pt (0–72).",
+                },
+                "fg": {
+                    "type": "string",
+                    "description": "Foreground hex color.",
+                },
+                "bg": {
+                    "type": "string",
+                    "description": "Background/card hex color.",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["png", "svg", "pdf"],
+                    "default": "png",
+                    "description": "Primary saved file format. When svg or pdf, a PNG preview image block is still returned for inline display.",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Short alt-text label used in the returned Markdown image reference.",
+                },
+            },
+            "required": ["code"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "title": "Render TikZ",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+]
+
+
+def _mcp_alt_text(title: object, fallback: str) -> str:
+    if not isinstance(title, str) or not title.strip():
+        return fallback
+    cleaned = re.sub(r"[\r\n\t]+", " ", title).strip()
+    cleaned = cleaned.replace("[", "(").replace("]", ")")
+    return cleaned[:160] or fallback
+
+
+def _mcp_bool(args: dict[str, object], name: str, default: bool) -> bool:
+    if name not in args or args[name] is None:
+        return default
+    val = args[name]
+    if not isinstance(val, bool):
+        raise ValueError(f"{name} must be a boolean")
+    return val
+
+
+def _mcp_int(args: dict[str, object], name: str, default: int, lo: int, hi: int) -> int:
+    if name not in args or args[name] is None:
+        return default
+    val = args[name]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(f"{name} must be an integer")
+    if val < lo or val > hi:
+        raise ValueError(f"{name} must be between {lo} and {hi}")
+    return val
+
+
+def _mcp_float(args: dict[str, object], name: str, lo: float, hi: float) -> float | None:
+    if name not in args or args[name] is None:
+        return None
+    val = args[name]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a number")
+    fval = float(val)
+    if not math.isfinite(fval) or fval < lo or fval > hi:
+        raise ValueError(f"{name} must be between {lo:g} and {hi:g}")
+    return fval
+
+
+def _mcp_hex(args: dict[str, object], name: str) -> str | None:
+    if name not in args or args[name] is None:
+        return None
+    val = args[name]
+    if not isinstance(val, str):
+        raise ValueError(f"{name} must be a hex color string")
+    return normalize_hex(val)
+
+
+def _mcp_load_preamble(extra_preamble_path: Path | None) -> str:
+    parts: list[str] = []
+    if USER_PREAMBLE.is_file():
+        parts.append(USER_PREAMBLE.read_text(encoding="utf-8", errors="ignore"))
+    if extra_preamble_path is not None and extra_preamble_path.is_file():
+        parts.append(extra_preamble_path.read_text(encoding="utf-8", errors="ignore"))
+    return "\n".join(p.strip() for p in parts if p.strip())
+
+
+def _mcp_write_render_png(
+    glyph: RenderedGlyph,
+    bg_hex: str | None,
+    card: bool,
+    theme: dict[str, str],
+    no_cache: bool,
+) -> tuple[Path, bytes, tuple[int, int]]:
+    RENDER_DIR.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(
+        f"render-v{RICH_VERSION}|{glyph.png_path.name}|{bg_hex or ''}|{card}|"
+        f"{theme.get('BG', '')}|{theme.get('BG_SELECTED', '')}".encode("utf-8")
+    ).hexdigest()[:24]
+    out_path = RENDER_DIR / f"{key}.png"
+    if not no_cache and out_path.is_file():
+        data = out_path.read_bytes()
+    else:
+        data = render_export_png(glyph, bg_hex=bg_hex, card=card, theme=theme)
+        tmp = RENDER_DIR / f".{key}.{os.getpid()}.png"
+        tmp.write_bytes(data)
+        os.replace(tmp, out_path)
+    with Image.open(io.BytesIO(data)) as im:
+        size = im.size
+    return out_path, data, size
+
+
+def _mcp_atomic_write_json(path: Path, payload: object) -> None:
+    data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    tmp.write_bytes(data)
+    os.replace(tmp, path)
+
+
+def _mcp_record_render(
+    out_path: Path,
+    *,
+    kind: str,
+    title: str,
+    width: int,
+    height: int,
+    dpi: int,
+    source: str,
+) -> None:
+    if os.environ.get("LTX_MCP_NO_RECORD") == "1":
+        return
+    try:
+        os.utime(out_path, None)
+        entry = {
+            "path": str(out_path),
+            "kind": kind,
+            "title": title,
+            "width": width,
+            "height": height,
+            "dpi": dpi,
+            "source": source.strip()[:500],
+            "timestamp": time.time(),
+            "pid": os.getpid(),
+        }
+        hist_path = RENDER_DIR / "history.json"
+        history: list[dict[str, object]] = []
+        if hist_path.is_file():
+            try:
+                loaded = json.loads(hist_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(loaded, list):
+                    history = [
+                        item for item in loaded
+                        if isinstance(item, dict) and item.get("path") != entry["path"]
+                    ]
+            except (OSError, ValueError):
+                history = []
+        history.insert(0, entry)
+        del history[MCP_HISTORY_LIMIT:]
+        _mcp_atomic_write_json(hist_path, history)
+        _mcp_atomic_write_json(RENDER_DIR / "latest.json", entry)
+    except OSError:
+        pass
+
+
+def _mcp_tool_error(message: str) -> dict[str, object]:
+    return {"content": [{"type": "text", "text": message}], "isError": True}
+
+
+def _mcp_handle_render_latex(
+    args: dict[str, object],
+    extra_preamble_path: Path | None,
+    no_cache: bool,
+    state: dict[str, object],
+) -> dict[str, object]:
+    raw = args.get("latex")
+    if not isinstance(raw, str) or not raw.strip():
+        return _mcp_tool_error("latex must be a non-empty string")
+    if len(raw) > MCP_MAX_SOURCE_LEN:
+        return _mcp_tool_error(f"latex exceeds maximum length of {MCP_MAX_SOURCE_LEN} characters")
+
+    try:
+        card = _mcp_bool(args, "card", True)
+        light = _mcp_bool(args, "light", False)
+        dpi = _mcp_int(args, "dpi", 300, 72, 600)
+        fg_arg = _mcp_hex(args, "fg")
+        bg_arg = _mcp_hex(args, "bg")
+        display_arg = None if args.get("display") is None else _mcp_bool(args, "display", True)
+    except ValueError as exc:
+        return _mcp_tool_error(str(exc))
+
+    alt = _mcp_alt_text(args.get("title"), "Rendered LaTeX")
+    theme = load_theme()
+    fg = fg_arg or (DEFAULT_LIGHT_FG if light else theme["FG"])
+    bg = bg_arg or (DEFAULT_LIGHT_BG if light else None)
+
+    preamble = _mcp_load_preamble(extra_preamble_path)
+    inner, forced_disp, is_env = strip_outer_delims(raw)
+    if not inner:
+        return _mcp_tool_error("latex expression is empty")
+    disp = display_arg if display_arg is not None else (True if forced_disp is None else forced_disp)
+
+    rebuild = bool(state.get("rebuild_latex"))
+    renderer: LatexRenderer | None = state.get("renderer")  # type: ignore[assignment]
+    if renderer is None or renderer.preamble != preamble or renderer.no_cache != no_cache or rebuild:
+        renderer = LatexRenderer(fg=fg, preamble=preamble, no_cache=no_cache, rebuild_fmt=rebuild)
+        state["renderer"] = renderer
+        state["rebuild_latex"] = False
+    else:
+        renderer.fg = fg
+
+    spec = RenderSpec(inner, disp or is_env, is_env, dpi, fg, renderer.preamble_hash)
+    glyphs, errors = renderer.render_batch([spec])
+    key = _spec_key(spec)
+    glyph = glyphs.get(key)
+    if glyph is None:
+        return _mcp_tool_error(errors.get(key, "LaTeX render failed"))
+
+    out_path, png_bytes, (w, h) = _mcp_write_render_png(glyph, bg, card, theme, no_cache)
+    _mcp_record_render(out_path, kind="latex", title=alt, width=w, height=h, dpi=dpi, source=inner)
+    b64 = base64.b64encode(png_bytes).decode("ascii")
+    note = f"Saved PNG ({w}x{h}): {out_path}\nMarkdown: ![{alt}]({out_path.as_uri()})"
+    return {
+        "content": [
+            {"type": "image", "data": b64, "mimeType": "image/png"},
+            {"type": "text", "text": note},
+        ],
+        "isError": False,
+    }
+
+
+def _mcp_handle_render_tikz(
+    args: dict[str, object],
+    extra_preamble_path: Path | None,
+    no_cache: bool,
+    state: dict[str, object],
+) -> dict[str, object]:
+    raw = args.get("code")
+    if not isinstance(raw, str) or not raw.strip():
+        return _mcp_tool_error("code must be a non-empty string")
+    if len(raw) > MCP_MAX_SOURCE_LEN:
+        return _mcp_tool_error(f"code exceeds maximum length of {MCP_MAX_SOURCE_LEN} characters")
+
+    try:
+        card = _mcp_bool(args, "card", True)
+        light = _mcp_bool(args, "light", False)
+        raw_colors = _mcp_bool(args, "raw_colors", False)
+        dpi = _mcp_int(args, "dpi", 220, 72, 600)
+        border = _mcp_float(args, "border", 0.0, 72.0)
+        fg_arg = _mcp_hex(args, "fg")
+        bg_arg = _mcp_hex(args, "bg")
+    except ValueError as exc:
+        return _mcp_tool_error(str(exc))
+
+    libs_raw = args.get("libraries")
+    cli_libs: list[str] = []
+    if libs_raw is not None:
+        if not isinstance(libs_raw, list) or not all(isinstance(x, str) for x in libs_raw):
+            return _mcp_tool_error("libraries must be an array of strings")
+        cli_libs = list(libs_raw)
+
+    fmt_name = args.get("format", "png")
+    if fmt_name is None:
+        fmt_name = "png"
+    if fmt_name not in ("png", "svg", "pdf"):
+        return _mcp_tool_error("format must be one of: png, svg, pdf")
+
+    alt = _mcp_alt_text(args.get("title"), "Rendered TikZ diagram")
+    theme = load_theme()
+    preamble = _mcp_load_preamble(extra_preamble_path)
+    job, perr = parse_tikz_source(raw, cli_libs=cli_libs, base_preamble=preamble, border_override=border)
+    if perr or job is None:
+        return _mcp_tool_error(perr or "failed to parse TikZ source")
+
+    fmt_path: Path | None = state.get("rich_fmt")  # type: ignore[assignment]
+    if not state.get("rich_fmt_checked") or state.get("rebuild_rich"):
+        fmt_path = _ensure_rich_format(rebuild=bool(state.get("rebuild_rich")))
+        state["rich_fmt"] = fmt_path
+        state["rich_fmt_checked"] = True
+        state["rebuild_rich"] = False
+
+    fg, bg, adapt_dark, map_white, page_bg = _resolve_tikz_colors(
+        theme, fg_arg, bg_arg, light, raw_colors, for_display=False, card=card,
+    )
+    RENDER_DIR.mkdir(parents=True, exist_ok=True)
+    content: list[dict[str, object]] = []
+    notes: list[str] = []
+
+    for body in job.diagrams:
+        vec_path: Path | None = None
+        if fmt_name in ("svg", "pdf"):
+            vkey = _tikz_cache_key(body, job.preamble, 0, fg, job.border, theme, adapt_dark, map_white, bg)
+            vec_path = RENDER_DIR / f"{vkey[:24]}.{fmt_name}"
+        glyph, err = compile_tikz_diagram(
+            body, job.preamble, dpi, fg, job.border, theme, fmt_path,
+            adapt_dark=adapt_dark, map_white=map_white, page_bg=bg if (vec_path and bg) else page_bg,
+            no_cache=no_cache, need_glyph=True, vector_out=vec_path,
+        )
+        if err or glyph is None:
+            return _mcp_tool_error(err or "TikZ render failed")
+
+        out_png, png_bytes, (w, h) = _mcp_write_render_png(glyph, bg, card, theme, no_cache)
+        _mcp_record_render(out_png, kind="tikz", title=alt, width=w, height=h, dpi=dpi, source=body)
+        b64 = base64.b64encode(png_bytes).decode("ascii")
+        content.append({"type": "image", "data": b64, "mimeType": "image/png"})
+        if vec_path is not None:
+            notes.append(f"Saved {fmt_name.upper()}: {vec_path}")
+            notes.append(f"Saved PNG preview ({w}x{h}): {out_png}")
+        else:
+            notes.append(f"Saved PNG ({w}x{h}): {out_png}")
+        notes.append(f"Markdown: ![{alt}]({out_png.as_uri()})")
+
+    content.append({"type": "text", "text": "\n".join(notes)})
+    return {"content": content, "isError": False}
+
+
+def _mcp_dispatch_one(
+    msg: object,
+    extra_preamble_path: Path | None,
+    no_cache: bool,
+    state: dict[str, object],
+) -> dict[str, object] | None:
+    if not isinstance(msg, dict):
+        return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+    is_notification = "id" not in msg
+    req_id = msg.get("id")
+    method = msg.get("method")
+    if not isinstance(method, str):
+        if is_notification:
+            return None
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32600, "message": "Invalid Request"}}
+
+    params = msg.get("params")
+    if params is not None and not isinstance(params, dict):
+        if is_notification:
+            return None
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params"}}
+    params = params or {}
+
+    if method == "initialize":
+        req_ver = params.get("protocolVersion")
+        chosen = req_ver if (isinstance(req_ver, str) and req_ver in MCP_PROTOCOL_VERSIONS) else MCP_PROTOCOL_VERSIONS[0]
+        if is_notification:
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": chosen,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "ltx", "version": MCP_SERVER_VERSION},
+                "instructions": MCP_INSTRUCTIONS,
+            },
+        }
+
+    if is_notification or method.startswith("notifications/"):
+        return None
+
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+
+    if method == "tools/call":
+        name = params.get("name")
+        targs = params.get("arguments")
+        if not isinstance(name, str) or (targs is not None and not isinstance(targs, dict)):
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": "Invalid params"}}
+        targs = targs or {}
+        tool_def = next((t for t in MCP_TOOLS if t["name"] == name), None)
+        if tool_def is None:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown tool: {name}"}}
+        allowed = set(tool_def["inputSchema"]["properties"])  # type: ignore[index,arg-type]
+        unknown = sorted(set(targs) - allowed)
+        if unknown:
+            return {"jsonrpc": "2.0", "id": req_id, "result": _mcp_tool_error(f"unknown parameter(s): {', '.join(unknown)}")}
+        if name == "render_latex":
+            res = _mcp_handle_render_latex(targs, extra_preamble_path, no_cache, state)
+        else:
+            res = _mcp_handle_render_tikz(targs, extra_preamble_path, no_cache, state)
+        return {"jsonrpc": "2.0", "id": req_id, "result": res}
+
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def run_mcp_server(
+    extra_preamble_path: Path | None,
+    *,
+    no_cache: bool,
+    rebuild_fmt: bool,
+) -> int:
+    """Serve render_latex and render_tikz over stdio using MCP (JSON-RPC 2.0, NDJSON)."""
+    in_stream = sys.stdin.buffer
+    out_stream = sys.stdout.buffer
+    orig_stdout = sys.stdout
+    state: dict[str, object] = {"rebuild_latex": rebuild_fmt, "rebuild_rich": rebuild_fmt}
+
+    def send(payload: object) -> None:
+        line = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        out_stream.write(line)
+        out_stream.flush()
+
+    # Keep stdout strictly reserved for JSON-RPC messages while tool code runs
+    sys.stdout = sys.stderr
+    try:
+        while True:
+            raw_line = in_stream.readline()
+            if not raw_line:
+                break
+            text = raw_line.decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            try:
+                msg = json.loads(text)
+            except json.JSONDecodeError:
+                send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+                continue
+
+            if isinstance(msg, list):
+                if not msg:
+                    send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
+                    continue
+                replies = []
+                for item in msg:
+                    try:
+                        rep = _mcp_dispatch_one(item, extra_preamble_path, no_cache, state)
+                    except Exception as exc:
+                        rid = item.get("id") if isinstance(item, dict) else None
+                        rep = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": str(exc)}}
+                    if rep is not None:
+                        replies.append(rep)
+                if replies:
+                    send(replies)
+            else:
+                try:
+                    rep = _mcp_dispatch_one(msg, extra_preamble_path, no_cache, state)
+                except Exception as exc:
+                    rid = msg.get("id") if isinstance(msg, dict) else None
+                    rep = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": str(exc)}} if (isinstance(msg, dict) and "id" in msg) else None
+                if rep is not None:
+                    send(rep)
+    except (KeyboardInterrupt, BrokenPipeError):
+        return 0
+    finally:
+        sys.stdout = orig_stdout
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # CLI entrypoint
 # ---------------------------------------------------------------------------
 
@@ -3315,6 +3898,7 @@ def build_parser(prog: str) -> argparse.ArgumentParser:
             "  tikz '\\draw[-Stealth] (0,0) -- (2,1);'\n"
             "  tikz --watch diagram.tikz # live-reload preview on save\n"
             "  tikz -o fig.svg diagram.tikz\n"
+            "  ltx --mcp                 # stdio MCP server for CLI agents\n"
             "\n"
             "Optional custom macros: ~/.config/ltx/preamble.tex\n"
         ),
@@ -3326,6 +3910,7 @@ def build_parser(prog: str) -> argparse.ArgumentParser:
     mode.add_argument("-t", "--tikz", action="store_true", help="Render TikZ snippets, .tikz/.tex files, or stdin (tikz)")
     mode.add_argument("-r", "--repl", action="store_true", help="Start interactive LaTeX/TikZ REPL")
     mode.add_argument("--overlay", action="store_true", help="Kitty overlay mode (read stdin, render, wait for q/Esc)")
+    mode.add_argument("--mcp", action="store_true", help="Run as a stdio MCP server exposing render_latex and render_tikz")
 
     style = p.add_mutually_exclusive_group()
     style.add_argument("-d", "--display", action="store_true", help="Force display-style math for direct expression")
@@ -3364,8 +3949,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.clear_cache:
         if CACHE_DIR.exists():
             shutil.rmtree(CACHE_DIR, ignore_errors=True)
-        print(f"Cleared {CACHE_DIR}")
-        if not args.inputs and not args.rebuild_fmt:
+        print(f"Cleared {CACHE_DIR}", file=sys.stderr if args.mcp else sys.stdout)
+        if not args.inputs and not args.rebuild_fmt and not args.mcp:
             return 0
 
     theme = load_theme()
@@ -3376,6 +3961,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         sys.stderr.write(f"{prog}: {exc}\n")
         return 2
+
+    if args.mcp:
+        if args.preamble and not args.preamble.is_file():
+            sys.stderr.write(f"{prog}: preamble not found: {args.preamble}\n")
+            return 2
+        return run_mcp_server(args.preamble, no_cache=args.no_cache, rebuild_fmt=args.rebuild_fmt)
 
     is_tikz = args.tikz or (prog == "tikz" and not args.filter and not args.md and not args.overlay)
     is_md = args.md or (prog == "texmd" and not args.tikz and not args.filter and not args.overlay)

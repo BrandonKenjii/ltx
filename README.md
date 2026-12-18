@@ -14,6 +14,7 @@ Theme-synced inline LaTeX and TikZ renderer for [Kitty](https://sw.kovidgoyal.ne
 - **Smart scanning:** handles `$...$`, `\(...\)`, `$$...$$`, `\[...\]`, and standard math environments while skipping fenced code blocks, inline code spans, escaped `\$`, and currency like `$5`
 - **Theme sync:** reads colors from `~/.config/theme/current` (when present) or falls back to built-in defaults; override with `--fg` and `--bg`
 - **PNG export & clipboard:** save high-DPI (300 DPI default) transparent or rounded theme-colored card PNGs to a file or clipboard
+- **MCP server for CLI agents:** run `ltx --mcp` for a zero-dependency stdio JSON-RPC 2.0 MCP server exposing `render_latex` and `render_tikz`, returning inline base64 PNG `image` blocks and cached card files
 - **Safe by default:** runs TeX with `-no-shell-escape`, `openin_any=p`, `openout_any=p`, Ghostscript with `-dSAFER`, and blocks dangerous TeX primitives (such as `\write18`, `\input`, `\include`, `\catcode`, and LuaTeX escapes)
 
 ## Requirements
@@ -113,6 +114,58 @@ Reads stdin (preserving ANSI formatting), renders embedded math, and waits for `
 
 ![ltx overlay viewer displaying ANSI-formatted output with rendered equations and footer bar](assets/overlay.png)
 
+### MCP server for CLI agents (`ltx --mcp`)
+
+Run `ltx --mcp` to expose `ltx` over stdio using the [Model Context Protocol](https://modelcontextprotocol.io/) (newline-delimited JSON-RPC 2.0, no extra Python packages required). It provides two tools:
+
+- **`render_latex`** — renders a LaTeX math expression or environment (`align*`, `pmatrix`, `tikzcd`, `\cancel`, etc.) to a PNG (default: 300 DPI rounded theme-colored card). Optional parameters: `display`, `card`, `light`, `dpi`, `fg`, `bg`, `title`.
+- **`render_tikz`** — renders bare TikZ commands, diagram environments (`tikzpicture`, `tikzcd`, `axis`/`pgfplots`, `circuitikz`, `forest`), or standalone `.tex` snippets to a PNG (default: 220 DPI rounded theme-colored card), with optional `format` (`"png"`, `"svg"`, `"pdf"`), `libraries`, `card`, `light`, `raw_colors`, `dpi`, `border`, `fg`, `bg`, and `title`.
+
+Both tools reload the active theme on each call, save deterministic outputs under `~/.cache/ltx/renders/` (along with `latest.json` and a bounded `history.json` so companion viewers such as the Neovim plugin update live, including on cache hits; set `LTX_MCP_NO_RECORD=1` to skip updating history), and return an MCP `image/png` content block alongside a text block containing the saved path and a `![alt](file://...)` Markdown reference. Inline display depends on the client supporting MCP image blocks or local Markdown images.
+
+Add `ltx` to any MCP-compatible CLI agent configuration (pass `-p FILE` in `args` to load an extra preamble, or `--no-cache` to bypass cached renders):
+
+```json
+{
+  "mcpServers": {
+    "ltx": {
+      "command": "ltx",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+### Neovim plugin (`ltx.nvim`)
+
+This repository also ships a zero-dependency Neovim 0.10+ plugin (`plugin/ltx.lua`, `lua/ltx/`) that communicates with a persistent `ltx --mcp` process and displays PNGs via the Kitty graphics protocol (using Unicode placeholders on Kitty/Ghostty, `tmux` passthrough when applicable, chunked transfer over SSH, and a direct fallback where placeholders are unsupported). Requires `termguicolors`.
+
+It works both for **editing buffers** (floating previews and opt-in inline rendering of LaTeX/TikZ) and as a **live side-pane viewer** for external MCP clients (such as Antigravity CLI) that don't display MCP image blocks inline in chat.
+
+Install with [`lazy.nvim`](https://github.com/folke/lazy.nvim):
+
+```lua
+{
+  dir = vim.fn.expand("~/Projects/ltx"),
+  name = "ltx.nvim",
+  main = "ltx",
+  cmd = { "Ltx", "LtxTikz", "LtxWatch", "LtxWatchToggle", "LtxWatchStop", "LtxLatest", "LtxPick", "LtxToggle", "LtxClear", "LtxClose", "LtxRestart" },
+  opts = {
+    -- cmd = { vim.fn.expand("~/Projects/ltx/ltx"), "--mcp" }, -- override if `ltx` on PATH is older
+    -- inline = { auto = false }, -- opt-in; set `image.math.enabled = false` in snacks.nvim to avoid duplicates
+  },
+}
+```
+
+Commands:
+
+- `:Ltx [expr]` (also `:'<,'>Ltx`, add `!` to pin) — preview an expression, visual selection, or the LaTeX/TikZ/fenced block/PNG (`file://...png` or Markdown image) under the cursor. Inside the float: `q`/`Esc` close, `p` pin/unpin, `y` yank path.
+- `:LtxTikz [code]` (also `:'<,'>LtxTikz`, add `!` to pin) — preview bare TikZ or a diagram environment/buffer.
+- `:LtxWatch [split|float]` / `:LtxWatchToggle` / `:LtxWatchStop` — watch `~/.cache/ltx/renders/` live for renders triggered by Antigravity CLI or any other `ltx --mcp` client (add `!` for float). Inside the watch pane: `[`/`]` (or `k`/`j`) cycle history, `g` latest, `r` refresh, `s` toggle split/float, `y` yank path, `Enter` centered preview, `q` quit.
+- `:LtxLatest` (add `!` to pin) / `:LtxPick` — preview the most recent render or choose from recent renders.
+- `:LtxToggle` / `:LtxClear` (add `!` for all buffers) — toggle inline rendering in the current buffer (hides each image while the cursor is on its lines).
+- `:LtxClose` / `:LtxRestart` / `:checkhealth ltx` — close preview float, restart the background `ltx --mcp` worker, or verify setup.
+
 ### CLI options
 
 | Flag | Description |
@@ -122,6 +175,7 @@ Reads stdin (preserving ANSI formatting), renders embedded math, and waits for `
 | `-t`, `--tikz` | Render TikZ snippets, `.tikz`/`.tex` files, or stdin (`tikz`) |
 | `-r`, `--repl` | Start interactive LaTeX/TikZ REPL |
 | `--overlay` | Kitty overlay viewer (reads stdin, waits to close) |
+| `--mcp` | Run as a stdio MCP server exposing `render_latex` and `render_tikz` |
 | `-d`, `--display` | Force display-style math for a direct expression |
 | `-i`, `--inline` | Force inline-style math for a direct expression |
 | `--fg HEX` | Foreground hex color (default: active theme `FG` or built-in default) |
@@ -151,7 +205,7 @@ Reads stdin (preserving ANSI formatting), renders embedded math, and waits for `
 
 - **Custom macros:** Place reusable macros in `~/.config/ltx/preamble.tex` (or pass `-p FILE`). When filtering `.tex` files (or passing `--tex`), macros and body are extracted automatically around `\begin{document}...\end{document}`.
 - **Theme sync:** If `~/.config/theme/current` contains a theme slug `<slug>`, `ltx` reads `FG`, `BG`, `ACCENT`, `FG_DARK`, and `BG_SELECTED` from `~/.config/theme/themes/<slug>.conf` (`KEY="#rrggbb"` format).
-- **Cache & history:** Stored under `~/.cache/ltx/` (`img/`, `fmt/`, `history`, and `tikz_history`).
+- **Cache & history:** Stored under `~/.cache/ltx/` (`img/`, `fmt/`, `renders/`, `history`, and `tikz_history`).
 
 ## Optional Integrations
 

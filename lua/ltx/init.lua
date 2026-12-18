@@ -1,0 +1,241 @@
+local client = require("ltx.client")
+local config = require("ltx.config")
+local display = require("ltx.display")
+local inline = require("ltx.inline")
+local scan = require("ltx.scan")
+local ui = require("ltx.ui")
+
+local M = {}
+
+local setup_augroup = nil ---@type integer?
+
+---@param opts? table
+function M.setup(opts)
+  local cfg = config.setup(opts)
+
+  if setup_augroup then
+    pcall(vim.api.nvim_del_augroup_by_id, setup_augroup)
+    setup_augroup = nil
+  end
+  if cfg.inline.auto and cfg.inline.filetypes and #cfg.inline.filetypes > 0 then
+    setup_augroup = vim.api.nvim_create_augroup("ltx.auto_inline", { clear = true })
+    vim.api.nvim_create_autocmd("FileType", {
+      group = setup_augroup,
+      pattern = cfg.inline.filetypes,
+      callback = function(ev)
+        if display.env().placeholders then
+          inline.enable(ev.buf)
+        end
+      end,
+    })
+  end
+
+  if cfg.watch.auto_open then
+    vim.schedule(function()
+      ui.watch_start({ background = true })
+    end)
+  end
+end
+
+---@param path string
+---@param opts? { title?: string, pin?: boolean, center?: boolean, enter?: boolean }
+function M.preview_file(path, opts)
+  opts = opts or {}
+  local resolved = vim.fs.normalize(vim.fn.expand(path))
+  if vim.fn.filereadable(resolved) ~= 1 then
+    vim.notify("ltx.nvim: file not found: " .. resolved, vim.log.levels.ERROR)
+    return
+  end
+  ui.show_preview({
+    path = resolved,
+    title = opts.title or vim.fs.basename(resolved),
+    kind = "image",
+  }, {
+    pin = opts.pin,
+    center = opts.center,
+    enter = opts.enter,
+    pixel_scale = config.get().scale,
+  })
+end
+
+---@param kind "latex"|"tikz"
+---@param source string
+---@param opts? table
+local function render_and_preview(kind, source, opts)
+  opts = opts or {}
+  local trimmed = vim.trim(source or "")
+  if trimmed == "" then
+    vim.notify("ltx.nvim: nothing to render", vim.log.levels.WARN)
+    return
+  end
+
+  local cfg = config.get()
+  local title = opts.title or (kind == "tikz" and "TikZ" or "LaTeX")
+  local is_display = opts.display ~= false
+  local seq = ui.begin_loading(title)
+
+  local function on_done(err, res)
+    if not ui.is_current_seq(seq) then
+      return
+    end
+    if err or not res then
+      ui.cancel_loading(seq)
+      vim.notify("ltx render error: " .. tostring(err or "unknown error"), vim.log.levels.ERROR)
+      return
+    end
+    ui.show_preview({
+      path = res.path,
+      title = title,
+      kind = kind,
+      width = res.width,
+      height = res.height,
+      dpi = res.dpi,
+      source = trimmed,
+      timestamp = os.time(),
+      pid = client.pid(),
+    }, {
+      seq = seq,
+      pin = opts.pin,
+      center = opts.center,
+      enter = opts.enter,
+      pixel_scale = 1.0,
+    })
+  end
+
+  if kind == "tikz" then
+    local dpi = opts.dpi or cfg.tikz_dpi or display.auto_dpi("tikz", true)
+    client.render_tikz(trimmed, vim.tbl_extend("force", opts, { dpi = dpi, title = title }), on_done)
+  else
+    local dpi = opts.dpi or cfg.dpi or display.auto_dpi("latex", is_display)
+    client.render_latex(
+      trimmed,
+      vim.tbl_extend("force", opts, { display = is_display, dpi = dpi, title = title }),
+      on_done
+    )
+  end
+end
+
+---@param expr string
+---@param opts? table
+function M.render_latex(expr, opts)
+  render_and_preview("latex", expr, opts)
+end
+
+---@param code string
+---@param opts? table
+function M.render_tikz(code, opts)
+  render_and_preview("tikz", code, opts)
+end
+
+---@param source string
+---@param opts? table
+function M.render(source, opts)
+  local kind = scan.is_diagram(source) and "tikz" or "latex"
+  render_and_preview(kind, source, opts)
+end
+
+---@param opts? table
+function M.preview_cursor(opts)
+  opts = opts or {}
+  local buf = vim.api.nvim_get_current_buf()
+  local pos = vim.api.nvim_win_get_cursor(0)
+  local span = scan.at_cursor(buf, pos[1], pos[2])
+  if not span then
+    vim.notify("ltx.nvim: no LaTeX, TikZ, or PNG image under cursor", vim.log.levels.INFO)
+    return
+  end
+  if span.kind == "image" then
+    M.preview_file(span.text, { title = span.title, pin = opts.pin, center = opts.center })
+    return
+  end
+  render_and_preview(
+    span.kind,
+    span.text,
+    vim.tbl_extend("force", opts, { display = span.display, title = span.title })
+  )
+end
+
+---@param kind? "latex"|"tikz"
+---@param line1? integer
+---@param line2? integer
+---@param opts? table
+function M.preview_range(kind, line1, line2, opts)
+  local buf = vim.api.nvim_get_current_buf()
+  local text = vim.trim(scan.get_range_text(buf, line1, line2))
+  if text == "" then
+    vim.notify("ltx.nvim: selection is empty", vim.log.levels.WARN)
+    return
+  end
+  local chosen = kind or (scan.is_diagram(text) and "tikz" or "latex")
+  render_and_preview(chosen, text, opts)
+end
+
+---@param opts? table
+function M.watch(opts)
+  ui.watch_start(opts)
+end
+
+function M.watch_stop()
+  ui.watch_stop()
+end
+
+---@param opts? table
+function M.watch_toggle(opts)
+  ui.watch_toggle(opts)
+end
+
+---@param opts? table
+function M.latest(opts)
+  ui.show_latest(opts)
+end
+
+function M.pick()
+  ui.pick()
+end
+
+---@param buf? integer
+function M.inline_enable(buf)
+  inline.enable(buf)
+end
+
+---@param buf? integer
+function M.inline_disable(buf)
+  inline.disable(buf)
+end
+
+---@param buf? integer
+function M.inline_toggle(buf)
+  local on = inline.toggle(buf)
+  vim.notify("ltx inline rendering: " .. (on and "ON" or "OFF"), vim.log.levels.INFO)
+end
+
+---@param buf? integer
+---@param all? boolean
+function M.clear(buf, all)
+  if all then
+    inline.clear_all()
+  else
+    inline.disable(buf)
+  end
+end
+
+function M.close()
+  ui.close_preview()
+end
+
+function M.restart()
+  client.restart()
+  vim.notify("ltx MCP server restarted", vim.log.levels.INFO)
+end
+
+function M.status()
+  return {
+    client = client.status(),
+    env = display.env(),
+    term_size = display.term_size(),
+    watching = ui.is_watching(),
+    render_dir = config.get().render_dir,
+  }
+end
+
+return M
