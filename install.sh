@@ -4,14 +4,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SOURCE="$SCRIPT_DIR/ltx"
 BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
-NAMES=(ltx texcat texmd)
+NAMES=(ltx texcat texmd tikz)
 UNINSTALL=0
 
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [--bin-dir DIR] [--uninstall]
 
-Symlinks ltx, texcat, and texmd into DIR (default: \$HOME/.local/bin).
+Symlinks ltx, texcat, texmd, and tikz into DIR (default: \$HOME/.local/bin).
 Existing non-symlink files at target paths are backed up before replacing.
 EOF
 }

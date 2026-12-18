@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ltx / texcat / texmd — Theme-synced inline LaTeX rendering for Kitty.
+"""ltx / texcat / texmd / tikz — Theme-synced inline LaTeX & TikZ rendering for Kitty.
 
 Modes (selected automatically by argv[0], arguments, or flags):
   ltx 'EXPR'              Render a single LaTeX expression inline in Kitty
@@ -10,6 +10,8 @@ Modes (selected automatically by argv[0], arguments, or flags):
                           \\[...\\], and math environments inline in Kitty
   texmd [FILES...]        Markdown viewer: formats via glow with inline &
                           display LaTeX rendered via Kitty graphics
+  tikz [FILES...|CODE]    TikZ renderer for snippets, .tikz/.tex files, stdin,
+                          live --watch preview, PNG/SVG/PDF export, and REPL
 
 Features:
   - Fast batched latex + precompiled .fmt + dvipng --truecolor (~250ms cold)
@@ -36,14 +38,17 @@ import os
 import re
 import select
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
 import termios
+import time
 import tty
 import unicodedata
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Sequence
 
@@ -57,12 +62,16 @@ CACHE_DIR = HOME / ".cache" / "ltx"
 IMG_CACHE_DIR = CACHE_DIR / "img"
 FMT_DIR = CACHE_DIR / "fmt"
 HISTORY_FILE = CACHE_DIR / "history"
+TIKZ_HISTORY_FILE = CACHE_DIR / "tikz_history"
+RICH_VERSION = 3
 
 DEFAULT_FG = "#e3dcc8"
 DEFAULT_BG = "#1a1e1c"
 DEFAULT_ACCENT = "#8ec07c"
 DEFAULT_FG_DARK = "#7d8b82"
 DEFAULT_BORDER = "#3d5343"
+DEFAULT_LIGHT_FG = "#1a1a1a"
+DEFAULT_LIGHT_BG = "#ffffff"
 
 # JetBrainsMono baseline fraction inside cell height (tuned for cell_height 108%)
 BASELINE_RATIO = 0.77
@@ -71,6 +80,31 @@ MAX_INLINE_HEIGHT_RATIO = 1.65  # taller inline spans (e.g. matrices) auto-promo
 MAX_INLINE_ROWS = 1
 
 BASE_PACKAGES = "amsmath,amssymb,amsfonts,mathtools,bm"
+DEFAULT_TIKZ_LIBS = ("arrows.meta", "positioning", "calc")
+
+TIKZ_ENVS = frozenset({
+    "tikzpicture", "tikzcd", "pgfpicture", "circuitikz", "forest",
+})
+PGFPLOTS_ENVS = frozenset({
+    "axis", "semilogxaxis", "semilogyaxis", "loglogaxis", "polaraxis", "groupplot",
+})
+ALL_DIAGRAM_ENVS = TIKZ_ENVS | PGFPLOTS_ENVS
+
+PRELOADED_RICH_PACKAGES = frozenset({
+    "amsmath", "amssymb", "amsfonts", "mathtools", "bm",
+    "xcolor", "cancel", "tikz", "tikz-cd", "pgf", "standalone", "inputenc",
+})
+SAFE_TIKZ_PACKAGES = PRELOADED_RICH_PACKAGES | frozenset({
+    "pgfplots", "circuitikz", "forest", "tikz-3dplot", "tikz-qtree",
+    "tikz-network", "tikzsymbols", "tkz-euclide", "tkz-base", "tkz-fct",
+    "tkz-graph", "tkz-berge", "chemfig", "stmaryrd", "mathrsfs", "dsfont",
+    "bbm", "nicefrac", "siunitx", "physics", "ulem", "contour", "array",
+    "booktabs", "multirow", "colortbl", "ifthen", "xstring", "relsize",
+    "pifont", "fontenc", "lmodern",
+})
+
+TIKZ_LIB_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+PKG_OPTS_RE = re.compile(r"^[A-Za-z0-9_.,=\s+-]*$")
 
 MATH_ENVS = frozenset({
     "equation", "equation*",
@@ -81,16 +115,16 @@ MATH_ENVS = frozenset({
     "flalign", "flalign*",
     "eqnarray", "eqnarray*",
     "displaymath",
-    "tikzcd", "tikzpicture",
     "cd", "CD",
-})
+}) | ALL_DIAGRAM_ENVS
 
 RICH_TEX_RE = re.compile(
-    r"\\(?:begin\{(?:tikzcd|tikzpicture|pgfpicture|axis)\}|"
+    r"\\(?:begin\{(?:tikzcd|tikzpicture|pgfpicture|circuitikz|forest|"
+    r"axis|semilogxaxis|semilogyaxis|loglogaxis|polaraxis|groupplot)\}|"
     r"tikz|cancel|bcancel|xcancel|cancelto|"
     r"color|textcolor|colorbox|fcolorbox|pagecolor|definecolor|"
     r"rotatebox|scalebox|resizebox|reflectbox|includegraphics|"
-    r"usetikzlibrary|pgf)"
+    r"usetikzlibrary|pgf|addplot|ctikzset|forestset|tdplot|tkz|chemfig)"
 )
 
 ANSI_RE = re.compile(
@@ -182,6 +216,11 @@ def normalize_hex(value: str) -> str:
 def hex_to_rgb(h: str) -> tuple[int, int, int]:
     v = h.lstrip("#")
     return int(v[0:2], 16), int(v[2:4], 16), int(v[4:6], 16)
+
+
+def is_dark_hex(h: str) -> bool:
+    r, g, b = hex_to_rgb(h)
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) < 140
 
 
 def ansi_fg(h: str) -> str:
@@ -658,8 +697,10 @@ def _check_unsafe(expr: str) -> str | None:
 
 
 def _needs_rich_engine(expr: str, is_env: bool) -> bool:
-    if is_env and re.match(r"\\begin\{(?:tikzcd|tikzpicture|pgfpicture|axis)\}", expr):
-        return True
+    if is_env:
+        em = ENV_BEGIN_RE.match(expr)
+        if em and em.group(1) in ALL_DIAGRAM_ENVS:
+            return True
     return bool(RICH_TEX_RE.search(expr))
 
 
@@ -696,6 +737,52 @@ def _ensure_format(preamble: str, preamble_hash: str, rebuild: bool = False) -> 
                     capture_output=True,
                     text=True,
                     timeout=30,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                return None
+            built = tp / f"{fmt_name}.fmt"
+            if res.returncode == 0 and built.is_file():
+                tmp_dst = FMT_DIR / f".{fmt_name}.{os.getpid()}.fmt"
+                shutil.copy2(built, tmp_dst)
+                os.replace(tmp_dst, fmt_path)
+                return fmt_path
+    return None
+
+
+def _ensure_rich_format(rebuild: bool = False) -> Path | None:
+    """Build or reuse a precompiled pdflatex .fmt file for fast TikZ/rich compilation."""
+    if not shutil.which("pdflatex"):
+        return None
+    FMT_DIR.mkdir(parents=True, exist_ok=True)
+    fmt_name = f"ltxrich-v{RICH_VERSION}"
+    fmt_path = FMT_DIR / f"{fmt_name}.fmt"
+    if fmt_path.is_file() and not rebuild:
+        return fmt_path
+
+    lock_path = FMT_DIR / f"{fmt_name}.lock"
+    with open(lock_path, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        if fmt_path.is_file() and not rebuild:
+            return fmt_path
+        with tempfile.TemporaryDirectory(prefix="ltxrichfmt-") as td:
+            tp = Path(td)
+            libs = ",".join(DEFAULT_TIKZ_LIBS)
+            src = (
+                "\\documentclass[border=4pt,12pt]{standalone}\n"
+                "\\usepackage[dvipsnames,svgnames]{xcolor}\n"
+                f"\\usepackage{{{BASE_PACKAGES},cancel,tikz,tikz-cd}}\n"
+                f"\\usetikzlibrary{{{libs}}}\n"
+                "\\dump\n"
+            )
+            (tp / "fmt.tex").write_text(src, encoding="utf-8")
+            try:
+                res = subprocess.run(
+                    ["pdflatex", "-no-shell-escape", "-ini", f"-jobname={fmt_name}", "&pdflatex", r"\input{fmt.tex}"],
+                    cwd=td,
+                    env=_safe_tex_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=45,
                 )
             except (OSError, subprocess.TimeoutExpired):
                 return None
@@ -750,64 +837,265 @@ def _load_cache_entry(key: str) -> RenderedGlyph | None:
         return None
 
 
-def _compile_rich_single(spec: RenderSpec, preamble: str) -> tuple[RenderedGlyph | None, str]:
-    """Compile a single rich equation (TikZ, tikz-cd, cancel, xcolor) via pdflatex + gs."""
-    key = _spec_key(spec)
-    expr = sanitize_expr(spec.expr)
-    fg_hex = spec.fg.lstrip("#").upper()
-    if spec.is_env:
-        body = expr
-    elif spec.display:
-        body = f"$\\displaystyle {expr}$"
-    else:
-        body = f"${expr}$"
+def _extract_pdflatex_error(stdout: str, body_offset: int = 0) -> str:
+    """Extract concise, actionable lines from pdflatex stdout on failure."""
+    picked: list[str] = []
+    for ln in stdout.splitlines():
+        st = ln.strip()
+        if not st:
+            continue
+        if st.startswith("!") or "Error:" in st:
+            picked.append(st)
+        elif re.match(r"^l\.\d+\b", st):
+            if body_offset > 0:
+                m = re.match(r"^l\.(\d+)(.*)$", st)
+                if m:
+                    num = int(m.group(1))
+                    if num > body_offset:
+                        st = f"l.{num - body_offset}{m.group(2)}"
+            picked.append(st)
+        if len(picked) >= 6:
+            break
+    return "\n".join(picked)[:600] or "pdflatex failed"
 
-    src = (
-        "\\documentclass[border=3pt,12pt]{standalone}\n"
-        f"\\usepackage{{{BASE_PACKAGES}}}\n"
-        "\\usepackage{xcolor,cancel,tikz,tikz-cd}\n"
-        f"\\definecolor{{ltxfg}}{{HTML}}{{{fg_hex}}}\n"
-        f"{preamble}\n"
-        "\\begin{document}\n"
-        f"\\color{{ltxfg}}{body}\n"
-        "\\end{document}\n"
-    )
-    with tempfile.TemporaryDirectory(prefix="ltx-rich-") as td:
-        tp = Path(td)
-        (tp / "doc.tex").write_text(src, encoding="utf-8")
+
+def _autodetect_tikz_packages(code: str, existing_pkgs: set[str]) -> list[str]:
+    """Detect optional TeX sibling packages implied by TikZ/diagram source."""
+    pkgs: list[str] = []
+    seen = set(existing_pkgs) | PRELOADED_RICH_PACKAGES
+
+    def add(pkg: str) -> None:
+        if pkg not in seen:
+            seen.add(pkg)
+            pkgs.append(pkg)
+
+    if re.search(
+        r"\\begin\{(?:axis|semilogxaxis|semilogyaxis|loglogaxis|polaraxis|groupplot)\}|"
+        r"\\(?:addplot|pgfplotsset|usepgfplotslibrary)\b",
+        code,
+    ):
+        add("pgfplots")
+    if re.search(r"\\begin\{circuitikz\}|\\ctikzset\b", code):
+        add("circuitikz")
+    if re.search(r"\\begin\{forest\}|\\(?:forestset|useforestlibrary)\b", code):
+        add("forest")
+    if re.search(r"\\tdplot[A-Za-z]*\b", code):
+        add("tikz-3dplot")
+    if re.search(r"\\tkz[A-Z][A-Za-z]*\b", code):
+        add("tkz-euclide")
+    if re.search(r"\\chemfig\b", code):
+        add("chemfig")
+    if re.search(r"\\Tree\b", code):
+        add("tikz-qtree")
+    return pkgs
+
+
+def _rasterize_pdf(pdf_path: Path, png_path: Path, dpi: int, cwd: str) -> str | None:
+    """Rasterize PDF to RGBA PNG via Ghostscript (with pdftocairo fallback). Returns error or None."""
+    if shutil.which("gs"):
         try:
-            r1 = subprocess.run(
-                ["pdflatex", "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error", "doc.tex"],
-                cwd=td,
-                env=_safe_tex_env(),
+            r = subprocess.run(
+                [
+                    "gs", "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER",
+                    "-sDEVICE=pngalpha", f"-r{dpi}",
+                    "-dTextAlphaBits=4", "-dGraphicsAlphaBits=4",
+                    f"-sOutputFile={png_path.name}", pdf_path.name,
+                ],
+                cwd=cwd,
                 capture_output=True,
                 text=True,
                 timeout=20,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            return None, str(exc)
-        if r1.returncode != 0 or not (tp / "doc.pdf").is_file():
-            err = "\n".join(ln for ln in r1.stdout.splitlines() if ln.startswith("!") or "Error" in ln)[:400]
-            return None, err or "pdflatex failed"
+            return str(exc)
+        if r.returncode == 0 and png_path.is_file():
+            return None
+        return r.stderr.strip() or "gs failed"
 
+    if shutil.which("pdftocairo"):
+        stem = png_path.with_suffix("").name
         try:
-            r2 = subprocess.run(
-                [
-                    "gs", "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER",
-                    "-sDEVICE=pngalpha", f"-r{spec.dpi}",
-                    "-dTextAlphaBits=4", "-dGraphicsAlphaBits=4",
-                    "-sOutputFile=doc.png", "doc.pdf",
-                ],
-                cwd=td,
+            r = subprocess.run(
+                ["pdftocairo", "-png", "-transp", "-r", str(dpi), "-singlefile", pdf_path.name, stem],
+                cwd=cwd,
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=20,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
+            return str(exc)
+        if r.returncode == 0 and png_path.is_file():
+            return None
+        return r.stderr.strip() or "pdftocairo failed"
+
+    return "neither gs nor pdftocairo is installed"
+
+
+def _pdf_to_svg(pdf_path: Path, svg_path: Path, cwd: str) -> str | None:
+    """Convert PDF to SVG via pdftocairo (with dvisvgm fallback). Returns error or None."""
+    if shutil.which("pdftocairo"):
+        try:
+            r = subprocess.run(
+                ["pdftocairo", "-svg", pdf_path.name, svg_path.name],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return str(exc)
+        if r.returncode == 0 and svg_path.is_file():
+            return None
+        return r.stderr.strip() or "pdftocairo -svg failed"
+
+    if shutil.which("dvisvgm"):
+        try:
+            r = subprocess.run(
+                ["dvisvgm", "--pdf", "--no-fonts", "--exact-bbox", "-o", svg_path.name, pdf_path.name],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return str(exc)
+        if r.returncode == 0 and svg_path.is_file():
+            return None
+        return r.stderr.strip() or "dvisvgm failed"
+
+    return "SVG export requires pdftocairo or dvisvgm"
+
+
+def _compile_rich_pdf(
+    body: str,
+    preamble_lines: str,
+    fg_hex: str,
+    border: float,
+    fmt_path: Path | None,
+    td: str,
+    theme: dict[str, str] | None = None,
+    adapt_dark: bool = False,
+    map_white: bool = False,
+    page_bg: str | None = None,
+    timeout: int = 30,
+) -> tuple[Path | None, str]:
+    """Compile a standalone rich/TikZ document to doc.pdf inside td."""
+    tp = Path(td)
+    fg = fg_hex.lstrip("#").upper()
+    pal = theme or {}
+    bg = pal.get("BG", DEFAULT_BG).lstrip("#").upper()
+    acc = pal.get("ACCENT", DEFAULT_ACCENT).lstrip("#").upper()
+    dim = pal.get("FG_DARK", DEFAULT_FG_DARK).lstrip("#").upper()
+    bdr = pal.get("BG_SELECTED", DEFAULT_BORDER).lstrip("#").upper()
+
+    colors = (
+        f"\\definecolor{{ltxfg}}{{HTML}}{{{fg}}}\n"
+        f"\\definecolor{{ltxbg}}{{HTML}}{{{bg}}}\n"
+        f"\\definecolor{{ltxaccent}}{{HTML}}{{{acc}}}\n"
+        f"\\definecolor{{ltxdim}}{{HTML}}{{{dim}}}\n"
+        f"\\definecolor{{ltxborder}}{{HTML}}{{{bdr}}}\n"
+    )
+    if page_bg:
+        pbg = page_bg.lstrip("#").upper()
+        colors += f"\\definecolor{{ltxpagebg}}{{HTML}}{{{pbg}}}\n"
+
+    border_str = f"{max(0.0, border):g}pt"
+    if fmt_path is not None:
+        header = (f"\\standaloneconfig{{border={border_str}}}\n" if abs(border - 4.0) > 1e-6 else "")
+        cmd = ["pdflatex", "-no-shell-escape", f"-fmt={fmt_path}", "-interaction=nonstopmode", "-halt-on-error", "doc.tex"]
+    else:
+        libs = ",".join(DEFAULT_TIKZ_LIBS)
+        header = (
+            f"\\documentclass[border={border_str},12pt]{{standalone}}\n"
+            "\\usepackage[dvipsnames,svgnames]{xcolor}\n"
+            f"\\usepackage{{{BASE_PACKAGES},cancel,tikz,tikz-cd}}\n"
+            f"\\usetikzlibrary{{{libs}}}\n"
+        )
+        cmd = ["pdflatex", "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error", "doc.tex"]
+
+    doc_setup = ""
+    if page_bg:
+        doc_setup += "\\pagecolor{ltxpagebg}\n"
+    doc_setup += "\\color{ltxfg}\n"
+    if adapt_dark:
+        doc_setup += "\\colorlet{black}{ltxfg}\n"
+        if map_white:
+            doc_setup += "\\colorlet{white}{ltxbg}\n"
+
+    pre = (preamble_lines.rstrip() + "\n") if preamble_lines.strip() else ""
+    prefix = f"{header}{pre}{colors}\\begin{{document}}\n{doc_setup}"
+    body_offset = prefix.count("\n")
+    src = f"{prefix}{body}\n\\end{{document}}\n"
+    (tp / "doc.tex").write_text(src, encoding="utf-8")
+
+    try:
+        r1 = subprocess.run(cmd, cwd=td, env=_safe_tex_env(), capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, str(exc)
+
+    if fmt_path is not None and r1.returncode != 0 and any(
+        tok in r1.stdout.lower() for tok in ("stymied", "fatal format file error")
+    ):
+        try:
+            fmt_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return _compile_rich_pdf(
+            body, preamble_lines, fg_hex, border, None, td,
+            theme=theme, adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg, timeout=timeout,
+        )
+
+    if r1.returncode == 0 and ("Rerun to get" in r1.stdout or "Please rerun" in r1.stdout):
+        try:
+            r1 = subprocess.run(cmd, cwd=td, env=_safe_tex_env(), capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired) as exc:
             return None, str(exc)
+
+    pdf = tp / "doc.pdf"
+    if r1.returncode != 0 or not pdf.is_file():
+        return None, _extract_pdflatex_error(r1.stdout, body_offset=body_offset)
+    return pdf, ""
+
+
+def _compile_rich_single(
+    spec: RenderSpec,
+    preamble: str,
+    fmt_path: Path | None = None,
+) -> tuple[RenderedGlyph | None, str]:
+    """Compile a single rich equation (TikZ, tikz-cd, cancel, xcolor) via pdflatex + gs."""
+    key = _spec_key(spec)
+    expr = sanitize_expr(spec.expr)
+    if spec.is_env:
+        em = ENV_BEGIN_RE.match(expr)
+        if em and em.group(1) in PGFPLOTS_ENVS:
+            body = f"\\begin{{tikzpicture}}\n{expr}\n\\end{{tikzpicture}}"
+        else:
+            body = expr
+    elif spec.display:
+        body = f"$\\displaystyle {expr}$"
+    else:
+        body = f"${expr}$"
+
+    extra_pkgs = _autodetect_tikz_packages(body + "\n" + preamble, set())
+    extra_pre_parts: list[str] = []
+    for pkg in extra_pkgs:
+        extra_pre_parts.append(f"\\usepackage{{{pkg}}}")
+    if "pgfplots" in extra_pkgs and "compat=" not in preamble:
+        extra_pre_parts.append("\\pgfplotsset{compat=newest}")
+    if preamble.strip():
+        extra_pre_parts.append(preamble.strip())
+    full_preamble = "\n".join(extra_pre_parts)
+
+    with tempfile.TemporaryDirectory(prefix="ltx-rich-") as td:
+        tp = Path(td)
+        pdf, err = _compile_rich_pdf(body, full_preamble, spec.fg, 3.0, fmt_path, td, timeout=25)
+        if pdf is None:
+            return None, err
+
         png = tp / "doc.png"
-        if r2.returncode != 0 or not png.is_file():
-            return None, r2.stderr.strip() or "gs failed"
+        rerr = _rasterize_pdf(pdf, png, spec.dpi, td)
+        if rerr is not None:
+            return None, rerr
 
         with Image.open(png) as raw_im:
             im = raw_im.convert("RGBA")
@@ -951,17 +1239,27 @@ class LatexRenderer:
         self.preamble = preamble.strip()
         self.preamble_hash = hashlib.sha256(self.preamble.encode("utf-8")).hexdigest()[:16] if self.preamble else "default"
         self.no_cache = no_cache
-        self.rebuild_fmt = rebuild_fmt
+        self._rebuild_fast = rebuild_fmt
+        self._rebuild_rich = rebuild_fmt
         self._fmt_checked = False
         self._fmt_path: Path | None = None
+        self._rich_fmt_checked = False
+        self._rich_fmt_path: Path | None = None
         self._mem: dict[str, RenderedGlyph] = {}
 
     def _get_fmt(self) -> Path | None:
         if not self._fmt_checked:
-            self._fmt_path = _ensure_format(self.preamble, self.preamble_hash, rebuild=self.rebuild_fmt)
+            self._fmt_path = _ensure_format(self.preamble, self.preamble_hash, rebuild=self._rebuild_fast)
             self._fmt_checked = True
-            self.rebuild_fmt = False
+            self._rebuild_fast = False
         return self._fmt_path
+
+    def _get_rich_fmt(self) -> Path | None:
+        if not self._rich_fmt_checked:
+            self._rich_fmt_path = _ensure_rich_format(rebuild=self._rebuild_rich)
+            self._rich_fmt_checked = True
+            self._rebuild_rich = False
+        return self._rich_fmt_path
 
     def render_batch(self, specs: Sequence[RenderSpec]) -> tuple[dict[str, RenderedGlyph], dict[str, str]]:
         results: dict[str, RenderedGlyph] = {}
@@ -999,13 +1297,15 @@ class LatexRenderer:
                 self._mem.update(g)
                 errors.update(e)
 
-        for key, s in missing_rich.items():
-            glyph, err = _compile_rich_single(s, self.preamble)
-            if glyph is not None:
-                results[key] = glyph
-                self._mem[key] = glyph
-            else:
-                errors[key] = err
+        if missing_rich:
+            rich_fmt = self._get_rich_fmt()
+            for key, s in missing_rich.items():
+                glyph, err = _compile_rich_single(s, self.preamble, fmt_path=rich_fmt)
+                if glyph is not None:
+                    results[key] = glyph
+                    self._mem[key] = glyph
+                else:
+                    errors[key] = err
 
         return results, errors
 
@@ -1076,6 +1376,8 @@ def layout_display_glyph(
     tm: TermMetrics,
     bg_hex: str | None = None,
     indent: int = 2,
+    pad: tuple[int, int] = (6, 6),
+    reserve_rows: int = 3,
 ) -> tuple[bytes, int, int]:
     """Return (png_bytes, cols, rows) for a display math block fitted inside terminal width."""
     with Image.open(glyph.png_path) as raw_im:
@@ -1083,10 +1385,9 @@ def layout_display_glyph(
 
     cw = tm.cw
     ch = tm.ch
-    pad_x = 6
-    pad_y = 6
+    pad_x, pad_y = pad
     max_w = max(cw * 8, (tm.cols - indent - 1) * cw - pad_x * 2)
-    max_h = max(ch * 4, (tm.rows - 3) * ch - pad_y * 2)
+    max_h = max(ch * 4, (tm.rows - reserve_rows) * ch - pad_y * 2)
 
     scale = min(1.0, max_w / max(1, im.width), max_h / max(1, im.height))
     if scale < 1.0:
@@ -1123,7 +1424,7 @@ def render_export_png(
     if card:
         pal = theme or load_theme()
         bg = bg_hex or pal["BG"]
-        border = pal.get("BG_SELECTED", DEFAULT_BORDER)
+        border = pal.get("BG_SELECTED", DEFAULT_BORDER) if is_dark_hex(bg) else "#d0d4dc"
         pad_x, pad_y = 32, 24
         cw, ch = im.width + pad_x * 2, im.height + pad_y * 2
         canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
@@ -1751,13 +2052,1255 @@ def run_repl(
 
 
 # ---------------------------------------------------------------------------
+# TikZ parsing, compilation, live watch, & multiline REPL
+# ---------------------------------------------------------------------------
+
+def _skip_ws_and_comments(text: str, i: int) -> int:
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r\n":
+            i += 1
+        elif ch == "%":
+            nl = text.find("\n", i + 1)
+            i = n if nl == -1 else nl + 1
+        else:
+            break
+    return i
+
+
+def _read_delimited(text: str, i: int, open_ch: str, close_ch: str) -> tuple[str, int] | None:
+    """Read a balanced {...} or [...] group starting at i, respecting escapes and % comments."""
+    n = len(text)
+    if i >= n or text[i] != open_ch:
+        return None
+    depth = 0
+    j = i
+    while j < n:
+        ch = text[j]
+        if ch == "\\" and j + 1 < n:
+            j += 2
+            continue
+        if ch == "%":
+            nl = text.find("\n", j + 1)
+            j = n if nl == -1 else nl + 1
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return text[i + 1:j], j + 1
+        j += 1
+    return None
+
+
+def _strip_tex_comments(text: str) -> str:
+    out: list[str] = []
+    for ln in text.splitlines(keepends=True):
+        i = 0
+        n = len(ln)
+        cut = n
+        while i < n:
+            if ln[i] == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ln[i] == "%":
+                cut = i
+                break
+            i += 1
+        if cut < n and ln.endswith("\n"):
+            out.append(ln[:cut] + "\n")
+        else:
+            out.append(ln[:cut])
+    return "".join(out)
+
+
+def _parse_lib_list(raw: str) -> tuple[list[str], str | None]:
+    cleaned = _strip_tex_comments(raw)
+    libs: list[str] = []
+    for item in cleaned.split(","):
+        tok = item.strip()
+        if not tok:
+            continue
+        if not TIKZ_LIB_RE.match(tok):
+            return [], f"invalid library name: {tok!r}"
+        libs.append(tok)
+    return libs, None
+
+
+def _read_braced_args(text: str, i: int, count: int) -> tuple[list[str], int] | None:
+    args: list[str] = []
+    pos = i
+    for _ in range(count):
+        pos = _skip_ws_and_comments(text, pos)
+        grp = _read_delimited(text, pos, "{", "}")
+        if grp is None:
+            return None
+        args.append(grp[0])
+        pos = grp[1]
+    return args, pos
+
+
+@dataclass
+class _ParsedDirectives:
+    packages: list[tuple[str, str]]
+    lib_cmds: list[tuple[str, str]]
+    lines: list[str]
+    border: float | None
+    rest_pos: int
+
+
+_LIB_DIRECTIVES = frozenset({
+    "usetikzlibrary", "usepgflibrary", "usepgfplotslibrary", "useforestlibrary",
+})
+_SINGLE_ARG_DIRECTIVES = frozenset({
+    "tikzset", "pgfplotsset", "ctikzset", "forestset",
+    "pgfdeclarelayer", "pgfsetlayers",
+})
+_SKIP_SINGLE_DIRECTIVES = frozenset({
+    "pagestyle", "thispagestyle", "title", "author", "date", "geometry",
+})
+_MACRO_DEF_DIRECTIVES = frozenset({
+    "newcommand", "renewcommand", "providecommand",
+})
+_CMD_NAME_RE = re.compile(r"\\([A-Za-z@]+)")
+
+
+def _parse_tikz_directives(text: str, stop_at_unknown: bool) -> tuple[_ParsedDirectives | None, str | None]:
+    packages: list[tuple[str, str]] = []
+    lib_cmds: list[tuple[str, str]] = []
+    lines: list[str] = []
+    border: float | None = None
+    n = len(text)
+    i = 0
+
+    while i < n:
+        i = _skip_ws_and_comments(text, i)
+        if i >= n:
+            break
+        start = i
+        m = _CMD_NAME_RE.match(text, i)
+        if not m:
+            if stop_at_unknown:
+                break
+            nl = text.find("\n", i)
+            i = n if nl == -1 else nl + 1
+            continue
+        cmd = m.group(1)
+        pos = m.end()
+
+        if cmd == "documentclass":
+            pos = _skip_ws_and_comments(text, pos)
+            opt = _read_delimited(text, pos, "[", "]")
+            if opt is not None:
+                pos = _skip_ws_and_comments(text, opt[1])
+                bm = re.search(r"\bborder\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*pt\b", opt[0])
+                if bm and border is None:
+                    border = float(bm.group(1))
+            grp = _read_delimited(text, pos, "{", "}")
+            if grp is None:
+                return None, "malformed \\documentclass directive"
+            i = grp[1]
+            continue
+
+        if cmd == "usepackage":
+            pos = _skip_ws_and_comments(text, pos)
+            opts = ""
+            opt = _read_delimited(text, pos, "[", "]")
+            if opt is not None:
+                opts = _strip_tex_comments(opt[0]).strip()
+                pos = _skip_ws_and_comments(text, opt[1])
+            grp = _read_delimited(text, pos, "{", "}")
+            if grp is None:
+                return None, "malformed \\usepackage directive"
+            raw_pkgs = _strip_tex_comments(grp[0])
+            for item in raw_pkgs.split(","):
+                pkg = item.strip()
+                if not pkg:
+                    continue
+                if pkg not in SAFE_TIKZ_PACKAGES:
+                    return None, f"blocked or unsupported package: {pkg}"
+                if pkg in PRELOADED_RICH_PACKAGES:
+                    continue
+                if opts and not PKG_OPTS_RE.match(opts):
+                    return None, f"invalid package options for {pkg}"
+                packages.append((opts, pkg))
+            i = grp[1]
+            continue
+
+        if cmd in _LIB_DIRECTIVES:
+            pos = _skip_ws_and_comments(text, pos)
+            grp = _read_delimited(text, pos, "{", "}")
+            if grp is None:
+                return None, f"malformed \\{cmd} directive"
+            libs, err = _parse_lib_list(grp[0])
+            if err:
+                return None, err
+            for lib in libs:
+                lib_cmds.append((cmd, lib))
+            i = grp[1]
+            continue
+
+        if cmd == "standaloneconfig":
+            pos = _skip_ws_and_comments(text, pos)
+            grp = _read_delimited(text, pos, "{", "}")
+            if grp is None:
+                return None, "malformed \\standaloneconfig directive"
+            bm = re.search(r"\bborder\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*pt\b", grp[0])
+            if bm and border is None:
+                border = float(bm.group(1))
+            i = grp[1]
+            continue
+
+        if cmd in _SINGLE_ARG_DIRECTIVES:
+            pos = _skip_ws_and_comments(text, pos)
+            grp = _read_delimited(text, pos, "{", "}")
+            if grp is None:
+                return None, f"malformed \\{cmd} directive"
+            chunk = text[start:grp[1]]
+            unsafe = _check_unsafe(chunk)
+            if unsafe:
+                return None, unsafe
+            lines.append(chunk)
+            i = grp[1]
+            continue
+
+        if cmd == "tikzstyle":
+            pos = _skip_ws_and_comments(text, pos)
+            grp = _read_delimited(text, pos, "{", "}")
+            if grp is None:
+                return None, "malformed \\tikzstyle directive"
+            pos = _skip_ws_and_comments(text, grp[1])
+            if pos >= n or text[pos] != "=":
+                return None, "malformed \\tikzstyle directive"
+            pos = _skip_ws_and_comments(text, pos + 1)
+            br = _read_delimited(text, pos, "[", "]")
+            if br is None:
+                return None, "malformed \\tikzstyle directive"
+            end_pos = br[1]
+            if end_pos < n and text[end_pos] == ";":
+                end_pos += 1
+            chunk = text[start:end_pos]
+            unsafe = _check_unsafe(chunk)
+            if unsafe:
+                return None, unsafe
+            lines.append(chunk)
+            i = end_pos
+            continue
+
+        if cmd in ("definecolor", "colorlet"):
+            pos = _skip_ws_and_comments(text, pos)
+            opt = _read_delimited(text, pos, "[", "]")
+            if opt is not None:
+                pos = opt[1]
+            need = 3 if cmd == "definecolor" else 2
+            res = _read_braced_args(text, pos, need)
+            if res is None:
+                return None, f"malformed \\{cmd} directive"
+            chunk = text[start:res[1]]
+            unsafe = _check_unsafe(chunk)
+            if unsafe:
+                return None, unsafe
+            lines.append(chunk)
+            i = res[1]
+            continue
+
+        if cmd in _MACRO_DEF_DIRECTIVES:
+            if pos < n and text[pos] == "*":
+                pos += 1
+            pos = _skip_ws_and_comments(text, pos)
+            if pos < n and text[pos] == "{":
+                nm = _read_delimited(text, pos, "{", "}")
+                if nm is None:
+                    return None, f"malformed \\{cmd} directive"
+                pos = nm[1]
+            elif pos < n and text[pos] == "\\":
+                cm = _CMD_NAME_RE.match(text, pos)
+                pos = cm.end() if cm else pos + 2
+            else:
+                return None, f"malformed \\{cmd} directive"
+            for _ in range(2):
+                pos = _skip_ws_and_comments(text, pos)
+                opt = _read_delimited(text, pos, "[", "]")
+                if opt is None:
+                    break
+                pos = opt[1]
+            pos = _skip_ws_and_comments(text, pos)
+            body_grp = _read_delimited(text, pos, "{", "}")
+            if body_grp is None:
+                return None, f"malformed \\{cmd} directive"
+            chunk = text[start:body_grp[1]]
+            unsafe = _check_unsafe(chunk)
+            if unsafe:
+                return None, unsafe
+            lines.append(chunk)
+            i = body_grp[1]
+            continue
+
+        if cmd == "DeclareMathOperator":
+            if pos < n and text[pos] == "*":
+                pos += 1
+            res = _read_braced_args(text, pos, 2)
+            if res is None:
+                return None, "malformed \\DeclareMathOperator directive"
+            chunk = text[start:res[1]]
+            unsafe = _check_unsafe(chunk)
+            if unsafe:
+                return None, unsafe
+            lines.append(chunk)
+            i = res[1]
+            continue
+
+        if cmd in ("DeclarePairedDelimiter", "DeclarePairedDelimiterX"):
+            res = _read_braced_args(text, pos, 1)
+            if res is None:
+                return None, f"malformed \\{cmd} directive"
+            pos = _skip_ws_and_comments(text, res[1])
+            opt = _read_delimited(text, pos, "[", "]")
+            if opt is not None:
+                pos = opt[1]
+            tail = _read_braced_args(text, pos, 3 if cmd.endswith("X") else 2)
+            if tail is None:
+                return None, f"malformed \\{cmd} directive"
+            chunk = text[start:tail[1]]
+            unsafe = _check_unsafe(chunk)
+            if unsafe:
+                return None, unsafe
+            lines.append(chunk)
+            i = tail[1]
+            continue
+
+        if cmd in ("pgfmathsetmacro", "pgfmathsetlengthmacro", "pgfmathsetcount", "tdplotsetmaincoords"):
+            pos = _skip_ws_and_comments(text, pos)
+            if cmd != "tdplotsetmaincoords" and pos < n and text[pos] == "\\":
+                cm = _CMD_NAME_RE.match(text, pos)
+                pos = cm.end() if cm else pos + 2
+                res = _read_braced_args(text, pos, 1)
+            else:
+                res = _read_braced_args(text, pos, 2)
+            if res is None:
+                return None, f"malformed \\{cmd} directive"
+            chunk = text[start:res[1]]
+            unsafe = _check_unsafe(chunk)
+            if unsafe:
+                return None, unsafe
+            lines.append(chunk)
+            i = res[1]
+            continue
+
+        if cmd in _SKIP_SINGLE_DIRECTIVES and not stop_at_unknown:
+            pos = _skip_ws_and_comments(text, pos)
+            grp = _read_delimited(text, pos, "{", "}")
+            i = grp[1] if grp is not None else pos
+            continue
+
+        if stop_at_unknown:
+            break
+
+        # In a document preamble, block unsafe commands and skip benign unrecognized lines
+        nl = text.find("\n", start)
+        end_ln = n if nl == -1 else nl + 1
+        unsafe = _check_unsafe(_strip_tex_comments(text[start:end_ln]))
+        if unsafe:
+            return None, unsafe
+        i = end_ln
+
+    return _ParsedDirectives(packages, lib_cmds, lines, border, i), None
+
+
+def _find_top_level_diagram_envs(text: str) -> list[tuple[int, int, str, str]]:
+    """Find top-level TikZ/PGFPlots environments in text, ignoring comments and nested matches."""
+    found: list[tuple[int, int, str, str]] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] == "\\":
+            i += 2
+            continue
+        if ch == "%":
+            nl = text.find("\n", i + 1)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "\\" and text.startswith("\\begin{", i) and not _is_escaped(text, i):
+            em = ENV_BEGIN_RE.match(text, i)
+            if em and em.group(1) in ALL_DIAGRAM_ENVS:
+                env = em.group(1)
+                begin_tok = f"\\begin{{{env}}}"
+                end_tok = f"\\end{{{env}}}"
+                depth = 1
+                j = em.end()
+                while j < n and depth > 0:
+                    if text[j] == "%":
+                        nl = text.find("\n", j + 1)
+                        j = n if nl == -1 else nl + 1
+                        continue
+                    if text.startswith(begin_tok, j) and not _is_escaped(text, j):
+                        depth += 1
+                        j += len(begin_tok)
+                    elif text.startswith(end_tok, j) and not _is_escaped(text, j):
+                        depth -= 1
+                        j += len(end_tok)
+                    else:
+                        j += 1
+                if depth == 0:
+                    found.append((i, j, env, text[i:j].strip()))
+                    i = j
+                    continue
+        i += 1
+    return found
+
+
+@dataclass(frozen=True)
+class TikzJob:
+    preamble: str
+    diagrams: tuple[str, ...]
+    border: float
+
+
+_STANDALONE_CMD_RE = re.compile(r"^\\(?:begin\{|tikz(?![a-zA-Z])|chemfig\b|Tree\b)")
+
+
+def parse_tikz_source(
+    raw: str,
+    cli_libs: Sequence[str] = (),
+    base_preamble: str = "",
+    border_override: float | None = None,
+) -> tuple[TikzJob | None, str | None]:
+    """Parse a bare TikZ snippet, .tikz file, or full .tex document into a TikzJob."""
+    packages: list[tuple[str, str]] = []
+    lib_cmds: list[tuple[str, str]] = []
+    extra_lines: list[str] = []
+    doc_border: float | None = None
+
+    has_document = False
+    if "\\begin{document}" in _strip_tex_comments(raw):
+        pos = 0
+        doc_start = -1
+        while pos < len(raw):
+            pos = _skip_ws_and_comments(raw, pos)
+            if raw.startswith("\\begin{document}", pos):
+                doc_start = pos
+                break
+            pos += 1
+        if doc_start != -1:
+            has_document = True
+            head = raw[:doc_start]
+            body = raw[doc_start + len("\\begin{document}"):]
+            epos = 0
+            while epos < len(body):
+                epos = _skip_ws_and_comments(body, epos)
+                if body.startswith("\\end{document}", epos):
+                    body = body[:epos]
+                    break
+                epos += 1
+            pd, err = _parse_tikz_directives(head, stop_at_unknown=False)
+            if err or pd is None:
+                return None, err or "failed to parse preamble"
+            packages.extend(pd.packages)
+            lib_cmds.extend(pd.lib_cmds)
+            extra_lines.extend(pd.lines)
+            doc_border = pd.border
+        else:
+            body = raw
+    else:
+        body = raw
+
+    # Lift any leading preamble directives placed at the top of the body (.tikz / snippet)
+    pd_body, err = _parse_tikz_directives(body, stop_at_unknown=True)
+    if err or pd_body is None:
+        return None, err or "failed to parse TikZ directives"
+    packages.extend(pd_body.packages)
+    lib_cmds.extend(pd_body.lib_cmds)
+    extra_lines.extend(pd_body.lines)
+    if doc_border is None and pd_body.border is not None:
+        doc_border = pd_body.border
+    rest = body[pd_body.rest_pos:].strip()
+
+    if not _strip_tex_comments(rest).strip():
+        return None, "empty TikZ source"
+
+    unsafe = _check_unsafe(_strip_tex_comments(rest))
+    if unsafe:
+        return None, unsafe
+
+    # Extract diagram(s) and wrap bare commands / standalone pgfplots environments
+    diagrams: list[str] = []
+    envs = _find_top_level_diagram_envs(rest)
+    if has_document and envs:
+        for _, _, env, chunk in envs:
+            if env in PGFPLOTS_ENVS:
+                diagrams.append(f"\\begin{{tikzpicture}}\n{chunk}\n\\end{{tikzpicture}}")
+            else:
+                diagrams.append(chunk)
+    elif len(envs) > 1:
+        for _, _, env, chunk in envs:
+            if env in PGFPLOTS_ENVS:
+                diagrams.append(f"\\begin{{tikzpicture}}\n{chunk}\n\\end{{tikzpicture}}")
+            else:
+                diagrams.append(chunk)
+    elif len(envs) == 1:
+        s, e, env, chunk = envs[0]
+        outside = _strip_tex_comments(rest[:s] + rest[e:])
+        outside = re.sub(r"\\(?:centering|(?:begin|end)\{(?:figure\*?|center)\}(?:\[[^\]]*\])?)", "", outside).strip()
+        if not outside:
+            if env in PGFPLOTS_ENVS:
+                diagrams.append(f"\\begin{{tikzpicture}}\n{chunk}\n\\end{{tikzpicture}}")
+            else:
+                diagrams.append(chunk)
+        else:
+            diagrams.append(rest)
+    else:
+        stripped = _strip_tex_comments(rest).lstrip()
+        if _STANDALONE_CMD_RE.match(stripped):
+            diagrams.append(rest)
+        else:
+            diagrams.append(f"\\begin{{tikzpicture}}\n{rest}\n\\end{{tikzpicture}}")
+
+    # Assemble deduplicated preamble with packages before libraries/styles
+    pre_parts: list[str] = []
+    seen_pkgs: set[str] = set()
+    for opts, pkg in packages:
+        if pkg not in seen_pkgs:
+            seen_pkgs.add(pkg)
+            pre_parts.append(f"\\usepackage[{opts}]{{{pkg}}}" if opts else f"\\usepackage{{{pkg}}}")
+
+    combined_code = "\n".join(diagrams) + "\n" + "\n".join(extra_lines) + "\n" + " ".join(f"\\{c}" for c, _ in lib_cmds)
+    for pkg in _autodetect_tikz_packages(combined_code, seen_pkgs):
+        seen_pkgs.add(pkg)
+        pre_parts.append(f"\\usepackage{{{pkg}}}")
+
+    if "pgfplots" in seen_pkgs and "compat=" not in "\n".join(extra_lines) and "compat=" not in base_preamble:
+        pre_parts.append("\\pgfplotsset{compat=newest}")
+
+    all_libs = list(lib_cmds)
+    for raw_lib in cli_libs:
+        parsed, lerr = _parse_lib_list(raw_lib)
+        if lerr:
+            return None, lerr
+        for lib in parsed:
+            all_libs.append(("usetikzlibrary", lib))
+
+    grouped_libs: dict[str, list[str]] = {}
+    seen_libs: set[tuple[str, str]] = {("usetikzlibrary", lib) for lib in DEFAULT_TIKZ_LIBS}
+    for cmd, lib in all_libs:
+        if (cmd, lib) not in seen_libs:
+            seen_libs.add((cmd, lib))
+            grouped_libs.setdefault(cmd, []).append(lib)
+    for cmd, libs in grouped_libs.items():
+        pre_parts.append(f"\\{cmd}{{{','.join(libs)}}}")
+
+    if base_preamble.strip():
+        pre_parts.append(base_preamble.strip())
+    pre_parts.extend(extra_lines)
+
+    border = border_override if border_override is not None else (doc_border if doc_border is not None else 4.0)
+    return TikzJob(preamble="\n".join(pre_parts), diagrams=tuple(diagrams), border=border), None
+
+
+def is_tikz_block_incomplete(text: str) -> bool:
+    """Return True if a TikZ REPL buffer has unclosed \\begin{...} or {...} blocks."""
+    env_depth = 0
+    brace_depth = 0
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "%":
+            nl = text.find("\n", i + 1)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            if text.startswith("\\begin{", i):
+                grp = _read_delimited(text, i + 6, "{", "}")
+                if grp is not None:
+                    env_depth += 1
+                    i = grp[1]
+                    continue
+            elif text.startswith("\\end{", i):
+                grp = _read_delimited(text, i + 4, "{", "}")
+                if grp is not None:
+                    env_depth = max(0, env_depth - 1)
+                    i = grp[1]
+                    continue
+            i += 2
+            continue
+        if ch == "{":
+            brace_depth += 1
+        elif ch == "}":
+            brace_depth = max(0, brace_depth - 1)
+        i += 1
+    return env_depth > 0 or brace_depth > 0
+
+
+def _tikz_cache_key(
+    body: str,
+    preamble: str,
+    dpi: int,
+    fg: str,
+    border: float,
+    theme: dict[str, str],
+    adapt_dark: bool,
+    map_white: bool,
+    page_bg: str | None,
+) -> str:
+    payload = (
+        f"tikz-v{RICH_VERSION}|{dpi}|{fg}|{border:.2f}|"
+        f"{theme.get('BG','')}|{theme.get('ACCENT','')}|{theme.get('FG_DARK','')}|{theme.get('BG_SELECTED','')}|"
+        f"{adapt_dark}|{map_white}|{page_bg or ''}|{preamble}\x00{body}"
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+
+def compile_tikz_diagram(
+    body: str,
+    preamble: str,
+    dpi: int,
+    fg: str,
+    border: float,
+    theme: dict[str, str],
+    fmt_path: Path | None,
+    *,
+    adapt_dark: bool = True,
+    map_white: bool = True,
+    page_bg: str | None = None,
+    no_cache: bool = False,
+    need_glyph: bool = True,
+    vector_out: Path | None = None,
+) -> tuple[RenderedGlyph | None, str]:
+    """Compile a single TikZ diagram, caching raster PNGs and optionally writing PDF/SVG."""
+    key = _tikz_cache_key(body, preamble, dpi, fg, border, theme, adapt_dark, map_white, page_bg)
+    if need_glyph and not no_cache and vector_out is None:
+        cached = _load_cache_entry(key)
+        if cached is not None:
+            return cached, ""
+
+    if not shutil.which("pdflatex"):
+        return None, "pdflatex is not installed (required for TikZ rendering)"
+
+    with tempfile.TemporaryDirectory(prefix="ltx-tikz-") as td:
+        tp = Path(td)
+        pdf, err = _compile_rich_pdf(
+            body, preamble, fg, border, fmt_path, td,
+            theme=theme, adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg, timeout=30,
+        )
+        if pdf is None:
+            return None, err
+
+        if vector_out is not None:
+            ext = vector_out.suffix.lower()
+            vector_out.parent.mkdir(parents=True, exist_ok=True)
+            if ext == ".pdf":
+                shutil.copy2(pdf, vector_out)
+            elif ext == ".svg":
+                svg_tmp = tp / "doc.svg"
+                serr = _pdf_to_svg(pdf, svg_tmp, td)
+                if serr is not None:
+                    return None, serr
+                shutil.copy2(svg_tmp, vector_out)
+            else:
+                return None, f"unsupported vector export format: {ext}"
+
+        if not need_glyph:
+            return None, ""
+
+        if not no_cache:
+            cached = _load_cache_entry(key)
+            if cached is not None:
+                return cached, ""
+
+        png = tp / "doc.png"
+        rerr = _rasterize_pdf(pdf, png, dpi, td)
+        if rerr is not None:
+            return None, rerr
+
+        with Image.open(png) as raw_im:
+            im = raw_im.convert("RGBA")
+            if page_bg is None:
+                bbox = im.getbbox()
+                if not bbox:
+                    return None, "empty render"
+                im = im.crop(bbox)
+            elif im.width == 0 or im.height == 0:
+                return None, "empty render"
+            glyph = _save_cache_entry(key, im, depth=0, height=im.height, has_baseline=False)
+            return glyph, ""
+
+
+def _resolve_tikz_colors(
+    theme: dict[str, str],
+    fg_arg: str | None,
+    bg_arg: str | None,
+    light: bool,
+    raw_colors: bool,
+    for_display: bool,
+    card: bool,
+) -> tuple[str, str | None, bool, bool, str | None]:
+    """Return (fg, bg, adapt_dark, map_white, page_bg)."""
+    if light:
+        fg = fg_arg or DEFAULT_LIGHT_FG
+        bg = bg_arg or DEFAULT_LIGHT_BG
+    else:
+        fg = fg_arg or theme["FG"]
+        bg = bg_arg
+
+    eff_bg = bg if bg is not None else theme["BG"]
+    adapt_dark = (not light) and (not raw_colors) and is_dark_hex(eff_bg)
+    # Map white -> ltxbg when compositing over a dark surface (terminal, --card, or dark --bg)
+    map_white = adapt_dark and (for_display or card or (bg is not None and is_dark_hex(bg)))
+    page_bg = bg if (bg is not None and not card) else None
+    return fg, bg, adapt_dark, map_white, page_bg
+
+
+def _looks_like_tikz_file(arg: str) -> bool:
+    if arg == "-":
+        return True
+    p = Path(arg)
+    if p.is_file():
+        return True
+    return "\\" not in arg and p.suffix.lower() in (".tikz", ".tex", ".pgf")
+
+
+def _numbered_out_path(base: Path, idx: int, total: int) -> Path:
+    if total <= 1:
+        return base
+    return base.with_name(f"{base.stem}-{idx}{base.suffix}")
+
+
+def _emit_tikz_glyph(
+    glyph: RenderedGlyph,
+    tm: TermMetrics,
+    bg_hex: str | None,
+    indent: int,
+    center: bool,
+    reserve_rows: int = 3,
+) -> None:
+    pad = (14, 10) if bg_hex else (6, 6)
+    png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, pad=pad, reserve_rows=reserve_rows)
+    lead = " " * (max(0, (tm.cols - ic) // 2) if center else indent)
+    sys.stdout.write(f"{lead}{kitty_image_seq(png, ic, ir)}\n")
+    sys.stdout.flush()
+
+
+def run_tikz(
+    prog: str,
+    inputs: Sequence[str],
+    theme: dict[str, str],
+    base_preamble: str,
+    tm: TermMetrics,
+    *,
+    cli_libs: Sequence[str],
+    fg_arg: str | None,
+    bg_arg: str | None,
+    light: bool,
+    raw_colors: bool,
+    border_override: float | None,
+    scale: float,
+    dpi_arg: int | None,
+    indent: int,
+    center: bool,
+    out_path: Path | None,
+    copy: bool,
+    card: bool,
+    no_cache: bool,
+    rebuild_fmt: bool,
+) -> int:
+    """Render TikZ snippets, files, or stdin in Kitty and/or export to PNG/SVG/PDF."""
+    export_mode = bool(out_path or copy)
+    if inputs and inputs != ["-"] and all(_looks_like_tikz_file(a) for a in inputs):
+        for a in inputs:
+            if a != "-" and not Path(a).is_file():
+                sys.stderr.write(f"{prog}: {a}: No such file\n")
+                return 1
+    if not export_mode and not tm.is_kitty:
+        sys.stderr.write(f"{prog}: Kitty graphics protocol not detected (use -o FILE or -c to export, or --force)\n")
+        return 1
+
+    sources: list[tuple[str, str]] = []
+    if not inputs or inputs == ["-"]:
+        sources.append(("stdin", sys.stdin.read()))
+    elif all(_looks_like_tikz_file(a) for a in inputs):
+        for a in inputs:
+            if a == "-":
+                sources.append(("stdin", sys.stdin.read()))
+            else:
+                p = Path(a)
+                if not p.is_file():
+                    sys.stderr.write(f"{prog}: {a}: No such file\n")
+                    return 1
+                sources.append((a, p.read_text(encoding="utf-8", errors="replace")))
+    else:
+        sources.append(("snippet", " ".join(inputs)))
+
+    parsed: list[tuple[str, TikzJob]] = []
+    for label, raw in sources:
+        job, err = parse_tikz_source(raw, cli_libs=cli_libs, base_preamble=base_preamble, border_override=border_override)
+        if err or job is None:
+            sys.stderr.write(f"{prog}: {label}: {err}\n")
+            return 1
+        parsed.append((label, job))
+
+    total_diagrams = sum(len(job.diagrams) for _, job in parsed)
+    fmt_path = _ensure_rich_format(rebuild=rebuild_fmt)
+    is_vector = out_path is not None and out_path.suffix.lower() in (".pdf", ".svg")
+    dpi = dpi_arg if dpi_arg else (300 if export_mode else max(96, round(6.5 * tm.ch * scale)))
+
+    fg, bg, adapt_dark, map_white, page_bg = _resolve_tikz_colors(
+        theme, fg_arg, bg_arg, light, raw_colors, for_display=not export_mode, card=card,
+    )
+    dim = ansi_fg(theme["FG_DARK"])
+    rst = "\x1b[0m"
+
+    idx = 0
+    had_err = False
+    for label, job in parsed:
+        if not export_mode and len(parsed) > 1:
+            sys.stdout.write(f"{' ' * indent}{dim}{label}{rst}\n")
+        for body in job.diagrams:
+            idx += 1
+            dest = _numbered_out_path(out_path, idx, total_diagrams) if out_path is not None else None
+            vec_dest = dest if (dest is not None and is_vector) else None
+            need_glyph = (not export_mode) or copy or (dest is not None and not is_vector)
+
+            glyph, err = compile_tikz_diagram(
+                body, job.preamble, dpi, fg, job.border, theme, fmt_path,
+                adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
+                no_cache=no_cache, need_glyph=need_glyph, vector_out=vec_dest,
+            )
+            if err:
+                sys.stderr.write(f"{prog}: {label}: {err}\n")
+                had_err = True
+                continue
+
+            if vec_dest is not None and not copy:
+                sys.stderr.write(f"Saved {vec_dest}\n")
+
+            if dest is not None and not is_vector and glyph is not None:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(render_export_png(glyph, bg_hex=bg, card=card, theme=theme))
+                if not copy:
+                    sys.stderr.write(f"Saved {dest}\n")
+
+            if copy and glyph is not None:
+                png_bytes = render_export_png(glyph, bg_hex=bg, card=card, theme=theme)
+                if copy_png_to_clipboard(png_bytes):
+                    sys.stderr.write("Copied PNG to clipboard\n")
+                else:
+                    sys.stderr.write(f"{prog}: wl-copy/xclip failed\n")
+                    had_err = True
+                if vec_dest is not None:
+                    sys.stderr.write(f"Saved {vec_dest}\n")
+
+            if not export_mode and glyph is not None:
+                _emit_tikz_glyph(glyph, tm, bg, indent, center)
+
+    return 1 if had_err else 0
+
+
+def run_tikz_watch(
+    prog: str,
+    inputs: Sequence[str],
+    preamble_path: Path | None,
+    theme: dict[str, str],
+    base_preamble: str,
+    *,
+    cli_libs: Sequence[str],
+    fg_arg: str | None,
+    bg_arg: str | None,
+    light: bool,
+    raw_colors: bool,
+    border_override: float | None,
+    scale: float,
+    dpi_arg: int | None,
+    indent: int,
+    center: bool,
+    out_path: Path | None,
+    card: bool,
+    force_kitty: bool,
+    no_cache: bool,
+    rebuild_fmt: bool,
+) -> int:
+    """Watch TikZ file(s) and re-render in place on save or terminal resize."""
+    if not inputs:
+        sys.stderr.write(f"{prog}: --watch requires at least one file path\n")
+        return 2
+    watch_paths = [Path(a) for a in inputs if a != "-"]
+    if not watch_paths:
+        sys.stderr.write(f"{prog}: --watch cannot watch stdin\n")
+        return 2
+    for p in watch_paths:
+        if not p.is_file():
+            sys.stderr.write(f"{prog}: {p}: No such file\n")
+            return 1
+
+    tm0 = get_term_metrics(force_kitty)
+    if not tm0.is_kitty and out_path is None:
+        sys.stderr.write(f"{prog}: Kitty graphics protocol not detected (use --force or -o FILE)\n")
+        return 1
+
+    resized = [False]
+
+    def _on_winch(_signum: int, _frame: object) -> None:
+        resized[0] = True
+
+    prev_handler = signal.signal(signal.SIGWINCH, _on_winch)
+    acc = ansi_fg(theme["ACCENT"])
+    dim = ansi_fg(theme["FG_DARK"])
+    red = ansi_fg("#e68183")
+    rst = "\x1b[0m"
+    fmt_path = _ensure_rich_format(rebuild=rebuild_fmt)
+    is_vector = out_path is not None and out_path.suffix.lower() in (".pdf", ".svg")
+    label_names = ", ".join(p.name for p in watch_paths)
+
+    def _snapshot() -> tuple[tuple[str, int, int], ...]:
+        items: list[tuple[str, int, int]] = []
+        extra = [preamble_path] if preamble_path is not None else []
+        for p in (*watch_paths, *extra):
+            try:
+                st = p.stat()
+                items.append((str(p), st.st_mtime_ns, st.st_size))
+            except OSError:
+                items.append((str(p), -1, -1))
+        return tuple(items)
+
+    last_snap: tuple[tuple[str, int, int], ...] | None = None
+    last_contents: str | None = None
+    last_glyphs: list[tuple[str, RenderedGlyph]] = []
+    last_err: str | None = None
+    last_ms = 0
+    last_ts = ""
+
+    def _draw_screen(tm: TermMetrics, bg: str | None) -> None:
+        if not tm.is_kitty:
+            return
+        sys.stdout.write("\x1b_Ga=d,d=A,q=2\x1b\\\x1b[2J\x1b[H")
+        if last_err is not None:
+            sys.stdout.write(f"{red}error:{rst}\n{last_err}\n")
+        else:
+            reserve = 4 if len(watch_paths) > 1 else 3
+            for lbl, g in last_glyphs:
+                if len(watch_paths) > 1:
+                    sys.stdout.write(f"{' ' * indent}{dim}{lbl}{rst}\n")
+                _emit_tikz_glyph(g, tm, bg, indent, center, reserve_rows=reserve)
+        status = f"{red}failed{rst}" if last_err else f"{dim}{last_ms}ms{rst}"
+        out_note = f" · → {out_path.name}" if (out_path and not last_err) else ""
+        sys.stdout.write(f"\n{acc}tikz{rst} {dim}· {label_names} · {last_ts} · {rst}{status}{dim}{out_note} · watching (Ctrl+C to quit){rst}")
+        sys.stdout.flush()
+
+    if tm0.is_kitty:
+        sys.stdout.write("\x1b[?25l")
+        sys.stdout.flush()
+
+    try:
+        while True:
+            snap = _snapshot()
+            did_resize = resized[0]
+            if snap != last_snap or did_resize:
+                tm = get_term_metrics(force_kitty)
+                dpi = dpi_arg if dpi_arg else max(96, round(6.5 * tm.ch * scale))
+                fg, bg, adapt_dark, map_white, page_bg = _resolve_tikz_colors(
+                    theme, fg_arg, bg_arg, light, raw_colors, for_display=True, card=card,
+                )
+
+                if snap != last_snap:
+                    if any(m == -1 for _, m, _ in snap):
+                        time.sleep(0.08)
+                        snap = _snapshot()
+                    try:
+                        raws = [(p.name, p.read_text(encoding="utf-8", errors="replace")) for p in watch_paths]
+                        cur_pre = base_preamble
+                        if preamble_path is not None and preamble_path.is_file():
+                            parts = []
+                            if USER_PREAMBLE.is_file():
+                                parts.append(USER_PREAMBLE.read_text(encoding="utf-8", errors="ignore"))
+                            parts.append(preamble_path.read_text(encoding="utf-8", errors="ignore"))
+                            cur_pre = "\n".join(x.strip() for x in parts if x.strip())
+                    except OSError:
+                        time.sleep(0.1)
+                        continue
+                    last_snap = snap
+                    combined = "\x00".join(f"{n}:{r}" for n, r in raws) + "\x00" + cur_pre
+                    if combined != last_contents or did_resize:
+                        last_contents = combined
+                        t0 = time.monotonic()
+                        new_glyphs: list[tuple[str, RenderedGlyph]] = []
+                        err_msg: str | None = None
+                        parsed_jobs: list[tuple[str, TikzJob]] = []
+                        for lbl, raw in raws:
+                            job, perr = parse_tikz_source(raw, cli_libs=cli_libs, base_preamble=cur_pre, border_override=border_override)
+                            if perr or job is None:
+                                err_msg = f"{lbl}: {perr}"
+                                break
+                            parsed_jobs.append((lbl, job))
+                        if err_msg is None:
+                            total = sum(len(j.diagrams) for _, j in parsed_jobs)
+                            idx = 0
+                            for lbl, job in parsed_jobs:
+                                for body in job.diagrams:
+                                    idx += 1
+                                    dest = _numbered_out_path(out_path, idx, total) if out_path is not None else None
+                                    vec_dest = dest if (dest is not None and is_vector) else None
+                                    g, cerr = compile_tikz_diagram(
+                                        body, job.preamble, dpi, fg, job.border, theme, fmt_path,
+                                        adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
+                                        no_cache=no_cache, need_glyph=tm.is_kitty or (dest is not None and not is_vector),
+                                        vector_out=vec_dest,
+                                    )
+                                    if cerr:
+                                        err_msg = f"{lbl}: {cerr}"
+                                        break
+                                    if g is not None:
+                                        if dest is not None and not is_vector:
+                                            dest.parent.mkdir(parents=True, exist_ok=True)
+                                            dest.write_bytes(render_export_png(g, bg_hex=bg, card=card, theme=theme))
+                                        new_glyphs.append((lbl, g))
+                                if err_msg is not None:
+                                    break
+                        last_ms = round((time.monotonic() - t0) * 1000)
+                        last_ts = datetime.now().strftime("%H:%M:%S")
+                        last_err = err_msg
+                        if err_msg is None:
+                            last_glyphs = new_glyphs
+                        if not tm.is_kitty:
+                            if last_err:
+                                sys.stderr.write(f"[{last_ts}] {last_err}\n")
+                            elif out_path is not None:
+                                sys.stderr.write(f"[{last_ts}] Saved {out_path} ({last_ms}ms)\n")
+                            sys.stderr.flush()
+                        else:
+                            _draw_screen(tm, bg)
+                else:
+                    _draw_screen(tm, bg)
+                resized[0] = False
+            time.sleep(0.2)
+    except KeyboardInterrupt:
+        if tm0.is_kitty:
+            sys.stdout.write("\n")
+        return 0
+    finally:
+        signal.signal(signal.SIGWINCH, prev_handler)
+        if tm0.is_kitty:
+            sys.stdout.write("\x1b[?25h")
+            sys.stdout.flush()
+
+
+def run_tikz_repl(
+    theme: dict[str, str],
+    base_preamble: str,
+    *,
+    cli_libs: Sequence[str],
+    fg_arg: str | None,
+    bg_arg: str | None,
+    light: bool,
+    raw_colors: bool,
+    border: float,
+    scale: float,
+    indent: int,
+    center: bool,
+    force_kitty: bool,
+    no_cache: bool,
+    rebuild_fmt: bool,
+) -> int:
+    """Interactive multiline TikZ REPL for Kitty."""
+    try:
+        import readline
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        if TIKZ_HISTORY_FILE.is_file():
+            readline.read_history_file(TIKZ_HISTORY_FILE)
+        readline.set_history_length(500)
+    except Exception:
+        readline = None
+
+    acc = ansi_fg(theme["ACCENT"])
+    dim = ansi_fg(theme["FG_DARK"])
+    red = ansi_fg("#e68183")
+    grn = ansi_fg("#8ec07c")
+    rst = "\x1b[0m"
+    prompt = f"\x01{acc}\x02tikz\x01{rst}\x02 \x01{dim}\x02❯\x01{rst}\x02 "
+    cont_prompt = f"   \x01{dim}\x02…\x01{rst}\x02 "
+
+    libs: list[str] = list(cli_libs)
+    fg_cur = fg_arg
+    bg_cur = bg_arg
+    light_cur = light
+    border_cur = border
+    scale_cur = scale
+    fmt_path: Path | None = None
+    fmt_checked = False
+    last_job: TikzJob | None = None
+    last_raw: str | None = None
+    buf: list[str] = []
+
+    print(f"{acc}tikz{rst} {dim}interactive TikZ · :lib LIBS · :fg #hex · :bg #hex|none · :light · :scale N · :save FILE · :copy · :card · :q{rst}")
+
+    try:
+        while True:
+            try:
+                line = input(cont_prompt if buf else prompt)
+            except EOFError:
+                print()
+                break
+            except KeyboardInterrupt:
+                print()
+                buf.clear()
+                continue
+
+            if not buf:
+                st = line.strip()
+                if not st:
+                    continue
+                if st in (":q", ":quit", ":exit"):
+                    break
+                if st == ":clear":
+                    sys.stdout.write("\x1b_Ga=d,d=A,q=2\x1b\\\x1b[2J\x1b[H")
+                    sys.stdout.flush()
+                    continue
+                if st == ":help":
+                    print(f"{dim}:lib LIBS | :libs | :fg #hex | :bg #hex|none | :light | :scale N | :border PT | :save FILE(.png/.svg/.pdf) | :copy | :card | :show | :clear | :q{rst}")
+                    continue
+                if st in (":lib", ":libs"):
+                    shown = list(DEFAULT_TIKZ_LIBS)
+                    for item in libs:
+                        pl, _ = _parse_lib_list(item)
+                        for x in pl:
+                            if x not in shown:
+                                shown.append(x)
+                    print(f"{dim}libs: {', '.join(shown)}{rst}")
+                    continue
+                if st.startswith(":lib "):
+                    pl, lerr = _parse_lib_list(st.split(None, 1)[1])
+                    if lerr:
+                        print(f"{red}{lerr}{rst}")
+                    else:
+                        libs.extend(pl)
+                        print(f"{dim}added: {', '.join(pl)}{rst}")
+                    continue
+                if st.startswith(":scale "):
+                    try:
+                        scale_cur = max(0.3, min(4.0, float(st.split(None, 1)[1])))
+                        print(f"{dim}scale: {scale_cur}{rst}")
+                    except ValueError:
+                        print(f"{red}invalid scale{rst}")
+                    continue
+                if st.startswith(":border "):
+                    try:
+                        border_cur = max(0.0, float(st.split(None, 1)[1]))
+                        print(f"{dim}border: {border_cur:g}pt{rst}")
+                    except ValueError:
+                        print(f"{red}invalid border{rst}")
+                    continue
+                if st.startswith(":fg "):
+                    try:
+                        fg_cur = normalize_hex(st.split(None, 1)[1])
+                        print(f"{dim}fg: {fg_cur}{rst}")
+                    except ValueError as exc:
+                        print(f"{red}{exc}{rst}")
+                    continue
+                if st.startswith(":bg "):
+                    val = st.split(None, 1)[1].strip()
+                    if val.lower() in ("none", "transparent", "clear"):
+                        bg_cur = None
+                        light_cur = False
+                        print(f"{dim}bg: transparent{rst}")
+                    else:
+                        try:
+                            bg_cur = normalize_hex(val)
+                            print(f"{dim}bg: {bg_cur}{rst}")
+                        except ValueError as exc:
+                            print(f"{red}{exc}{rst}")
+                    continue
+                if st == ":light":
+                    light_cur = not light_cur
+                    print(f"{dim}light: {'on' if light_cur else 'off'}{rst}")
+                    continue
+                if st == ":show":
+                    print(last_raw if last_raw else f"{dim}nothing rendered yet{rst}")
+                    continue
+                if st in (":copy", ":card") or st.startswith(":save "):
+                    if last_job is None or not last_job.diagrams:
+                        print(f"{dim}nothing rendered yet{rst}")
+                        continue
+                    is_card = st == ":card"
+                    dest = Path(st.split(None, 1)[1]).expanduser() if st.startswith(":save ") else None
+                    is_vec = dest is not None and dest.suffix.lower() in (".pdf", ".svg")
+                    fg, bg, adapt_dark, map_white, page_bg = _resolve_tikz_colors(
+                        theme, fg_cur, bg_cur, light_cur, raw_colors, for_display=False, card=is_card,
+                    )
+                    if not fmt_checked:
+                        fmt_path = _ensure_rich_format(rebuild=rebuild_fmt)
+                        fmt_checked = True
+                    g, err = compile_tikz_diagram(
+                        last_job.diagrams[-1], last_job.preamble, 300, fg, last_job.border, theme, fmt_path,
+                        adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
+                        no_cache=no_cache, need_glyph=not is_vec, vector_out=dest if is_vec else None,
+                    )
+                    if err:
+                        print(f"{red}{err}{rst}")
+                    elif dest is not None:
+                        if not is_vec and g is not None:
+                            dest.parent.mkdir(parents=True, exist_ok=True)
+                            dest.write_bytes(render_export_png(g, bg_hex=bg, card=False, theme=theme))
+                        print(f"{grn}saved {dest}{rst}")
+                    elif g is not None:
+                        if copy_png_to_clipboard(render_export_png(g, bg_hex=bg, card=is_card, theme=theme)):
+                            print(f"{grn}copied PNG to clipboard{rst}")
+                        else:
+                            print(f"{red}copy failed{rst}")
+                    continue
+
+            buf.append(line)
+            joined = "\n".join(buf)
+            if is_tikz_block_incomplete(joined):
+                continue
+            buf.clear()
+
+            job, perr = parse_tikz_source(joined, cli_libs=libs, base_preamble=base_preamble, border_override=border_cur)
+            if perr or job is None:
+                print(f"{red}{perr}{rst}")
+                continue
+
+            tm = get_term_metrics(force_kitty)
+            dpi = max(96, round(6.5 * tm.ch * scale_cur))
+            fg, bg, adapt_dark, map_white, page_bg = _resolve_tikz_colors(
+                theme, fg_cur, bg_cur, light_cur, raw_colors, for_display=True, card=False,
+            )
+            if not fmt_checked:
+                fmt_path = _ensure_rich_format(rebuild=rebuild_fmt)
+                fmt_checked = True
+
+            for body in job.diagrams:
+                g, err = compile_tikz_diagram(
+                    body, job.preamble, dpi, fg, job.border, theme, fmt_path,
+                    adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
+                    no_cache=no_cache,
+                )
+                if err or g is None:
+                    print(f"{red}{err or 'render failed'}{rst}")
+                    continue
+                last_job = job
+                last_raw = joined
+                if tm.is_kitty:
+                    _emit_tikz_glyph(g, tm, bg, indent, center)
+                else:
+                    print(body)
+    finally:
+        if readline is not None:
+            try:
+                readline.write_history_file(TIKZ_HISTORY_FILE)
+            except OSError:
+                pass
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # CLI entrypoint
 # ---------------------------------------------------------------------------
 
 def build_parser(prog: str) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog=prog,
-        description="Theme-synced inline LaTeX renderer for Kitty (via graphics protocol).",
+        description="Theme-synced inline LaTeX & TikZ renderer for Kitty (via graphics protocol).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "examples:\n"
@@ -1768,15 +3311,20 @@ def build_parser(prog: str) -> argparse.ArgumentParser:
             "  texcat notes.md           # render file with inline & display math\n"
             "  cmd | texcat              # stream-render command output\n"
             "  texmd notes.md            # render Markdown via glow + inline LaTeX\n"
+            "  tikz diagram.tikz         # render a TikZ/TeX file in Kitty\n"
+            "  tikz '\\draw[-Stealth] (0,0) -- (2,1);'\n"
+            "  tikz --watch diagram.tikz # live-reload preview on save\n"
+            "  tikz -o fig.svg diagram.tikz\n"
             "\n"
             "Optional custom macros: ~/.config/ltx/preamble.tex\n"
         ),
     )
-    p.add_argument("inputs", nargs="*", help="LaTeX expression(s) (ltx) or file path(s) (texcat/texmd)")
+    p.add_argument("inputs", nargs="*", help="LaTeX expression(s) (ltx), TikZ code/file(s) (tikz), or file path(s) (texcat/texmd)")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("-f", "--filter", action="store_true", help="Treat inputs as files/stdin and render embedded math (texcat)")
     mode.add_argument("-m", "--md", action="store_true", help="Render Markdown via glow with embedded math (texmd)")
-    mode.add_argument("-r", "--repl", action="store_true", help="Start interactive LaTeX REPL")
+    mode.add_argument("-t", "--tikz", action="store_true", help="Render TikZ snippets, .tikz/.tex files, or stdin (tikz)")
+    mode.add_argument("-r", "--repl", action="store_true", help="Start interactive LaTeX/TikZ REPL")
     mode.add_argument("--overlay", action="store_true", help="Kitty overlay mode (read stdin, render, wait for q/Esc)")
 
     style = p.add_mutually_exclusive_group()
@@ -1785,6 +3333,11 @@ def build_parser(prog: str) -> argparse.ArgumentParser:
 
     p.add_argument("--fg", help="Foreground hex color (default: active ~/.config/theme FG)")
     p.add_argument("--bg", help="Background hex color (default: transparent)")
+    p.add_argument("--light", action="store_true", help="With tikz: render on white background with dark foreground")
+    p.add_argument("--raw-colors", action="store_true", help="With tikz: keep explicit black/white colors unchanged on dark themes")
+    p.add_argument("--lib", action="append", default=[], metavar="LIBS", help="With tikz: comma-separated TikZ libraries to load (repeatable)")
+    p.add_argument("--border", type=float, metavar="PT", help="With tikz: standalone border padding in pt (default: 4)")
+    p.add_argument("--watch", action="store_true", help="With tikz: watch input file(s) and re-render in place on save")
     p.add_argument("--card", action="store_true", help="With --copy/--out, render on a rounded theme-colored card")
     p.add_argument("-s", "--scale", type=float, default=1.0, help="Size multiplier relative to terminal cell (default: 1.0)")
     p.add_argument("--dpi", type=int, help="Explicit DPI (overrides auto cell-height scaling)")
@@ -1793,7 +3346,7 @@ def build_parser(prog: str) -> argparse.ArgumentParser:
     p.add_argument("-w", "--width", type=int, help="Wrap width for texmd (default: terminal width up to 110)")
     p.add_argument("-p", "--preamble", type=Path, help="Extra LaTeX macro preamble file")
     p.add_argument("--tex", action="store_true", help="Extract macros/body from \\begin{document}..\\\\end{document}")
-    p.add_argument("-o", "--out", type=Path, help="Save rendered PNG of direct expression to file")
+    p.add_argument("-o", "--out", type=Path, help="Save rendered output to file (.png; tikz also supports .svg and .pdf)")
     p.add_argument("-c", "--copy", action="store_true", help="Copy rendered PNG of direct expression to clipboard")
     p.add_argument("--force", action="store_true", help="Emit Kitty graphics sequences even if stdout is not a TTY")
     p.add_argument("--strict", action="store_true", help="Report LaTeX compile errors in filter mode")
@@ -1817,11 +3370,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     theme = load_theme()
     try:
-        fg = normalize_hex(args.fg) if args.fg else theme["FG"]
+        fg_arg = normalize_hex(args.fg) if args.fg else None
+        fg = fg_arg if fg_arg else theme["FG"]
         bg = normalize_hex(args.bg) if args.bg else None
     except ValueError as exc:
         sys.stderr.write(f"{prog}: {exc}\n")
         return 2
+
+    is_tikz = args.tikz or (prog == "tikz" and not args.filter and not args.md and not args.overlay)
+    is_md = args.md or (prog == "texmd" and not args.tikz and not args.filter and not args.overlay)
+    is_filter = args.filter or (prog == "texcat" and not args.tikz and not args.md and not args.overlay)
 
     preamble_parts: list[str] = []
     if USER_PREAMBLE.is_file():
@@ -1835,21 +3393,55 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     renderer = LatexRenderer(fg=fg, preamble=base_preamble, no_cache=args.no_cache, rebuild_fmt=args.rebuild_fmt)
 
-    if args.rebuild_fmt and not args.inputs and not args.repl and not args.overlay and not args.filter and not args.md:
+    if args.rebuild_fmt and not args.inputs and not args.repl and not args.overlay and not args.filter and not args.md and not args.watch:
+        if is_tikz:
+            rfmt = _ensure_rich_format(rebuild=True)
+            if rfmt is None:
+                sys.stderr.write(f"{prog}: failed to build precompiled TikZ format\n")
+                return 1
+            print(f"Built {rfmt}")
+            return 0
         fmt = renderer._get_fmt()
         if fmt is None:
             sys.stderr.write(f"{prog}: failed to build precompiled LaTeX format\n")
             return 1
         print(f"Built {fmt}")
+        rfmt = _ensure_rich_format(rebuild=True)
+        if rfmt is not None:
+            print(f"Built {rfmt}")
         return 0
-
-    is_md = args.md or prog == "texmd"
-    is_filter = args.filter or prog == "texcat"
 
     tm = get_term_metrics(force_kitty=args.force or args.overlay)
     scale = max(0.3, min(4.0, args.scale))
     inline_dpi = args.dpi if args.dpi else max(72, round(5.2 * tm.ch * scale))
     display_dpi = args.dpi if args.dpi else max(96, round(6.5 * tm.ch * scale))
+
+    if is_tikz:
+        if args.watch:
+            return run_tikz_watch(
+                prog, args.inputs, args.preamble, theme, base_preamble,
+                cli_libs=args.lib, fg_arg=fg_arg, bg_arg=bg, light=args.light,
+                raw_colors=args.raw_colors, border_override=args.border,
+                scale=scale, dpi_arg=args.dpi, indent=args.indent, center=args.center,
+                out_path=args.out, card=args.card, force_kitty=args.force,
+                no_cache=args.no_cache, rebuild_fmt=args.rebuild_fmt,
+            )
+        if args.repl or (not args.inputs and sys.stdin.isatty()):
+            return run_tikz_repl(
+                theme, base_preamble, cli_libs=args.lib, fg_arg=fg_arg, bg_arg=bg,
+                light=args.light, raw_colors=args.raw_colors,
+                border=args.border if args.border is not None else 4.0,
+                scale=scale, indent=args.indent, center=args.center,
+                force_kitty=args.force, no_cache=args.no_cache, rebuild_fmt=args.rebuild_fmt,
+            )
+        return run_tikz(
+            prog, args.inputs, theme, base_preamble, tm,
+            cli_libs=args.lib, fg_arg=fg_arg, bg_arg=bg, light=args.light,
+            raw_colors=args.raw_colors, border_override=args.border,
+            scale=scale, dpi_arg=args.dpi, indent=args.indent, center=args.center,
+            out_path=args.out, copy=args.copy, card=args.card,
+            no_cache=args.no_cache, rebuild_fmt=args.rebuild_fmt,
+        )
 
     if args.overlay:
         return run_overlay(renderer, tm, theme, inline_dpi, display_dpi, bg, args.indent, args.center)
