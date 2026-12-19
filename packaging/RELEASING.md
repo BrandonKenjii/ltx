@@ -13,6 +13,8 @@ In **GitHub → Settings → Pages**, set **Build and deployment → Source** to
 
 ```sh
 gh api -X POST repos/BrandonKenjii/ltx/pages -f build_type=workflow
+gh api -X POST repos/BrandonKenjii/ltx/environments/github-pages/deployment-branch-policies \
+  -f name='v*' -f type='tag'
 ```
 
 After the first release workflow finishes, both repositories are live at:
