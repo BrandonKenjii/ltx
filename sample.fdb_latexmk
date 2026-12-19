@@ -1,6 +1,6 @@
 # Fdb version 4
-["pdflatex"] 1797633164.39603 "/home/brandont/Projects/ltx/sample.tex" "sample.pdf" "sample" 1797633167.70584 0
-  "/home/brandont/Projects/ltx/sample.tex" 1797633049.19396 4261 9aadde2f22fb177bae9b3abe65c3c136 ""
+["pdflatex"] 1797639066.11176 "/home/brandont/Projects/ltx/sample.tex" "sample.pdf" "sample" 1797639069.72604 0
+  "/home/brandont/Projects/ltx/sample.tex" 1797639064.49135 6153 778cf9585db9a515718bb20caa169a1e ""
   "/usr/share/texmf-dist/fonts/tfm/public/amsfonts/cmextra/cmex7.tfm" 1775415801 1004 54797486969f23fa377b128694d548df ""
   "/usr/share/texmf-dist/fonts/tfm/public/amsfonts/cmextra/cmex8.tfm" 1775415801 988 bdf658c3bfc2d96d3c8b02cfc1c94c20 ""
   "/usr/share/texmf-dist/fonts/tfm/public/amsfonts/symbols/msam10.tfm" 1775415801 916 f87d7c45f9c908e672703b83b72241a3 ""
@@ -34,6 +34,7 @@
   "/usr/share/texmf-dist/fonts/type1/public/amsfonts/cm/cmsy10.pfb" 1775415801 32569 5e5ddc8df908dea60932f3c484a54c0d ""
   "/usr/share/texmf-dist/fonts/type1/public/amsfonts/cm/cmsy8.pfb" 1775415801 32626 4f5c1b83753b1dd3a97d1b399a005b4b ""
   "/usr/share/texmf-dist/fonts/type1/public/amsfonts/cm/cmtt12.pfb" 1775415801 24252 1e4e051947e12dfb50fee0b7f4e26e3a ""
+  "/usr/share/texmf-dist/fonts/type1/public/amsfonts/symbols/msbm10.pfb" 1775415801 34694 ad62b13721ee8eda1dcc8993c8bd7041 ""
   "/usr/share/texmf-dist/tex/context/base/mkii/supp-pdf.mkii" 1775415801 71627 94eb9990bed73c364d7f53f960cc8c5b ""
   "/usr/share/texmf-dist/tex/generic/circuitikz/pgfcirc.defines.tex" 1775415801 48595 84cc144096eb9d88ce14e3e877f4c5d5 ""
   "/usr/share/texmf-dist/tex/generic/circuitikz/pgfcircbipoles.tex" 1775415801 336595 f019f19f6b0b4aeabe99d8eba671b6c9 ""
@@ -218,8 +219,8 @@
   "/usr/share/texmf-dist/web2c/texmf.cnf" 1775415801 43569 fd570f2fa160877d211e859f687312ba ""
   "/var/lib/texmf/fonts/map/pdftex/updmap/pdftex.map" 1795650676 30070 2c390b00126b1036e8876b6c3ea4d747 ""
   "/var/lib/texmf/web2c/pdftex/pdflatex.fmt" 1795650659 2328196 68fe54c765af353f87ce74eaeb62ca5b ""
-  "sample.aux" 1797633167.57579 32 ab05033ccbb38b00a31b200ccedf8001 "pdflatex"
-  "sample.tex" 1797633049.19396 4261 9aadde2f22fb177bae9b3abe65c3c136 ""
+  "sample.aux" 1797639069.58142 32 ab05033ccbb38b00a31b200ccedf8001 "pdflatex"
+  "sample.tex" 1797639064.49135 6153 778cf9585db9a515718bb20caa169a1e ""
   (generated)
   "sample.aux"
   "sample.log"

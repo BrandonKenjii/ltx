@@ -1,3 +1,11 @@
+% Compare optical font matching and sub-cell baseline alignment:
+%   ltx --font-info
+%   ltx --filter sample.tex
+%   ltx --filter --no-optical sample.tex
+%   ltx --filter --font sfmath sample.tex
+%   ltx --filter --font euler sample.tex
+%   ltx --filter --weight 1.6 sample.tex
+
 \documentclass[12pt]{article}
 \usepackage{amsmath,amssymb}
 \usepackage[dvipsnames,svgnames]{xcolor}
@@ -12,12 +20,42 @@
 
 \begin{document}
 
-\section*{TikZ Test Samples}
+\section*{Optical Font \& Baseline Matching}
 
-Inline math check: $e^{i\pi} + 1 = 0$, and display math:
+% Tight 1-cell widths for single-letter inline spans (no 2-cell padding bloat)
+Single-cell rhythm: let $x$, $y$, $z$, $g$, $a$, and $p$ sit cleanly inline.
+
+% Direct x-height, cap-height, and baseline comparison against monospace text
+Height check: Hx $Hx$ Hx, axg $axg$ axg, and $e^{i\pi} + 1 = 0$ beside prose.
+
+% Ascenders, descenders, superscripts, and subscripts sharing one baseline
+Baseline check: $x$, $g$, $p$, $q$, $h$, $k$, $e^{i\pi}$, $a_i$, and $f(x_0) = g(y_1) + p_k$.
+
+% Alpha-gamma stroke-weight compensation on delicate CM strokes
+Stroke weight: $\alpha + \beta = \gamma$, $\sqrt{x^2 + y^2}$, $\frac{a}{b} \le \frac{c}{d}$, $\nabla \cdot E = \rho/\varepsilon_0$, $x \in \mathbb{R}^n$.
+
+% Tall inline math auto-promotes to multiple rows instead of squashing
+Tall inline fallback: $M = \begin{pmatrix} 1 & 0 & 2 \\ 0 & 3 & 0 \\ 4 & 0 & 5 \end{pmatrix}$ stays readable across rows.
+
+% Display math (compare default, --no-optical, --font sfmath, --font euler)
+Display math:
 \begin{equation*}
-  \int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}
+  \int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}, \qquad
+  \sum_{n=1}^{\infty} \frac{1}{n^2} = \frac{\pi^2}{6}
 \end{equation*}
+
+% Auto optical weight skips TikZ fills so translucent shading stays accurate;
+% labels still pick up --font (override fills via `tikz --weight` or direct `ltx --weight`).
+\subsection*{Translucent Fill Preservation (tikzpicture)}
+\begin{tikzpicture}[>=Stealth]
+  \foreach \op/\i in {0.15/0, 0.30/1, 0.50/2, 0.75/3, 1.00/4} {
+    \fill[CornflowerBlue, fill opacity=\op, draw=CornflowerBlue, draw opacity=1, thick, rounded corners=3pt]
+      (\i*1.65, 0) rectangle ++(1.35, 0.85);
+    \node[below, font=\small] at (\i*1.65 + 0.675, -0.08) {$\alpha=\op$};
+  }
+\end{tikzpicture}
+
+\section*{TikZ Test Samples}
 
 \subsection*{1. Unit Circle (tikzpicture)}
 \begin{tikzpicture}[scale=2.3, >=Stealth]
