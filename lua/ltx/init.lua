@@ -142,13 +142,7 @@ end
 ---@param opts? table
 function M.render_tikz(source, opts)
   opts = opts or {}
-  local code = source
-  if opts.buf and not code:find("\\documentclass", 1, true) and not code:find("\\begin{document}", 1, true) then
-    local pre = scan.tex_preamble_for_buf(opts.buf)
-    if pre ~= "" then
-      code = pre .. "\n" .. code
-    end
-  end
+  local code = opts.buf and scan.with_tex_preamble(source, opts.buf) or source
   render_and_preview("tikz", code, opts)
 end
 
@@ -173,13 +167,7 @@ function M.preview_cursor(opts)
     M.preview_file(span.text, { title = span.title, pin = opts.pin, center = opts.center })
     return
   end
-  local src = span.text
-  if span.kind == "tikz" and not src:find("\\documentclass", 1, true) and not src:find("\\begin{document}", 1, true) then
-    local pre = scan.tex_preamble_for_buf(buf)
-    if pre ~= "" then
-      src = pre .. "\n" .. src
-    end
-  end
+  local src = span.kind == "tikz" and scan.with_tex_preamble(span.text, buf) or span.text
   render_and_preview(
     span.kind,
     src,
@@ -199,11 +187,8 @@ function M.preview_range(kind, line1, line2, opts)
     return
   end
   local chosen = kind or (scan.is_diagram(text) and "tikz" or "latex")
-  if chosen == "tikz" and not text:find("\\documentclass", 1, true) and not text:find("\\begin{document}", 1, true) then
-    local pre = scan.tex_preamble_for_buf(buf)
-    if pre ~= "" then
-      text = pre .. "\n" .. text
-    end
+  if chosen == "tikz" then
+    text = scan.with_tex_preamble(text, buf)
   end
   render_and_preview(chosen, text, opts)
 end

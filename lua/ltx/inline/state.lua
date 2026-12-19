@@ -1,0 +1,122 @@
+local M = {}
+
+---@class LtxInlineItem
+---@field key string
+---@field content_key string
+---@field span LtxSpan
+---@field max_cols integer
+---@field placement? LtxPlacement
+---@field pending boolean
+
+---@class LtxInlineState
+---@field buf integer
+---@field group integer
+---@field timer? uv.uv_timer_t
+---@field items table<string, LtxInlineItem>
+---@field saved_conceal table<integer, integer>
+---@field full_scan boolean
+---@field last_win_text_w integer
+---@field last_tick integer
+
+---@class LtxWantedSpan
+---@field key string
+---@field content_key string
+---@field span LtxSpan
+---@field src string
+---@field layout { indent: integer, standalone: boolean, inline_single: boolean }
+---@field max_cols integer
+---@field visible boolean
+
+-- Render the entire buffer eagerly up to this size so off-screen images (and
+-- images pulled into view when earlier blocks collapse via conceal_lines) are
+-- ready immediately on launch; larger files fall back to viewport scanning.
+M.EAGER_MAX_LINES = 5000
+
+M.states = {} ---@type table<integer, LtxInlineState>
+
+---@param buf integer
+---@param group integer
+---@return LtxInlineState
+function M.new_state(buf, group)
+  return {
+    buf = buf,
+    group = group,
+    timer = nil,
+    items = {},
+    saved_conceal = {},
+    full_scan = false,
+    last_win_text_w = -1,
+    last_tick = -1,
+  }
+end
+
+---@param span LtxSpan
+---@param src string
+---@param sz LtxTermSize
+---@param cfg LtxConfig
+---@return string
+function M.content_key(span, src, sz, cfg)
+  return ("%s:%s:%.1fx%.1f:%s:%s:%s:%.2f:%s"):format(
+    span.kind,
+    span.display and "d" or "i",
+    sz.cell_width,
+    sz.cell_height,
+    tostring(cfg.font or "auto"),
+    tostring(cfg.weight or "auto"),
+    cfg.optical == false and "0" or "1",
+    cfg.scale or 1.0,
+    src
+  )
+end
+
+---@param span LtxSpan
+---@param ckey string
+---@return string
+function M.span_key(span, ckey)
+  return ("%d:%d:%d:%d:%s"):format(span.start_row, span.start_col, span.end_row, span.end_col, ckey)
+end
+
+---@param buf integer
+---@return integer from_row, integer to_row, integer min_text_width
+function M.visible_bounds(buf)
+  local wins = vim.fn.win_findbuf(buf)
+  if #wins == 0 then
+    return 1, 0, vim.o.columns
+  end
+  local total = vim.api.nvim_buf_line_count(buf)
+  local min_r, max_r, min_w = total, 1, math.huge
+  for _, win in ipairs(wins) do
+    local info = vim.fn.getwininfo(win)[1]
+    if info then
+      min_r = math.min(min_r, math.max(1, info.topline - 5))
+      max_r = math.max(max_r, math.min(total, info.botline + 5))
+      local tw = (info.width or vim.o.columns) - (info.textoff or 0)
+      if tw > 0 and tw < min_w then
+        min_w = tw
+      end
+    end
+  end
+  if min_w == math.huge then
+    min_w = vim.o.columns
+  end
+  return min_r, max_r, math.max(12, min_w)
+end
+
+---@param buf integer
+---@param span LtxSpan
+---@return { indent: integer, standalone: boolean, inline_single: boolean }
+function M.span_layout(buf, span)
+  local first_line = vim.api.nvim_buf_get_lines(buf, span.start_row - 1, span.start_row, false)[1] or ""
+  local last_line = span.end_row == span.start_row and first_line
+    or (vim.api.nvim_buf_get_lines(buf, span.end_row - 1, span.end_row, false)[1] or "")
+  local standalone = first_line:sub(1, span.start_col):find("%S") == nil
+    and last_line:sub(span.end_col + 1):find("%S") == nil
+  local indent_str = standalone and first_line:sub(1, span.start_col) or (first_line:match("^(%s*)") or "")
+  return {
+    indent = vim.fn.strdisplaywidth(indent_str),
+    standalone = standalone,
+    inline_single = (not span.display) and (span.start_row == span.end_row),
+  }
+end
+
+return M

@@ -1,6 +1,6 @@
 # ltx
 
-Theme-synced inline LaTeX and TikZ renderer for [Kitty](https://sw.kovidgoyal.net/kitty/) using the Kitty graphics protocol. A single executable Python script provides four entrypoints selected by `argv[0]` (or flags): `ltx`, `texcat`, `texmd`, and `tikz`.
+Theme-synced inline LaTeX and TikZ renderer for [Kitty](https://sw.kovidgoyal.net/kitty/) using the Kitty graphics protocol. A thin executable Python entrypoint (`ltx`, backed by the `src/ltx/` package) provides four commands selected by `argv[0]` (or flags): `ltx`, `texcat`, `texmd`, and `tikz`.
 
 ![ltx rendering a Gaussian integral, baseline-aligned inline math, and a tikz-cd commutative diagram in Kitty](assets/direct.png)
 
