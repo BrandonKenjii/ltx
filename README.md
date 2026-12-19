@@ -33,17 +33,22 @@ Packaged installs (`pacman`, `apt`, and `make install`) install `ltx`, `texcat`,
 
 ### Arch Linux (`pacman` / AUR)
 
-**Option 1 — Hosted `pacman` repository:**
+**Option 1 — Hosted `pacman` repository (GPG-signed):**
+
+Import and locally sign the repository key:
+
+```sh
+curl -fsSL https://brandonkenjii.github.io/ltx/pacman/ltx.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key 869E7F93DA57F67B71985A226B0E2B748CE2228F
+```
 
 Add the `[ltx]` repository to `/etc/pacman.conf`:
 
 ```ini
 [ltx]
-SigLevel = Optional TrustAll
+SigLevel = Required DatabaseRequired
 Server = https://brandonkenjii.github.io/ltx/pacman/any
 ```
-
-*(If signed with a GPG key, import `https://brandonkenjii.github.io/ltx/pacman/ltx.asc` via `pacman-key --add` / `--lsign-key` and use `SigLevel = Required DatabaseOptional`.)*
 
 Then install with `pacman`:
 

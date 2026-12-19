@@ -270,6 +270,26 @@ jobs:
           REPO_NAME="${REPO##*/}"
           PAGES_URL="https://${OWNER_LOWER}.github.io/${REPO_NAME}"
           touch "$SITE/.nojekyll"
+          if [ "$SIGNED" -eq 1 ]; then
+            PACMAN_SNIPPET=$(printf '%s\n' \
+              "curl -fsSL ${PAGES_URL}/pacman/ltx.asc | sudo pacman-key --add -" \
+              "sudo pacman-key --lsign-key ${KEY_FPR}" \
+              "" \
+              "# Add to /etc/pacman.conf:" \
+              "[ltx]" \
+              "SigLevel = Required DatabaseRequired" \
+              "Server = ${PAGES_URL}/pacman/any" \
+              "" \
+              "sudo pacman -Sy ltx")
+          else
+            PACMAN_SNIPPET=$(printf '%s\n' \
+              "# Add to /etc/pacman.conf:" \
+              "[ltx]" \
+              "SigLevel = Never" \
+              "Server = ${PAGES_URL}/pacman/any" \
+              "" \
+              "sudo pacman -Sy ltx")
+          fi
           cat > "$SITE/index.html" <<EOF
           <!doctype html>
           <html lang="en">
@@ -283,12 +303,7 @@ jobs:
           echo "deb [signed-by=/etc/apt/keyrings/ltx.gpg] ${PAGES_URL}/apt stable main" | sudo tee /etc/apt/sources.list.d/ltx.list
           sudo apt update &amp;&amp; sudo apt install ltx</code></pre>
           <h2>Arch Linux (pacman)</h2>
-          <pre><code># Add to /etc/pacman.conf:
-          [ltx]
-          SigLevel = Optional TrustAll
-          Server = ${PAGES_URL}/pacman/any
-
-          sudo pacman -Sy ltx</code></pre>
+          <pre><code>${PACMAN_SNIPPET}</code></pre>
           </body>
           </html>
           EOF

@@ -23,9 +23,7 @@ optdepends=(
   'neovim: auto-loads the bundled ltx.nvim plugin'
 )
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-# Replace SKIP with the release tarball checksum via `updpkgsums` when tagging v0.1.0
-# (handled automatically by .github/workflows/release.yml).
-sha256sums=('SKIP')
+sha256sums=('7705d02913a3ae037e3e70ac5f4b013d44aac739a00504474639ee54ecd8a2ea')
 
 check() {
   cd "${pkgname}-${pkgver}"

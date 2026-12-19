@@ -18,6 +18,6 @@ pkgbase = ltx
 	optdepends = kitty: native Kitty graphics protocol terminal
 	optdepends = neovim: auto-loads the bundled ltx.nvim plugin
 	source = ltx-0.1.0.tar.gz::https://github.com/BrandonKenjii/ltx/archive/refs/tags/v0.1.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = 7705d02913a3ae037e3e70ac5f4b013d44aac739a00504474639ee54ecd8a2ea
 
 pkgname = ltx
