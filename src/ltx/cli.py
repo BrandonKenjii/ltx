@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ltx import __version__
 from ltx.constants import MATH_FONT_NAMES
 
 if TYPE_CHECKING:
@@ -78,6 +79,7 @@ def build_parser(prog: str) -> argparse.ArgumentParser:
     p.add_argument("--no-cache", action="store_true", help="Bypass cached PNGs")
     p.add_argument("--rebuild-fmt", action="store_true", help="Rebuild precompiled LaTeX format cache")
     p.add_argument("--clear-cache", action="store_true", help="Remove cached PNGs and format files")
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return p
 
 
@@ -165,6 +167,14 @@ def _dispatch_tikz(
         base_packages=tikz_base_pkgs, replaces_amssymb=opt.font.replaces_amssymb,
         weight=tikz_weight,
     )
+
+
+def run() -> None:
+    """Console entry point shared by ltx / texcat / texmd / tikz (mode chosen from argv[0])."""
+    try:
+        raise SystemExit(main())
+    except BrokenPipeError:
+        raise SystemExit(0)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

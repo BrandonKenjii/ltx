@@ -1,0 +1,7 @@
+ltx (0.1.0-1) unstable; urgency=medium
+
+  * Initial Debian/Ubuntu package release.
+  * Provides ltx, texcat, texmd, and tikz entrypoints, the ltx --mcp stdio
+    server, manual pages, and the bundled ltx.nvim Neovim plugin.
+
+ -- Brandon <tangbrandonk@gmail.com>  Sat, 19 Dec 2026 09:52:00 -0700

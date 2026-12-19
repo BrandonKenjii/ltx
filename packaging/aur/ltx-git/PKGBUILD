@@ -1,0 +1,53 @@
+# Maintainer: Brandon <tangbrandonk@gmail.com>
+pkgname=ltx-git
+_pkgname=ltx
+pkgver=0.1.0.r0.g0000000
+pkgrel=1
+pkgdesc='Theme-synced inline LaTeX and TikZ renderer for the Kitty graphics protocol (git)'
+arch=('any')
+url='https://github.com/BrandonKenjii/ltx'
+license=('MIT')
+depends=(
+  'python'
+  'python-pillow'
+  'texlive-bin'
+  'texlive-latexextra'
+)
+makedepends=('git')
+optdepends=(
+  'ghostscript: rasterize TikZ, tikz-cd, pgfplots, color, and \cancel expressions'
+  'poppler: pdftocairo fallback rasterizer and SVG export (tikz -o file.svg)'
+  'fontconfig: optical terminal font detection via fc-match'
+  'glow: formatted Markdown viewing in texmd'
+  'wl-clipboard: copy rendered PNGs to Wayland clipboard'
+  'xclip: copy rendered PNGs to X11 clipboard'
+  'kitty: native Kitty graphics protocol terminal'
+  'neovim: auto-loads the bundled ltx.nvim plugin'
+)
+provides=("${_pkgname}")
+conflicts=("${_pkgname}")
+source=("${_pkgname}::git+${url}.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$_pkgname"
+  if git describe --long --tags --abbrev=7 --match 'v*' >/dev/null 2>&1; then
+    git describe --long --tags --abbrev=7 --match 'v*' | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
+  else
+    local base
+    base=$(python3 -c "import re; print(re.search(r'__version__\s*=\s*\"([^\"]+)\"', open('src/ltx/__init__.py').read()).group(1))")
+    printf '%s.r%s.g%s\n' "$base" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+  fi
+}
+
+check() {
+  cd "$_pkgname"
+  make check
+}
+
+package() {
+  cd "$_pkgname"
+  make install DESTDIR="$pkgdir" PREFIX=/usr PYTHON_SHEBANG=/usr/bin/python3
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

@@ -1,0 +1,346 @@
+name: Release & Publish APT/Pacman Repos
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build & publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build-deb:
+    name: Build Debian package
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Verify release version
+        id: ver
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          PY_VER=$(python3 -c "import re; print(re.search(r'__version__\s*=\s*\"([^\"]+)\"', open('src/ltx/__init__.py').read()).group(1))")
+          if [ "$VERSION" != "$PY_VER" ]; then
+            echo "::error::Tag version ($VERSION) does not match src/ltx/__init__.py ($PY_VER)"
+            exit 1
+          fi
+          DEB_VER=$(head -n1 debian/changelog | sed -n 's/^ltx (\([^)]*\)).*/\1/p')
+          if [[ "$DEB_VER" != "${VERSION}-"* ]]; then
+            echo "::error::debian/changelog top version ($DEB_VER) does not match ${VERSION}-*"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Install Debian build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            debhelper \
+            dh-python \
+            dpkg-dev \
+            lintian \
+            python3
+
+      - name: Build .deb
+        run: |
+          dpkg-buildpackage -us -uc -b
+          mkdir -p dist-deb
+          cp ../ltx_*_all.deb dist-deb/
+          lintian --display-info --fail-on error dist-deb/*.deb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-pkg
+          path: dist-deb/*.deb
+
+  build-arch:
+    name: Build Arch package
+    needs: [build-deb]
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install Arch build tools
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git python namcap curl
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build-deb.outputs.tag }}
+
+      - name: Build release .pkg.tar.zst from tagged tarball
+        env:
+          VERSION: ${{ needs.build-deb.outputs.version }}
+          TAG: ${{ needs.build-deb.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          useradd -m builder
+          BUILD_DIR=$(mktemp -d)
+          TARBALL="ltx-${VERSION}.tar.gz"
+          curl -fsSL "https://github.com/${REPO}/archive/refs/tags/${TAG}.tar.gz" -o "${BUILD_DIR}/${TARBALL}"
+          SHA256=$(sha256sum "${BUILD_DIR}/${TARBALL}" | awk '{print $1}')
+
+          cp packaging/aur/ltx/PKGBUILD "${BUILD_DIR}/PKGBUILD"
+          sed -i "s/^pkgver=.*/pkgver=${VERSION}/" "${BUILD_DIR}/PKGBUILD"
+          sed -i "s/^sha256sums=.*/sha256sums=('${SHA256}')/" "${BUILD_DIR}/PKGBUILD"
+          chown -R builder:builder "${BUILD_DIR}"
+
+          su - builder -c "cd '${BUILD_DIR}' && makepkg --printsrcinfo > .SRCINFO && PKGEXT=.pkg.tar.zst makepkg --nodeps --noconfirm"
+          namcap "${BUILD_DIR}/PKGBUILD" || true
+          namcap "${BUILD_DIR}"/ltx-*.pkg.tar.* || true
+
+          mkdir -p dist-arch
+          cp "${BUILD_DIR}"/ltx-*.pkg.tar.* dist-arch/
+          cp "${BUILD_DIR}/PKGBUILD" "${BUILD_DIR}/.SRCINFO" dist-arch/
+          printf '%s  %s\n' "$SHA256" "$TARBALL" > dist-arch/tarball.sha256
+          rm -rf "${BUILD_DIR}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch-pkg
+          path: dist-arch/
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [build-deb, build-arch]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb-pkg
+          path: release-assets
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: arch-pkg
+          path: release-assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build-deb.outputs.tag }}
+        run: |
+          cd release-assets
+          sha256sum ltx_*_all.deb ltx-*.pkg.tar.* > SHA256SUMS
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" ltx_*_all.deb ltx-*.pkg.tar.* SHA256SUMS --clobber
+          else
+            gh release create "$TAG" ltx_*_all.deb ltx-*.pkg.tar.* SHA256SUMS \
+              --title "$TAG" \
+              --generate-notes
+          fi
+
+  build-repos:
+    name: Build APT & Pacman repositories
+    needs: [build-deb, build-arch]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb-pkg
+          path: artifacts
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: arch-pkg
+          path: artifacts
+
+      - name: Install APT repo tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apt-utils dpkg-dev gnupg
+
+      - name: Assemble APT & Pacman repositories
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          VERSION: ${{ needs.build-deb.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          SITE="$PWD/site"
+          mkdir -p \
+            "$SITE/apt/pool/main/l/ltx" \
+            "$SITE/apt/dists/stable/main/binary-all" \
+            "$SITE/apt/dists/stable/main/binary-amd64" \
+            "$SITE/apt/dists/stable/main/binary-arm64" \
+            "$SITE/pacman/any"
+
+          cp artifacts/ltx_*_all.deb "$SITE/apt/pool/main/l/ltx/"
+          cp artifacts/ltx-*.pkg.tar.* "$SITE/pacman/any/"
+
+          SIGNED=0
+          if [ -n "${GPG_PRIVATE_KEY:-}" ]; then
+            SIGNED=1
+            export GNUPGHOME="$RUNNER_TEMP/gnupg"
+            mkdir -p "$GNUPGHOME"
+            chmod 700 "$GNUPGHOME"
+            printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+            KEY_FPR=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/ { print $10; exit }')
+            PASS_FILE="$RUNNER_TEMP/gpg-pass"
+            : > "$PASS_FILE"
+            chmod 600 "$PASS_FILE"
+            if [ -n "${GPG_PASSPHRASE:-}" ]; then
+              printf '%s' "$GPG_PASSPHRASE" > "$PASS_FILE"
+            fi
+            GPG_SIGN=(gpg --batch --yes --pinentry-mode loopback --passphrase-file "$PASS_FILE" --local-user "$KEY_FPR")
+
+            gpg --export "$KEY_FPR" > "$SITE/apt/ltx.gpg"
+            gpg --armor --export "$KEY_FPR" > "$SITE/apt/ltx.asc"
+            cp "$SITE/apt/ltx.asc" "$SITE/pacman/ltx.asc"
+
+            # Sign Arch package before repo-add so %PGPSIG% is embedded in ltx.db
+            for pkg in "$SITE/pacman/any"/ltx-*.pkg.tar.*; do
+              "${GPG_SIGN[@]}" --detach-sign --output "${pkg}.sig" "$pkg"
+            done
+          fi
+
+          # 1. Build APT repository metadata
+          (
+            cd "$SITE/apt"
+            dpkg-scanpackages --multiversion --arch all pool/main > dists/stable/main/binary-all/Packages
+            for arch in amd64 arm64; do
+              cp dists/stable/main/binary-all/Packages "dists/stable/main/binary-${arch}/Packages"
+            done
+            for arch in all amd64 arm64; do
+              gzip -9kf "dists/stable/main/binary-${arch}/Packages"
+            done
+
+            apt-ftparchive \
+              -o APT::FTPArchive::Release::Origin="ltx" \
+              -o APT::FTPArchive::Release::Label="ltx" \
+              -o APT::FTPArchive::Release::Suite="stable" \
+              -o APT::FTPArchive::Release::Codename="stable" \
+              -o APT::FTPArchive::Release::Architectures="all amd64 arm64" \
+              -o APT::FTPArchive::Release::Components="main" \
+              -o APT::FTPArchive::Release::Description="APT repository for ltx" \
+              release dists/stable > dists/stable/Release
+
+            if [ "$SIGNED" -eq 1 ]; then
+              "${GPG_SIGN[@]}" --armor --detach-sign --output dists/stable/Release.gpg dists/stable/Release
+              "${GPG_SIGN[@]}" --clearsign --output dists/stable/InRelease dists/stable/Release
+            fi
+          )
+
+          # 2. Build Pacman repository database via official Arch Linux repo-add
+          docker run --rm -v "$SITE/pacman/any:/repo" archlinux:latest \
+            bash -euo pipefail -c '
+              cd /repo
+              repo-add ltx.db.tar.gz ltx-*.pkg.tar.zst
+              # Replace symlinks with regular files so GitHub Pages serves them cleanly
+              rm -f ltx.db ltx.files
+              cp ltx.db.tar.gz ltx.db
+              cp ltx.files.tar.gz ltx.files
+            '
+
+          if [ "$SIGNED" -eq 1 ]; then
+            (
+              cd "$SITE/pacman/any"
+              "${GPG_SIGN[@]}" --detach-sign --output ltx.db.tar.gz.sig ltx.db.tar.gz
+              "${GPG_SIGN[@]}" --detach-sign --output ltx.files.tar.gz.sig ltx.files.tar.gz
+              cp ltx.db.tar.gz.sig ltx.db.sig
+              cp ltx.files.tar.gz.sig ltx.files.sig
+            )
+          fi
+
+          # 3. Simple landing page + .nojekyll
+          OWNER="${REPO%%/*}"
+          OWNER_LOWER="${OWNER,,}"
+          REPO_NAME="${REPO##*/}"
+          PAGES_URL="https://${OWNER_LOWER}.github.io/${REPO_NAME}"
+          touch "$SITE/.nojekyll"
+          cat > "$SITE/index.html" <<EOF
+          <!doctype html>
+          <html lang="en">
+          <head><meta charset="utf-8"><title>ltx package repositories</title></head>
+          <body>
+          <h1>ltx ${VERSION} package repositories</h1>
+          <p>Source: <a href="https://github.com/${REPO}">github.com/${REPO}</a></p>
+          <h2>Debian / Ubuntu (APT)</h2>
+          <pre><code>sudo install -dm755 /etc/apt/keyrings
+          curl -fsSL ${PAGES_URL}/apt/ltx.gpg | sudo tee /etc/apt/keyrings/ltx.gpg &gt;/dev/null
+          echo "deb [signed-by=/etc/apt/keyrings/ltx.gpg] ${PAGES_URL}/apt stable main" | sudo tee /etc/apt/sources.list.d/ltx.list
+          sudo apt update &amp;&amp; sudo apt install ltx</code></pre>
+          <h2>Arch Linux (pacman)</h2>
+          <pre><code># Add to /etc/pacman.conf:
+          [ltx]
+          SigLevel = Optional TrustAll
+          Server = ${PAGES_URL}/pacman/any
+
+          sudo pacman -Sy ltx</code></pre>
+          </body>
+          </html>
+          EOF
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy-pages:
+    name: Deploy APT & Pacman repos to GitHub Pages
+    needs: [build-repos]
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
+
+  publish-aur:
+    name: Publish to AUR (optional)
+    needs: [build-arch, github-release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: arch-pkg
+          path: aur-files
+
+      - name: Push updated PKGBUILD and .SRCINFO to AUR
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          VERSION: ${{ needs.build-deb.outputs.version }}
+        run: |
+          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            echo "AUR_SSH_PRIVATE_KEY secret is not configured; skipping automatic AUR push."
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          ssh-keyscan -t ed25519,rsa aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/aur -o IdentitiesOnly=yes"
+
+          git clone ssh://aur@aur.archlinux.org/ltx.git aur-repo
+          cp aur-files/PKGBUILD aur-files/.SRCINFO aur-repo/
+          cd aur-repo
+          git config user.name "Brandon"
+          git config user.email "tangbrandonk@gmail.com"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR package already up to date."
+          else
+            git commit -m "Update to ${VERSION}"
+            git push origin master
+          fi

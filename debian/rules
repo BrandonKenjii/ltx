@@ -1,0 +1,25 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	$(MAKE) all
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	$(MAKE) check
+endif
+
+override_dh_auto_install:
+	$(MAKE) install \
+		DESTDIR=$(CURDIR)/debian/ltx \
+		PREFIX=/usr \
+		PYTHON_SHEBANG=/usr/bin/python3 \
+		PYCOMPILE=0
+
+override_dh_python3:
+	dh_python3 /usr/share/ltx
+
+override_dh_installdocs:
+	dh_installdocs README.md

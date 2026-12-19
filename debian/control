@@ -1,0 +1,44 @@
+Source: ltx
+Section: tex
+Priority: optional
+Maintainer: Brandon <tangbrandonk@gmail.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ dh-sequence-python3,
+ python3
+Standards-Version: 4.7.0
+Homepage: https://github.com/BrandonKenjii/ltx
+Vcs-Browser: https://github.com/BrandonKenjii/ltx
+Vcs-Git: https://github.com/BrandonKenjii/ltx.git
+Rules-Requires-Root: no
+
+Package: ltx
+Architecture: all
+Multi-Arch: foreign
+Depends:
+ ${misc:Depends},
+ ${python3:Depends},
+ dvipng,
+ preview-latex-style,
+ python3-pil,
+ texlive-latex-base,
+ texlive-latex-extra,
+ texlive-latex-recommended
+Recommends:
+ fontconfig,
+ ghostscript,
+ poppler-utils,
+ texlive-fonts-recommended,
+ texlive-pictures
+Suggests:
+ kitty,
+ neovim,
+ wl-clipboard | xclip
+Description: inline LaTeX and TikZ renderer for the Kitty graphics protocol
+ ltx renders LaTeX mathematics and TikZ diagrams inline in terminals
+ supporting the Kitty graphics protocol, with optical font and baseline
+ matching, persistent disk caching, theme sync, and PNG/SVG/PDF export.
+ .
+ This package provides four CLI entrypoints (ltx, texcat, texmd, tikz),
+ a zero-dependency stdio Model Context Protocol server (ltx --mcp), and
+ the bundled ltx.nvim Neovim plugin installed into Neovim's system packpath.

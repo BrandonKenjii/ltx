@@ -2,3 +2,23 @@ __pycache__/
 *.py[cod]
 .venv/
 .DS_Store
+
+# Packaging build artifacts
+build/
+dist/
+*.egg-info/
+*.deb
+*.buildinfo
+*.changes
+*.ddeb
+*.pkg.tar.*
+debian/.debhelper/
+debian/debhelper-build-stamp
+debian/files
+debian/ltx/
+debian/*.substvars
+debian/*.debhelper*
+packaging/aur/*/src/
+packaging/aur/*/pkg/
+packaging/aur/*/*.tar.gz
+packaging/aur/*/*.pkg.tar.*

@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ltx"
+dynamic = ["version"]
+description = "Theme-synced inline LaTeX and TikZ renderer for the Kitty graphics protocol (CLI, MCP server, Neovim plugin)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+authors = [{ name = "Brandon", email = "tangbrandonk@gmail.com" }]
+keywords = ["latex", "tikz", "kitty", "terminal", "math", "mcp", "neovim"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Topic :: Text Processing :: Markup :: LaTeX",
+    "Topic :: Terminals",
+]
+# TeX Live, dvipng and Ghostscript are system packages; see README "Requirements".
+dependencies = ["Pillow>=9"]
+
+[project.urls]
+Homepage = "https://github.com/BrandonKenjii/ltx"
+Issues = "https://github.com/BrandonKenjii/ltx/issues"
+
+# One function, four names: the mode is picked from argv[0].
+[project.scripts]
+ltx = "ltx.cli:run"
+texcat = "ltx.cli:run"
+texmd = "ltx.cli:run"
+tikz = "ltx.cli:run"
+
+[tool.setuptools.dynamic]
+version = { attr = "ltx.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]

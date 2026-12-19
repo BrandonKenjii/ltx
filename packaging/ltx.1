@@ -1,0 +1,124 @@
+.TH LTX 1 "December 2026" "ltx 0.1.0" "User Commands"
+.SH NAME
+ltx, texcat, texmd, tikz \- theme-synced inline LaTeX and TikZ renderer for the Kitty graphics protocol
+.SH SYNOPSIS
+.B ltx
+.RI [ OPTIONS ]
+.RI [ EXPR ... ]
+.br
+.B texcat
+.RI [ OPTIONS ]
+.RI [ FILE ... ]
+.br
+.B texmd
+.RI [ OPTIONS ]
+.RI [ FILE ... ]
+.br
+.B tikz
+.RI [ OPTIONS ]
+.RI [ FILE | CODE ... ]
+.SH DESCRIPTION
+.B ltx
+renders LaTeX mathematics and TikZ diagrams inline in terminals supporting the
+Kitty graphics protocol, exports high-DPI PNG/SVG/PDF images, runs an
+interactive REPL, serves a stdio Model Context Protocol (MCP) server
+(\fB\-\-mcp\fR), and ships a bundled Neovim plugin (\fBltx.nvim\fR).
+.PP
+A single launcher selects its default mode from \fBargv[0]\fR:
+.TP
+.B ltx
+Render a direct LaTeX expression (or start the interactive REPL on a TTY /
+filter stdin when piped).
+.TP
+.B texcat
+Stream or file filter (\fBltx \-f\fR) rendering embedded \fB$...$\fR,
+\fB\\(...\\)\fR, \fB$$...$$\fR, \fB\\[...\\]\fR, and math environments.
+.TP
+.B texmd
+Render Markdown via \fBglow\fR (\fBltx \-m\fR) with embedded LaTeX equations.
+.TP
+.B tikz
+Render bare TikZ commands, diagram environments (\fBtikzpicture\fR,
+\fBtikzcd\fR, \fBaxis\fR, \fBcircuitikz\fR, \fBforest\fR), \fB.tikz\fR/\fB.tex\fR
+files, or an interactive TikZ REPL (\fBltx \-t\fR).
+.SH OPTIONS
+.TP
+.BR \-f ", " \-\-filter
+Filter mode: render embedded math in files or stdin (\fBtexcat\fR).
+.TP
+.BR \-m ", " \-\-md
+Render Markdown via \fBglow\fR with embedded math (\fBtexmd\fR).
+.TP
+.BR \-t ", " \-\-tikz
+TikZ renderer mode (\fBtikz\fR).
+.TP
+.BR \-r ", " \-\-repl
+Start interactive LaTeX or TikZ REPL.
+.TP
+.B \-\-overlay
+Kitty overlay viewer reading stdin with ANSI formatting preserved.
+.TP
+.B \-\-mcp
+Run as a stdio JSON-RPC 2.0 MCP server exposing \fBrender_latex\fR and
+\fBrender_tikz\fR.
+.TP
+.BR \-d ", " \-\-display ", " \-i ", " \-\-inline
+Force display-style or inline-style math for a direct expression.
+.TP
+.BI \-\-fg " HEX" "\fR, " \-\-bg " HEX"
+Override foreground or background hex colors.
+.TP
+.BR \-\-light ", " \-\-raw\-colors
+With \fBtikz\fR, render on a white background or preserve explicit
+black/white colors on dark themes.
+.TP
+.BI \-\-lib " LIBS"
+With \fBtikz\fR, load comma-separated TikZ libraries (repeatable).
+.TP
+.BI \-\-border " PT"
+With \fBtikz\fR, standalone border padding in pt (default: 4).
+.TP
+.B \-\-watch
+With \fBtikz\fR, watch input file(s) and re-render on save.
+.TP
+.BR \-o ", " \-\-out " " \fIFILE\fR
+Write rendered PNG (or SVG/PDF with \fBtikz\fR) to \fIFILE\fR.
+.TP
+.BR \-c ", " \-\-copy ", " \-\-card
+Copy PNG to clipboard (\fBwl\-copy\fR/\fBxclip\fR) or wrap on a rounded
+theme-colored card.
+.TP
+.BI \-s ", " \-\-scale " N" "\fR, " \-\-dpi " N"
+Scale relative to terminal cell height or set an explicit DPI.
+.TP
+.BI \-\-font " NAME" "\fR, " \-\-weight " N" "\fR, " \-\-no\-optical "\fR, " \-\-font\-info
+Control optical math-font selection, stroke-weight compensation, and baseline
+matching.
+.TP
+.BI \-p ", " \-\-preamble " FILE"
+Load an additional LaTeX macro preamble file.
+.TP
+.BR \-\-no\-cache ", " \-\-rebuild\-fmt ", " \-\-clear\-cache
+Control the disk cache under \fI~/.cache/ltx/\fR.
+.TP
+.BR \-h ", " \-\-help ", " \-\-version
+Show usage help or version and exit.
+.SH FILES
+.TP
+.I ~/.config/ltx/preamble.tex
+Optional custom LaTeX macro preamble loaded automatically.
+.TP
+.I ~/.config/theme/current
+Optional theme slug synced from \fI~/.config/theme/themes/<slug>.conf\fR.
+.TP
+.I ~/.cache/ltx/
+Cached PNGs, precompiled TeX \fB.fmt\fR files, MCP renders, and REPL history.
+.SH AUTHOR
+Brandon (BrandonKenjii) <tangbrandonk@gmail.com>
+.SH SEE ALSO
+.BR latex (1),
+.BR pdflatex (1),
+.BR dvipng (1),
+.BR gs (1),
+.BR kitty (1),
+.BR nvim (1)

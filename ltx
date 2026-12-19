@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ltx / texcat / texmd / tikz — executable entrypoint backed by src/ltx/."""
+"""ltx / texcat / texmd / tikz — development entrypoint (runs the package in ./src/ltx)."""
 import os
 import sys
 
@@ -7,10 +7,7 @@ _SRC = os.path.join(os.path.dirname(os.path.realpath(__file__)), "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from ltx.cli import main
+from ltx.cli import run
 
 if __name__ == "__main__":
-    try:
-        raise SystemExit(main())
-    except BrokenPipeError:
-        raise SystemExit(0)
+    run()

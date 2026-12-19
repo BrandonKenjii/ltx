@@ -29,7 +29,74 @@ Theme-synced inline LaTeX and TikZ renderer for [Kitty](https://sw.kovidgoyal.ne
 
 ## Installation
 
-Run `install.sh` from the repository root to symlink `ltx`, `texcat`, `texmd`, and `tikz` into `~/.local/bin`:
+Packaged installs (`pacman`, `apt`, and `make install`) install `ltx`, `texcat`, `texmd`, and `tikz` into `/usr/bin` (with manual pages under `man ltx`) and automatically install the bundled `ltx.nvim` plugin into Neovim's system `packpath` (`/usr/share/nvim/site/pack/ltx/start/ltx.nvim`).
+
+### Arch Linux (`pacman` / AUR)
+
+**Option 1 — Hosted `pacman` repository:**
+
+Add the `[ltx]` repository to `/etc/pacman.conf`:
+
+```ini
+[ltx]
+SigLevel = Optional TrustAll
+Server = https://brandonkenjii.github.io/ltx/pacman/any
+```
+
+*(If signed with a GPG key, import `https://brandonkenjii.github.io/ltx/pacman/ltx.asc` via `pacman-key --add` / `--lsign-key` and use `SigLevel = Required DatabaseOptional`.)*
+
+Then install with `pacman`:
+
+```sh
+sudo pacman -Sy ltx
+```
+
+**Option 2 — AUR (`yay` / `paru`) or local `makepkg`:**
+
+```sh
+# Once published to AUR:
+yay -S ltx      # or: paru -S ltx-git
+
+# Or build directly from this repository:
+cd packaging/aur/ltx-git && makepkg -si
+```
+
+You can also install a release package directly via `sudo pacman -U <url-to-ltx.pkg.tar.zst>` from [GitHub Releases](https://github.com/BrandonKenjii/ltx/releases).
+
+### Debian / Ubuntu (`apt`)
+
+**Option 1 — Hosted `apt` repository:**
+
+```sh
+sudo install -dm755 /etc/apt/keyrings
+curl -fsSL https://brandonkenjii.github.io/ltx/apt/ltx.gpg | sudo tee /etc/apt/keyrings/ltx.gpg >/dev/null
+echo "deb [signed-by=/etc/apt/keyrings/ltx.gpg] https://brandonkenjii.github.io/ltx/apt stable main" | sudo tee /etc/apt/sources.list.d/ltx.list
+sudo apt update
+sudo apt install ltx
+```
+
+**Option 2 — Direct `.deb` download or local build:**
+
+```sh
+# Download ltx_<version>-1_all.deb from GitHub Releases, then:
+sudo apt install ./ltx_*_all.deb
+
+# Or build the .deb locally from a checkout:
+dpkg-buildpackage -us -uc -b
+sudo apt install ../ltx_*_all.deb
+```
+
+### From source (`make` / `install.sh` / `pipx`)
+
+System-wide or per-user install via `Makefile`:
+
+```sh
+sudo make install                  # installs to /usr/local
+make install PREFIX="$HOME/.local" # per-user, no root
+# Pass NVIM=0 to skip installing the bundled Neovim plugin
+```
+
+Or run `install.sh` from a git checkout to symlink `ltx`, `texcat`, `texmd`, and `tikz` into `~/.local/bin` (changes in the repo take effect immediately):
 
 ```sh
 ./install.sh
@@ -40,7 +107,7 @@ Options:
 - `./install.sh --bin-dir /path/to/bin` — install into a custom directory (also honors `BIN_DIR`)
 - `./install.sh --uninstall` — remove symlinks that point to this repository's `ltx`
 
-Existing non-symlink files at the target paths are backed up before replacing. Make sure the target directory is on your `PATH`.
+Existing non-symlink files at the target paths are backed up before replacing. Make sure the target directory is on your `PATH`. You can also install the Python CLI with `pipx install .` (requires TeX Live and `dvipng` from your OS package manager).
 
 ## Usage
 
@@ -204,6 +271,7 @@ Commands:
 | `--no-cache` | Bypass cached PNGs |
 | `--rebuild-fmt` | Rebuild the precompiled LaTeX `.fmt` file |
 | `--clear-cache` | Delete `~/.cache/ltx` (cached PNGs, format files, and REPL history) |
+| `--version` | Print version and exit |
 
 ## Configuration
 

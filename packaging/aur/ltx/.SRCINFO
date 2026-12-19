@@ -1,0 +1,23 @@
+pkgbase = ltx
+	pkgdesc = Theme-synced inline LaTeX and TikZ renderer for the Kitty graphics protocol
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/BrandonKenjii/ltx
+	arch = any
+	license = MIT
+	depends = python
+	depends = python-pillow
+	depends = texlive-bin
+	depends = texlive-latexextra
+	optdepends = ghostscript: rasterize TikZ, tikz-cd, pgfplots, color, and \cancel expressions
+	optdepends = poppler: pdftocairo fallback rasterizer and SVG export (tikz -o file.svg)
+	optdepends = fontconfig: optical terminal font detection via fc-match
+	optdepends = glow: formatted Markdown viewing in texmd
+	optdepends = wl-clipboard: copy rendered PNGs to Wayland clipboard
+	optdepends = xclip: copy rendered PNGs to X11 clipboard
+	optdepends = kitty: native Kitty graphics protocol terminal
+	optdepends = neovim: auto-loads the bundled ltx.nvim plugin
+	source = ltx-0.1.0.tar.gz::https://github.com/BrandonKenjii/ltx/archive/refs/tags/v0.1.0.tar.gz
+	sha256sums = SKIP
+
+pkgname = ltx
