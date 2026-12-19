@@ -118,12 +118,17 @@ local function render_and_preview(kind, source, opts)
     local dpi = opts.dpi or cfg.tikz_dpi or display.auto_dpi("tikz", true)
     client.render_tikz(trimmed, vim.tbl_extend("force", opts, { dpi = dpi, title = title }), on_done)
   else
-    local dpi = opts.dpi or cfg.dpi or display.auto_dpi("latex", is_display)
-    client.render_latex(
-      trimmed,
-      vim.tbl_extend("force", opts, { display = is_display, dpi = dpi, title = title }),
-      on_done
-    )
+    local req_opts = vim.tbl_extend("force", opts, { display = is_display, title = title })
+    if not opts.dpi and not cfg.dpi then
+      local sz = display.term_size()
+      if cfg.optical ~= false and sz.detected then
+        req_opts.cell_height = sz.cell_height
+        req_opts.scale = cfg.scale
+      else
+        req_opts.dpi = display.auto_dpi("latex", is_display)
+      end
+    end
+    client.render_latex(trimmed, req_opts, on_done)
   end
 end
 

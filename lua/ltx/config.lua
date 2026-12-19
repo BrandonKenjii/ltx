@@ -28,8 +28,11 @@
 ---@field render_dir string Directory where ltx --mcp writes rendered PNGs and metadata
 ---@field timeout_ms number Per-request timeout in milliseconds
 ---@field scale number Display scale multiplier (also scales auto DPI)
----@field dpi number? Explicit DPI for render_latex (nil = auto from cell height)
+---@field dpi number? Explicit DPI for render_latex (nil = optical/auto from cell height)
 ---@field tikz_dpi number? Explicit DPI for render_tikz (nil = auto from cell height)
+---@field font string Math font preset ("auto", "cm", "mlmodern", "stix2", "newpx", "mathpazo", "newtx", "mathptmx", "euler", "sfmath", "sansmath")
+---@field weight number? Explicit optical stroke-weight compensation (0.7–2.0; nil = auto from terminal font)
+---@field optical boolean Enable optical font/size/weight matching and measured sub-cell baseline alignment
 ---@field card boolean Render preview floats on rounded theme-colored cards
 ---@field light boolean Use light foreground/background palette
 ---@field raw_colors boolean Preserve explicit black/white in TikZ on dark themes
@@ -51,6 +54,9 @@ M.defaults = {
   scale = 1.0,
   dpi = nil,
   tikz_dpi = nil,
+  font = "auto",
+  weight = nil,
+  optical = true,
   card = true,
   light = false,
   raw_colors = false,

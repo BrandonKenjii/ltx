@@ -508,7 +508,30 @@ function M.render_latex(latex, opts, cb)
   if bg then
     args.bg = bg
   end
-  M.call_tool("render_latex", args, { kind = "latex", title = title, dpi = args.dpi or 300 }, cb)
+  local font = opts.font ~= nil and opts.font or cfg.font
+  if font and font ~= "" and font ~= "auto" then
+    args.font = font
+  end
+  local weight = opts.weight ~= nil and opts.weight or cfg.weight
+  if weight ~= nil then
+    args.weight = weight
+  end
+  if opts.optical ~= nil then
+    args.optical = opts.optical
+  elseif cfg.optical == false then
+    args.optical = false
+  end
+  local scale = opts.scale ~= nil and opts.scale or cfg.scale
+  if scale ~= nil and scale ~= 1.0 then
+    args.scale = scale
+  end
+  if opts.cell_width ~= nil then
+    args.cell_width = opts.cell_width
+  end
+  if opts.cell_height ~= nil then
+    args.cell_height = opts.cell_height
+  end
+  M.call_tool("render_latex", args, { kind = "latex", title = title, dpi = args.dpi }, cb)
 end
 
 ---@param code string
@@ -554,6 +577,19 @@ function M.render_tikz(code, opts, cb)
   local bg = opts.bg or cfg.bg
   if bg then
     args.bg = bg
+  end
+  local font = opts.font ~= nil and opts.font or cfg.font
+  if font and font ~= "" and font ~= "auto" then
+    args.font = font
+  end
+  local weight = opts.weight ~= nil and opts.weight or cfg.weight
+  if weight ~= nil then
+    args.weight = weight
+  end
+  if opts.optical ~= nil then
+    args.optical = opts.optical
+  elseif cfg.optical == false then
+    args.optical = false
   end
   M.call_tool("render_tikz", args, { kind = "tikz", title = title, dpi = args.dpi or 220 }, cb)
 end

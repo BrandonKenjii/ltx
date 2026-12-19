@@ -447,8 +447,8 @@ function M.fit_cells(px_w, px_h, max_cols, max_rows, pixel_scale, fit_inline_row
     th = th * ratio
   end
 
-  local cols = math.max(1, math.min(cap_cols, math.ceil(tw / cw)))
-  local rows = math.max(1, math.min(cap_rows, math.ceil(th / ch)))
+  local cols = math.max(1, math.min(cap_cols, math.ceil((tw - 1e-6) / cw)))
+  local rows = math.max(1, math.min(cap_rows, math.ceil((th - 1e-6) / ch)))
   return cols, rows
 end
 

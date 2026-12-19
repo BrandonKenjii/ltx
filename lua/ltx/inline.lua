@@ -46,9 +46,20 @@ end
 ---@param span LtxSpan
 ---@param src string
 ---@param sz LtxTermSize
+---@param cfg LtxConfig
 ---@return string
-local function content_key(span, src, sz)
-  return ("%s:%s:%.1fx%.1f:%s"):format(span.kind, span.display and "d" or "i", sz.cell_width, sz.cell_height, src)
+local function content_key(span, src, sz, cfg)
+  return ("%s:%s:%.1fx%.1f:%s:%s:%s:%.2f:%s"):format(
+    span.kind,
+    span.display and "d" or "i",
+    sz.cell_width,
+    sz.cell_height,
+    tostring(cfg.font or "auto"),
+    tostring(cfg.weight or "auto"),
+    cfg.optical == false and "0" or "1",
+    cfg.scale or 1.0,
+    src
+  )
 end
 
 ---@param span LtxSpan
@@ -251,7 +262,7 @@ function M.refresh(buf)
       end
       local layout = span_layout(buf, span)
       local span_max_cols = math.min(cfg_max_cols, math.max(8, win_text_w - layout.indent - 1))
-      local ckey = content_key(span, src, sz)
+      local ckey = content_key(span, src, sz, cfg)
       local key = span_key(span, ckey)
       if not wanted[key] then
         local entry = {
@@ -391,7 +402,7 @@ function M.refresh(buf)
             standalone = w.layout.standalone,
             conceal = latest_cfg.inline.conceal,
             inline_single = w.layout.inline_single,
-            fit_inline_row = w.layout.inline_single,
+            fit_inline_row = w.layout.inline_single and latest_cfg.inline.card == true,
             hidden = overlaps_cursor(buf, w.span, latest_cfg),
             px_w = res.width,
             px_h = res.height,
@@ -408,12 +419,20 @@ function M.refresh(buf)
           local dpi = cfg.tikz_dpi or display.auto_dpi("tikz", true)
           client.render_tikz(w.src, { card = cfg.inline.card, dpi = dpi, title = w.span.title or "TikZ" }, on_done)
         else
-          local dpi = cfg.dpi or display.auto_dpi("latex", w.span.display)
-          client.render_latex(
-            w.src,
-            { display = w.span.display, card = cfg.inline.card, dpi = dpi, title = w.span.title or "LaTeX" },
-            on_done
-          )
+          local req_opts = {
+            display = w.span.display,
+            card = cfg.inline.card,
+            title = w.span.title or "LaTeX",
+            scale = cfg.scale,
+            cell_width = sz.cell_width,
+            cell_height = sz.cell_height,
+          }
+          if cfg.dpi then
+            req_opts.dpi = cfg.dpi
+          elseif cfg.optical == false then
+            req_opts.dpi = display.auto_dpi("latex", w.span.display)
+          end
+          client.render_latex(w.src, req_opts, on_done)
         end
       end
     end

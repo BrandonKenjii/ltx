@@ -58,6 +58,10 @@ function M.check()
     else
       health.error("ltx does not appear to support --mcp (run ./install.sh or set `cmd` to the updated ltx binary)")
     end
+    local finfo = vim.fn.system({ bin, "--font-info" })
+    if vim.v.shell_error == 0 and finfo:find("terminal_font=", 1, true) then
+      health.info("Optical font profile:\n" .. vim.trim(finfo))
+    end
   end
 
   local dir = cfg.render_dir

@@ -7,7 +7,7 @@ Theme-synced inline LaTeX and TikZ renderer for [Kitty](https://sw.kovidgoyal.ne
 ## Features
 
 - **Fast rendering:** batched `latex` with a precompiled `.fmt` format file and `dvipng --truecolor`
-- **Baseline-aligned inline math:** uses `dvipng --depth` metrics so inline equations sit naturally in terminal lines (tall spans such as matrices auto-promote)
+- **Optical font & baseline matching:** detects the active terminal font (Kitty/Ghostty config, `LTX_TERM_FONT`, or `fc-match`) to measure x-height, cap-height, baseline ratio, and stroke weight; picks the closest installed TeX math font (or override with `--font`); applies subtle alpha-gamma stroke-weight compensation (leaving TikZ fills untouched unless `--weight` is set); and aligns inline math to the exact measured baseline inside a cell-height canvas in both the CLI and `ltx.nvim`
 - **Rich LaTeX & TikZ rendering:** compiles `tikz`, `tikz-cd`, `pgfpicture`, `circuitikz`, `forest`, `pgfplots` (`axis`, etc.), `cancel`, color macros, and box transform commands via `pdflatex` + Ghostscript (`gs`) with a precompiled `pdflatex` `.fmt` cache (`arrows.meta`, `positioning`, `calc`, and `dvipsnames`/`svgnames` colors preloaded)
 - **Dedicated `tikz` workflow:** render bare TikZ commands, `.tikz`/`.tex` files, or stdin; lift preamble directives (`\usetikzlibrary`, `\tikzset`, `\pgfplotsset`, `\definecolor`, `\colorlet`, allowlisted `\usepackage`); auto-adapt `black`/`white` to dark themes (or pass `--light` / `--raw-colors`); live-reload with `--watch`; sketch interactively in a multiline REPL; and export to PNG, SVG, or PDF
 - **Persistent disk cache:** caches compiled PNGs and `.fmt` files in `~/.cache/ltx/`, keyed by expression, foreground color, DPI, preamble, and mode
@@ -188,6 +188,10 @@ Commands:
 | `--card` | With `--copy`/`--out`, render on a rounded theme-colored card |
 | `-s`, `--scale N` | Size multiplier relative to terminal cell height (default: `1.0`) |
 | `--dpi N` | Explicit DPI (overrides automatic cell-height scaling) |
+| `--font NAME` | Math font preset (`auto`, `cm`, `mlmodern`, `stix2`, `newpx`, `mathpazo`, `newtx`, `mathptmx`, `euler`, `sfmath`, `sansmath`) |
+| `--weight N` | Optical stroke-weight compensation (`0.7`–`2.0`; default: auto from terminal font) |
+| `--no-optical` | Disable optical font/size/weight matching and measured baseline alignment |
+| `--font-info` | Print detected terminal font metrics, available math fonts, and exit |
 | `--center` | Center display equations horizontally |
 | `--indent N` | Left indent in columns for display equations (default: `2`) |
 | `-w`, `--width N` | Wrap width for `texmd` (default: terminal width up to `110`) |

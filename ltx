@@ -139,6 +139,8 @@ MAX_INLINE_HEIGHT_RATIO = 1.65  # taller inline spans (e.g. matrices) auto-promo
 MAX_INLINE_ROWS = 1
 
 BASE_PACKAGES = "amsmath,amssymb,amsfonts,mathtools,bm"
+BASE_PACKAGES_NO_AMSSYMB = "amsmath,amsfonts,mathtools,bm"
+FONT_CACHE_VERSION = 1
 DEFAULT_TIKZ_LIBS = ("arrows.meta", "positioning", "calc")
 
 TIKZ_ENVS = frozenset({
@@ -781,6 +783,548 @@ def sanitize_expr(expr: str) -> str:
     return expr.translate(UNICODE_MATH_MAP).strip()
 
 
+@dataclass(frozen=True)
+class MathFont:
+    name: str
+    preamble: str
+    probe: tuple[str, ...]
+    x_pt: float         # measured x-height in pt at 12pt
+    cap_pt: float       # measured cap-height in pt at 12pt
+    stroke_ratio: float # stroke width (2*area/perimeter) / x-height
+    auto_serif: bool = True
+    replaces_amssymb: bool = False
+
+
+MATH_FONTS: dict[str, MathFont] = {
+    "cm": MathFont("cm", "", (), 5.40, 8.16, 0.060, auto_serif=True),
+    "mlmodern": MathFont("mlmodern", r"\usepackage{mlmodern}", ("mlmodern.sty", "mlmr10.tfm", "mlmmi10.tfm"), 5.40, 8.16, 0.088, auto_serif=True),
+    "stix2": MathFont("stix2", r"\usepackage{stix2}", ("stix2.sty", "stix2-mathrm.tfm", "stix2-mathit.tfm"), 5.64, 8.04, 0.090, auto_serif=True, replaces_amssymb=True),
+    "newpx": MathFont("newpx", r"\usepackage{newpxtext,newpxmath}", ("newpxtext.sty", "newpxmath.sty", "zplr7m.tfm"), 5.64, 8.28, 0.088, auto_serif=True, replaces_amssymb=True),
+    "mathpazo": MathFont("mathpazo", r"\usepackage{mathpazo}", ("mathpazo.sty", "pplr7t.tfm", "zplm7m.tfm"), 5.64, 8.28, 0.084, auto_serif=True),
+    "newtx": MathFont("newtx", r"\usepackage{newtxtext,newtxmath}", ("newtxtext.sty", "newtxmath.sty", "ntxmi.tfm"), 5.52, 8.04, 0.086, auto_serif=True, replaces_amssymb=True),
+    "mathptmx": MathFont("mathptmx", r"\usepackage{mathptmx}", ("mathptmx.sty", "ptmr7t.tfm", "zptmcm7m.tfm"), 5.40, 8.04, 0.084, auto_serif=True),
+    "euler": MathFont("euler", r"\usepackage{euler}", ("euler.sty", "eurm10.tfm"), 5.76, 8.16, 0.082, auto_serif=False),
+    "sfmath": MathFont("sfmath", r"\usepackage{sfmath}", ("sfmath.sty", "cmss10.tfm", "cmssi10.tfm"), 5.28, 8.28, 0.093, auto_serif=False),
+    "sansmath": MathFont("sansmath", "\\usepackage{sansmath}\n\\AtBeginDocument{\\sansmath}", ("sansmath.sty", "cmss10.tfm", "cmssi10.tfm"), 5.28, 8.28, 0.093, auto_serif=False),
+}
+_AUTO_FONT_ORDER = ("mlmodern", "stix2", "newpx", "mathpazo", "newtx", "mathptmx", "cm")
+
+
+@dataclass(frozen=True)
+class TermFontMetrics:
+    family: str
+    path: str | None
+    x_ratio: float           # x-height / cell_height
+    cap_ratio: float         # cap-height / cell_height
+    baseline_ratio: float    # distance from cell top to baseline / cell_height
+    stroke_ratio: float      # stroke width / x-height
+    cell_height_pct: float = 100.0
+    baseline_shift_pct: float = 0.0
+    detected: bool = False
+
+
+_DEFAULT_TERM_FONT = TermFontMetrics(
+    family="default (JetBrainsMono 108%)",
+    path=None,
+    x_ratio=0.386,
+    cap_ratio=0.512,
+    baseline_ratio=0.753,
+    stroke_ratio=0.105,
+    cell_height_pct=108.0,
+    baseline_shift_pct=0.0,
+    detected=False,
+)
+
+
+@dataclass(frozen=True)
+class OpticalProfile:
+    font: MathFont
+    term: TermFontMetrics
+    inline_dpi_factor: float
+    display_dpi_factor: float
+    weight: float
+    baseline_ratio: float
+    enabled: bool = True
+
+    def inline_dpi(self, cell_height: float, scale: float = 1.0) -> int:
+        return max(72, min(600, round(self.inline_dpi_factor * cell_height * scale)))
+
+    def display_dpi(self, cell_height: float, scale: float = 1.0) -> int:
+        return max(96, min(600, round(self.display_dpi_factor * cell_height * scale)))
+
+
+_AVAIL_FONTS_LOCK = threading.Lock()
+_AVAIL_FONTS_CACHE: tuple[object, set[str]] | None = None
+_TERM_FONT_LOCK = threading.Lock()
+_TERM_FONT_CACHE: tuple[object, TermFontMetrics] | None = None
+_WEIGHT_LUT_LOCK = threading.Lock()
+_WEIGHT_LUTS: dict[int, list[int]] = {}
+
+
+def _clamp(val: float, lo: float, hi: float) -> float:
+    return lo if val < lo else (hi if val > hi else val)
+
+
+def _available_math_fonts() -> set[str]:
+    """Return names of MATH_FONTS whose .sty and required .tfm files are installed."""
+    global _AVAIL_FONTS_CACHE
+    kpse = shutil.which("kpsewhich")
+    lsr_paths = (
+        Path("/usr/share/texmf-dist/ls-R"),
+        Path("/usr/local/texlive/texmf-local/ls-R"),
+    )
+    sig = (kpse or "", *(_stat_sig(p) for p in lsr_paths))
+    with _AVAIL_FONTS_LOCK:
+        if _AVAIL_FONTS_CACHE is not None and _AVAIL_FONTS_CACHE[0] == sig:
+            return set(_AVAIL_FONTS_CACHE[1])
+
+    cache_file = CACHE_DIR / "fonts.json"
+    sig_json = [kpse or "", [list(x) if x else None for x in sig[1:]]]
+    if cache_file.is_file():
+        try:
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
+            if (
+                isinstance(data, dict)
+                and data.get("v") == FONT_CACHE_VERSION
+                and data.get("sig") == sig_json
+                and (time.time() - float(data.get("ts", 0))) < 86400
+                and isinstance(data.get("fonts"), list)
+            ):
+                found_set = {f for f in data["fonts"] if f in MATH_FONTS} | {"cm"}
+                with _AVAIL_FONTS_LOCK:
+                    _AVAIL_FONTS_CACHE = (sig, found_set)
+                return set(found_set)
+        except Exception:
+            pass
+
+    found_files: set[str] = set()
+    if kpse:
+        probes = sorted({p for mf in MATH_FONTS.values() for p in mf.probe})
+        if probes:
+            try:
+                r = subprocess.run([kpse, *probes], capture_output=True, text=True, timeout=10)
+                for ln in r.stdout.splitlines():
+                    st = ln.strip()
+                    if st:
+                        found_files.add(Path(st).name)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    avail = {name for name, mf in MATH_FONTS.items() if all(p in found_files for p in mf.probe)}
+    avail.add("cm")
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = _atomic_tmp(CACHE_DIR, "fonts", "json")
+        tmp.write_text(
+            json.dumps({"v": FONT_CACHE_VERSION, "sig": sig_json, "ts": time.time(), "fonts": sorted(avail)}, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        os.replace(tmp, cache_file)
+    except OSError:
+        pass
+    with _AVAIL_FONTS_LOCK:
+        _AVAIL_FONTS_CACHE = (sig, avail)
+    return set(avail)
+
+
+def _parse_kitty_font_conf(conf_path: Path) -> tuple[str | None, float, float, list[Path]]:
+    """Parse kitty.conf (plus single-level includes) for font_family, cell_height %, baseline %."""
+    family: str | None = None
+    cell_pct = 100.0
+    base_pct = 0.0
+    font_size = 11.0
+    visited: list[Path] = []
+    seen: set[Path] = set()
+
+    def _parse_pct_or_pt(raw: str, is_cell: bool, cur: float) -> float:
+        tok = raw.strip()
+        if not tok:
+            return cur
+        m = re.match(r"^([+-]?\d+(?:\.\d+)?)\s*(%|px|pt)?$", tok)
+        if not m:
+            return cur
+        num = float(m.group(1))
+        unit = m.group(2) or "pt"
+        if unit == "%":
+            if is_cell and tok[0] not in "+-":
+                return num
+            return (cur + num) if is_cell else num
+        # Approximate pt/px relative to nominal line height (~1.3 * font_size * 1.33 px)
+        nom = max(8.0, font_size * (1.73 if unit == "px" else 1.3))
+        delta = (num / nom) * 100.0
+        return (100.0 + delta) if is_cell else delta
+
+    def _read(path: Path, depth: int) -> None:
+        nonlocal family, cell_pct, base_pct, font_size
+        try:
+            rp = path.resolve()
+        except OSError:
+            return
+        if rp in seen or not rp.is_file() or depth > 2:
+            return
+        seen.add(rp)
+        visited.append(rp)
+        try:
+            text = rp.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return
+        for raw_ln in text.splitlines():
+            ln = raw_ln.strip()
+            if not ln or ln.startswith("#"):
+                continue
+            parts = ln.split(None, 1)
+            if len(parts) < 2:
+                continue
+            key, val = parts[0], parts[1].strip()
+            if key == "include":
+                inc = Path(os.path.expanduser(val))
+                if not inc.is_absolute():
+                    inc = rp.parent / inc
+                if "*" in inc.name or "?" in inc.name:
+                    for match in sorted(inc.parent.glob(inc.name)):
+                        _read(match, depth + 1)
+                else:
+                    _read(inc, depth + 1)
+            elif key == "font_family":
+                # Kitty 0.36+ supports `family="JetBrainsMono Nerd Font" ...`
+                fm = re.search(r'\bfamily=(?:"([^"]+)"|\'([^\']+)\'|(\S+))', val)
+                if fm:
+                    family = fm.group(1) or fm.group(2) or fm.group(3)
+                elif val.lower() != "auto":
+                    family = val
+            elif key == "font_size":
+                try:
+                    font_size = max(4.0, float(val))
+                except ValueError:
+                    pass
+            elif key == "modify_font":
+                mp = val.split(None, 1)
+                if len(mp) == 2:
+                    if mp[0] == "cell_height":
+                        cell_pct = _parse_pct_or_pt(mp[1], True, cell_pct)
+                    elif mp[0] == "baseline":
+                        base_pct = _parse_pct_or_pt(mp[1], False, base_pct)
+            elif key == "adjust_line_height":
+                cell_pct = _parse_pct_or_pt(val, True, cell_pct)
+            elif key == "adjust_baseline":
+                base_pct = _parse_pct_or_pt(val, False, base_pct)
+
+    _read(conf_path, 0)
+    return family, _clamp(cell_pct, 60.0, 220.0), _clamp(base_pct, -30.0, 30.0), visited
+
+
+def _parse_ghostty_font_conf(conf_path: Path) -> tuple[str | None, float, float, list[Path]]:
+    if not conf_path.is_file():
+        return None, 100.0, 0.0, []
+    family: str | None = None
+    cell_pct = 100.0
+    base_pct = 0.0
+    try:
+        for raw_ln in conf_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            ln = raw_ln.strip()
+            if not ln or ln.startswith("#") or "=" not in ln:
+                continue
+            k, v = (x.strip() for x in ln.split("=", 1))
+            if k == "font-family" and v:
+                family = v.strip("\"'")
+            elif k == "adjust-cell-height" and v:
+                m = re.match(r"^([+-]?\d+(?:\.\d+)?)\s*%$", v)
+                if m:
+                    num = float(m.group(1))
+                    cell_pct = 100.0 + num
+            elif k == "adjust-font-baseline" and v:
+                m = re.match(r"^([+-]?\d+(?:\.\d+)?)\s*%$", v)
+                if m:
+                    base_pct = float(m.group(1))
+    except OSError:
+        return None, 100.0, 0.0, []
+    return family, _clamp(cell_pct, 60.0, 220.0), _clamp(base_pct, -30.0, 30.0), [conf_path]
+
+
+def _resolve_term_font_config() -> tuple[str | None, float, float, list[Path]]:
+    override = os.environ.get("LTX_TERM_FONT", "").strip()
+    xdg = Path(os.environ.get("XDG_CONFIG_HOME") or (HOME / ".config"))
+    term = os.environ.get("TERM", "").lower()
+    term_prog = os.environ.get("TERM_PROGRAM", "").lower()
+    kitty_conf = xdg / "kitty" / "kitty.conf"
+    ghostty_conf = xdg / "ghostty" / "config"
+
+    is_ghostty = bool(os.environ.get("GHOSTTY_RESOURCES_DIR")) or "ghostty" in term or term_prog == "ghostty"
+    is_kitty = bool(os.environ.get("KITTY_WINDOW_ID")) or "kitty" in term or (not is_ghostty and kitty_conf.is_file())
+
+    fam: str | None = None
+    cell_pct = 100.0
+    base_pct = 0.0
+    files: list[Path] = []
+    if is_kitty and kitty_conf.is_file():
+        fam, cell_pct, base_pct, files = _parse_kitty_font_conf(kitty_conf)
+    elif is_ghostty and ghostty_conf.is_file():
+        fam, cell_pct, base_pct, files = _parse_ghostty_font_conf(ghostty_conf)
+    if override:
+        fam = override
+    return fam, cell_pct, base_pct, files
+
+
+def _measure_font_file(font_path: str, cell_height_pct: float, baseline_shift_pct: float) -> TermFontMetrics | None:
+    try:
+        from PIL import ImageFont
+        img_mod, draw_mod = _pil()
+        tf = ImageFont.truetype(font_path, 100)
+        asc, desc = tf.getmetrics()
+        line_h = max(1, asc + desc)
+        bx = tf.getbbox("x", anchor="ls")
+        bh = tf.getbbox("H", anchor="ls")
+        if not bx or not bh:
+            return None
+        x_h = max(1, -bx[1])
+        cap_h = max(x_h, -bh[1])
+
+        imx = img_mod.new("L", (200, 200), 0)
+        draw_mod.Draw(imx).text((20, 140), "x", font=tf, fill=255, anchor="ls")
+        bb = imx.getbbox()
+        if not bb:
+            return None
+        crop = imx.crop(bb)
+        w, h = crop.size
+        cp = crop.load()
+        area = 0
+        perim = 0
+        for y in range(h):
+            for x in range(w):
+                if cp[x, y] >= 128:
+                    area += 1
+                    if x == 0 or cp[x - 1, y] < 128:
+                        perim += 1
+                    if x == w - 1 or cp[x + 1, y] < 128:
+                        perim += 1
+                    if y == 0 or cp[x, y - 1] < 128:
+                        perim += 1
+                    if y == h - 1 or cp[x, y + 1] < 128:
+                        perim += 1
+        sw = (2.0 * area / perim) if perim > 0 else (0.09 * x_h)
+        cell_h = max(line_h * 0.5, line_h * (cell_height_pct / 100.0))
+        pad_top = (cell_h - line_h) / 2.0
+        # Increasing baseline raises glyphs in Kitty/Ghostty (smaller distance from cell top)
+        base_y = asc + pad_top - (baseline_shift_pct / 100.0) * cell_h
+        fam = " ".join(x for x in tf.getname() if x and x != "Regular").strip() or Path(font_path).stem
+        return TermFontMetrics(
+            family=fam,
+            path=font_path,
+            x_ratio=round(_clamp(x_h / cell_h, 0.22, 0.65), 4),
+            cap_ratio=round(_clamp(cap_h / cell_h, 0.35, 0.85), 4),
+            baseline_ratio=round(_clamp(base_y / cell_h, 0.55, 0.90), 4),
+            stroke_ratio=round(_clamp(sw / x_h, 0.04, 0.22), 4),
+            cell_height_pct=round(cell_height_pct, 2),
+            baseline_shift_pct=round(baseline_shift_pct, 2),
+            detected=True,
+        )
+    except Exception:
+        return None
+
+
+def load_term_font_metrics() -> TermFontMetrics:
+    """Detect and measure the active terminal font (cached in memory and on disk)."""
+    global _TERM_FONT_CACHE
+    env_sig = (
+        os.environ.get("LTX_TERM_FONT", ""),
+        bool(os.environ.get("KITTY_WINDOW_ID")),
+        bool(os.environ.get("GHOSTTY_RESOURCES_DIR")),
+        os.environ.get("TERM_PROGRAM", ""),
+    )
+    fam, cell_pct, base_pct, conf_files = _resolve_term_font_config()
+    conf_sigs = [(str(p), _stat_sig(p)) for p in conf_files]
+    sig = (env_sig, fam or "", round(cell_pct, 2), round(base_pct, 2), tuple(conf_sigs))
+    with _TERM_FONT_LOCK:
+        if _TERM_FONT_CACHE is not None and _TERM_FONT_CACHE[0] == sig:
+            return _TERM_FONT_CACHE[1]
+
+    sig_json = [
+        list(env_sig), fam or "", round(cell_pct, 2), round(base_pct, 2),
+        [[p, list(s) if s else None] for p, s in conf_sigs],
+    ]
+    cache_file = CACHE_DIR / "font_metrics.json"
+    if cache_file.is_file():
+        try:
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("v") == FONT_CACHE_VERSION and data.get("sig") == sig_json:
+                fp = data.get("path")
+                fsig = data.get("font_sig")
+                if (not fp) or (list(_stat_sig(Path(fp)) or ()) == fsig):
+                    m = TermFontMetrics(
+                        family=str(data["family"]),
+                        path=fp,
+                        x_ratio=float(data["x_ratio"]),
+                        cap_ratio=float(data["cap_ratio"]),
+                        baseline_ratio=float(data["baseline_ratio"]),
+                        stroke_ratio=float(data["stroke_ratio"]),
+                        cell_height_pct=float(data.get("cell_height_pct", cell_pct)),
+                        baseline_shift_pct=float(data.get("baseline_shift_pct", base_pct)),
+                        detected=bool(data.get("detected", True)),
+                    )
+                    with _TERM_FONT_LOCK:
+                        _TERM_FONT_CACHE = (sig, m)
+                    return m
+        except Exception:
+            pass
+
+    font_path: str | None = None
+    if fam and Path(os.path.expanduser(fam)).is_file():
+        font_path = str(Path(os.path.expanduser(fam)).resolve())
+    else:
+        fc = shutil.which("fc-match")
+        if fc:
+            query = fam if fam else "monospace"
+            try:
+                r = subprocess.run([fc, "--format=%{file}\n", query], capture_output=True, text=True, timeout=5)
+                cand = r.stdout.strip().splitlines()[0].strip() if r.stdout.strip() else ""
+                if cand and Path(cand).is_file():
+                    font_path = cand
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    measured = _measure_font_file(font_path, cell_pct, base_pct) if font_path else None
+    result = measured if measured is not None else _DEFAULT_TERM_FONT
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "v": FONT_CACHE_VERSION,
+            "sig": sig_json,
+            "font_sig": list(_stat_sig(Path(result.path)) or ()) if result.path else None,
+            "family": result.family,
+            "path": result.path,
+            "x_ratio": result.x_ratio,
+            "cap_ratio": result.cap_ratio,
+            "baseline_ratio": result.baseline_ratio,
+            "stroke_ratio": result.stroke_ratio,
+            "cell_height_pct": result.cell_height_pct,
+            "baseline_shift_pct": result.baseline_shift_pct,
+            "detected": result.detected,
+        }
+        tmp = _atomic_tmp(CACHE_DIR, "font_metrics", "json")
+        tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, cache_file)
+    except OSError:
+        pass
+    with _TERM_FONT_LOCK:
+        _TERM_FONT_CACHE = (sig, result)
+    return result
+
+
+def resolve_optical_profile(
+    font_arg: str | None = "auto",
+    weight_arg: float | None = None,
+    *,
+    optical: bool = True,
+    is_light: bool = False,
+) -> tuple[OpticalProfile | None, str | None]:
+    """Resolve math font, optical DPI factors, stroke weight, and baseline ratio."""
+    fname = (font_arg or "auto").strip().lower()
+    if weight_arg is not None:
+        if not math.isfinite(weight_arg) or weight_arg < 0.7 or weight_arg > 2.0:
+            return None, "weight must be between 0.7 and 2.0"
+
+    avail = _available_math_fonts()
+    term = load_term_font_metrics() if optical else _DEFAULT_TERM_FONT
+
+    if fname == "auto":
+        if not optical:
+            chosen = MATH_FONTS["cm"]
+        elif term.stroke_ratio <= 0.072:
+            chosen = MATH_FONTS["cm"]
+        else:
+            cands = [MATH_FONTS[n] for n in _AUTO_FONT_ORDER if n in avail]
+            # Pick installed italic serif font whose stroke ratio best matches the terminal font
+            chosen = min(cands, key=lambda mf: (abs(mf.stroke_ratio - term.stroke_ratio), _AUTO_FONT_ORDER.index(mf.name)))
+    else:
+        mf = MATH_FONTS.get(fname)
+        if mf is None:
+            opts = ", ".join(("auto", *MATH_FONTS.keys()))
+            return None, f"unknown math font {font_arg!r} (valid: {opts})"
+        if fname not in avail:
+            missing = ", ".join(mf.probe)
+            return None, f"math font {fname!r} is not installed (requires {missing})"
+        chosen = mf
+
+    if not optical:
+        w = round(_clamp(weight_arg, 0.7, 2.0), 3) if weight_arg is not None else 1.0
+        return OpticalProfile(
+            font=chosen,
+            term=term,
+            inline_dpi_factor=5.2,
+            display_dpi_factor=6.5,
+            weight=w,
+            baseline_ratio=BASELINE_RATIO,
+            enabled=False,
+        ), None
+
+    x_fac = term.x_ratio * 72.0 / chosen.x_pt
+    cap_fac = term.cap_ratio * 72.0 / chosen.cap_pt
+    inline_fac = _clamp(0.65 * x_fac + 0.35 * cap_fac, 3.2, 8.0)
+    display_fac = _clamp(inline_fac * 1.25, 4.5, 9.5)
+
+    if weight_arg is not None:
+        w = round(_clamp(weight_arg, 0.7, 2.0), 3)
+    else:
+        ratio = term.stroke_ratio / max(0.03, chosen.stroke_ratio)
+        if ratio <= 1.05:
+            w = 1.0
+        else:
+            raw_w = 1.0 + 0.50 * math.log2(ratio)
+            if is_light:
+                w = round(_clamp(1.0 + (raw_w - 1.0) * 0.65, 1.0, 1.30), 2)
+            else:
+                w = round(_clamp(raw_w, 1.0, 1.50), 2)
+
+    return OpticalProfile(
+        font=chosen,
+        term=term,
+        inline_dpi_factor=inline_fac,
+        display_dpi_factor=display_fac,
+        weight=w,
+        baseline_ratio=term.baseline_ratio,
+        enabled=True,
+    ), None
+
+
+def format_font_info(opt: OpticalProfile, avail: set[str]) -> str:
+    t = opt.term
+    f = opt.font
+    src = t.path or "fallback"
+    return (
+        f"terminal_font={t.family} ({src}, detected={t.detected})\n"
+        f"cell_height_pct={t.cell_height_pct:g}% baseline_shift_pct={t.baseline_shift_pct:g}%\n"
+        f"metrics: x_ratio={t.x_ratio:.3f} cap_ratio={t.cap_ratio:.3f} baseline_ratio={opt.baseline_ratio:.3f} stroke_ratio={t.stroke_ratio:.3f}\n"
+        f"math_font={f.name} (x_pt={f.x_pt:.2f} cap_pt={f.cap_pt:.2f} stroke_ratio={f.stroke_ratio:.3f})\n"
+        f"optical={opt.enabled} inline_dpi_factor={opt.inline_dpi_factor:.2f} display_dpi_factor={opt.display_dpi_factor:.2f} weight={opt.weight:.2f}\n"
+        f"available_fonts={','.join(sorted(avail))}"
+    )
+
+
+def _apply_stroke_weight(im: "_PILImage.Image", weight: float) -> "_PILImage.Image":
+    """Apply subtle alpha-gamma weight compensation without altering RGB hues."""
+    if abs(weight - 1.0) < 0.01:
+        return im
+    w = _clamp(weight, 0.7, 2.0)
+    key = round(w * 1000)
+    with _WEIGHT_LUT_LOCK:
+        lut = _WEIGHT_LUTS.get(key)
+    if lut is None:
+        inv = 1.0 / w
+        lut = [min(255, max(0, round(255.0 * ((i / 255.0) ** inv)))) for i in range(256)]
+        with _WEIGHT_LUT_LOCK:
+            _WEIGHT_LUTS[key] = lut
+    r, g, b, a = im.split()
+    img_mod, _ = _pil()
+    return img_mod.merge("RGBA", (r, g, b, a.point(lut)))
+
+
+def _is_diagram_expr(expr: str, is_env: bool) -> bool:
+    if not is_env:
+        return False
+    em = ENV_BEGIN_RE.match(expr.strip())
+    return bool(em and em.group(1) in ALL_DIAGRAM_ENVS)
+
+
 def _spec_key(spec: RenderSpec) -> str:
     payload = f"v{VERSION}|{spec.display}|{spec.is_env}|{spec.dpi}|{spec.fg}|{spec.preamble_hash}|{spec.expr}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
@@ -831,7 +1375,12 @@ def _atomic_tmp(directory: Path, stem: str, ext: str) -> Path:
     return directory / f".{stem}.{os.getpid()}.{threading.get_ident()}.{ext}"
 
 
-def _ensure_format(preamble: str, preamble_hash: str, rebuild: bool = False) -> Path | None:
+def _ensure_format(
+    preamble: str,
+    preamble_hash: str,
+    rebuild: bool = False,
+    base_packages: str = BASE_PACKAGES,
+) -> Path | None:
     """Build or reuse a precompiled LaTeX .fmt file for fast batch compilation."""
     FMT_DIR.mkdir(parents=True, exist_ok=True)
     fmt_name = f"ltxfmt-v{VERSION}-{preamble_hash[:12]}"
@@ -849,7 +1398,7 @@ def _ensure_format(preamble: str, preamble_hash: str, rebuild: bool = False) -> 
             tp = Path(td)
             src = (
                 "\\documentclass[12pt]{article}\n"
-                f"\\usepackage{{{BASE_PACKAGES}}}\n"
+                f"\\usepackage{{{base_packages}}}\n"
                 "\\usepackage[active,tightpage]{preview}\n"
                 "\\usepackage{varwidth}\n"
                 "\\pagestyle{empty}\n"
@@ -1179,6 +1728,7 @@ def _compile_rich_pdf(
     timeout: int = 30,
     compress_pdf: bool = False,
     warm_addon_fmt: bool = False,
+    base_packages: str = BASE_PACKAGES,
     _fallback_preamble: str | None = None,
 ) -> tuple[Path | None, str]:
     """Compile a standalone rich/TikZ document to doc.pdf inside td."""
@@ -1215,7 +1765,7 @@ def _compile_rich_pdf(
         header = (
             f"\\documentclass[border={border_str},12pt]{{standalone}}\n"
             "\\usepackage[dvipsnames,svgnames]{xcolor}\n"
-            f"\\usepackage{{{BASE_PACKAGES},cancel,tikz,tikz-cd}}\n"
+            f"\\usepackage{{{base_packages},cancel,tikz,tikz-cd}}\n"
             f"\\usetikzlibrary{{{libs}}}\n"
         )
         cmd = ["pdflatex", "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error", "doc.tex"]
@@ -1251,7 +1801,7 @@ def _compile_rich_pdf(
             body, orig_preamble, fg_hex, border, None, td,
             theme=theme, adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
             timeout=timeout, compress_pdf=compress_pdf, warm_addon_fmt=False,
-            _fallback_preamble=orig_preamble,
+            base_packages=base_packages, _fallback_preamble=orig_preamble,
         )
 
     if r1.returncode == 0 and ("Rerun to get" in r1.stdout or "Please rerun" in r1.stdout):
@@ -1272,6 +1822,7 @@ def _compile_rich_single(
     fmt_path: Path | None = None,
     *,
     warm_addon_fmt: bool = False,
+    base_packages: str = BASE_PACKAGES,
 ) -> tuple[RenderedGlyph | None, str]:
     """Compile a single rich equation (TikZ, tikz-cd, cancel, xcolor) via pdflatex + gs."""
     key = _spec_key(spec)
@@ -1304,6 +1855,7 @@ def _compile_rich_single(
             body, full_preamble, spec.fg, 3.0, fmt_path, td,
             adapt_dark=adapt_dark, map_white=adapt_dark,
             timeout=25, compress_pdf=False, warm_addon_fmt=warm_addon_fmt,
+            base_packages=base_packages,
         )
         if pdf is None:
             return None, err
@@ -1334,6 +1886,7 @@ def _compile_fast_group(
     preamble: str,
     fmt_path: Path | None,
     get_rich_fmt: Callable[[], Path | None] | None = None,
+    base_packages: str = BASE_PACKAGES,
 ) -> tuple[dict[str, RenderedGlyph], dict[str, str]]:
     """Compile a batch of fast-path specs (same dpi & fg) with binary-split fault isolation."""
     if not specs:
@@ -1348,7 +1901,7 @@ def _compile_fast_group(
     else:
         src = (
             "\\documentclass[12pt]{article}\n"
-            f"\\usepackage{{{BASE_PACKAGES}}}\n"
+            f"\\usepackage{{{base_packages}}}\n"
             "\\usepackage[active,tightpage]{preview}\n"
             "\\usepackage{varwidth}\n"
             "\\pagestyle{empty}\n"
@@ -1374,7 +1927,7 @@ def _compile_fast_group(
                 fmt_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            return _compile_fast_group(specs, dpi, fg, preamble, None, get_rich_fmt=get_rich_fmt)
+            return _compile_fast_group(specs, dpi, fg, preamble, None, get_rich_fmt=get_rich_fmt, base_packages=base_packages)
 
         if rl is None or rl.returncode != 0 or not (tp / "doc.dvi").is_file():
             if len(specs) == 1:
@@ -1384,13 +1937,13 @@ def _compile_fast_group(
                     err_msg = "\n".join(err_lines[:4]) or "latex failed"
                 # Try rich engine once if latex complained about unknown control sequence
                 rfmt = get_rich_fmt() if get_rich_fmt is not None else None
-                glyph, rerr = _compile_rich_single(s, preamble, fmt_path=rfmt)
+                glyph, rerr = _compile_rich_single(s, preamble, fmt_path=rfmt, base_packages=base_packages)
                 if glyph is not None:
                     return {_spec_key(s): glyph}, {}
                 return {}, {_spec_key(s): err_msg or rerr}
             mid = len(specs) // 2
-            g1, e1 = _compile_fast_group(specs[:mid], dpi, fg, preamble, fmt_path, get_rich_fmt=get_rich_fmt)
-            g2, e2 = _compile_fast_group(specs[mid:], dpi, fg, preamble, fmt_path, get_rich_fmt=get_rich_fmt)
+            g1, e1 = _compile_fast_group(specs[:mid], dpi, fg, preamble, fmt_path, get_rich_fmt=get_rich_fmt, base_packages=base_packages)
+            g2, e2 = _compile_fast_group(specs[mid:], dpi, fg, preamble, fmt_path, get_rich_fmt=get_rich_fmt, base_packages=base_packages)
             g1.update(g2)
             e1.update(e2)
             return g1, e1
@@ -1425,7 +1978,7 @@ def _compile_fast_group(
             pfile = tp / f"p-{idx}.png"
             if ps_warn or not pfile.is_file():
                 rfmt = get_rich_fmt() if get_rich_fmt is not None else None
-                glyph, rerr = _compile_rich_single(s, preamble, fmt_path=rfmt)
+                glyph, rerr = _compile_rich_single(s, preamble, fmt_path=rfmt, base_packages=base_packages)
                 if glyph is not None:
                     glyphs[key] = glyph
                 else:
@@ -1456,10 +2009,26 @@ class LatexRenderer:
         no_cache: bool = False,
         rebuild_fmt: bool = False,
         warm_addon_fmt: bool = False,
+        math_font: MathFont | None = None,
+        optical: OpticalProfile | None = None,
     ) -> None:
         self.fg = fg
-        self.preamble = preamble.strip()
-        self.preamble_hash = hashlib.sha256(self.preamble.encode("utf-8")).hexdigest()[:16] if self.preamble else "default"
+        self.user_preamble = preamble.strip()
+        mf = math_font if math_font is not None else (optical.font if optical is not None else MATH_FONTS["cm"])
+        self.math_font = mf
+        self.optical = optical
+        self.baseline_ratio = optical.baseline_ratio if optical is not None else BASELINE_RATIO
+        self.weight = optical.weight if optical is not None else 1.0
+        self.inline_dpi_factor = optical.inline_dpi_factor if optical is not None else 5.2
+        self.display_dpi_factor = optical.display_dpi_factor if optical is not None else 6.5
+        self.base_packages = BASE_PACKAGES_NO_AMSSYMB if mf.replaces_amssymb else BASE_PACKAGES
+        parts = [p for p in (mf.preamble.strip(), self.user_preamble) if p]
+        self.preamble = "\n".join(parts)
+        if not self.preamble and self.base_packages == BASE_PACKAGES:
+            self.preamble_hash = "default"
+        else:
+            key_src = f"{mf.name}|{self.base_packages}|{self.preamble}"
+            self.preamble_hash = hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:16]
         self.no_cache = no_cache
         self.warm_addon_fmt = warm_addon_fmt
         self._rebuild_fast = rebuild_fmt
@@ -1477,13 +2046,15 @@ class LatexRenderer:
                 return self._fmt_path
             rebuild = self._rebuild_fast
             self._rebuild_fast = False
-        built = _ensure_format(self.preamble, self.preamble_hash, rebuild=rebuild)
+        built = _ensure_format(self.preamble, self.preamble_hash, rebuild=rebuild, base_packages=self.base_packages)
         with self._lock:
             self._fmt_path = built
             self._fmt_checked = True
             return self._fmt_path
 
     def _get_rich_fmt(self) -> Path | None:
+        if self.math_font.replaces_amssymb:
+            return None
         with self._lock:
             if self._rich_fmt_checked and not self._rebuild_rich:
                 return self._rich_fmt_path
@@ -1538,7 +2109,8 @@ class LatexRenderer:
             if len(groups) == 1:
                 (dpi, fg), group = groups[0]
                 g, e = _compile_fast_group(
-                    list(group.values()), dpi, fg, self.preamble, fmt, get_rich_fmt=self._get_rich_fmt,
+                    list(group.values()), dpi, fg, self.preamble, fmt,
+                    get_rich_fmt=self._get_rich_fmt, base_packages=self.base_packages,
                 )
                 results.update(g)
                 with self._lock:
@@ -1548,7 +2120,8 @@ class LatexRenderer:
                 def _run_fast(item: tuple[tuple[int, str], dict[str, RenderSpec]]) -> tuple[dict[str, RenderedGlyph], dict[str, str]]:
                     (gdpi, gfg), grp = item
                     return _compile_fast_group(
-                        list(grp.values()), gdpi, gfg, self.preamble, fmt, get_rich_fmt=self._get_rich_fmt,
+                        list(grp.values()), gdpi, gfg, self.preamble, fmt,
+                        get_rich_fmt=self._get_rich_fmt, base_packages=self.base_packages,
                     )
                 with _new_pool(_compile_workers(len(groups))) as pool:
                     for g, e in pool.map(_run_fast, groups):
@@ -1562,7 +2135,10 @@ class LatexRenderer:
             rich_items = list(missing_rich.items())
             def _run_rich(item: tuple[str, RenderSpec]) -> tuple[str, RenderedGlyph | None, str]:
                 k, sp = item
-                gl, er = _compile_rich_single(sp, self.preamble, fmt_path=rich_fmt, warm_addon_fmt=self.warm_addon_fmt)
+                gl, er = _compile_rich_single(
+                    sp, self.preamble, fmt_path=rich_fmt,
+                    warm_addon_fmt=self.warm_addon_fmt, base_packages=self.base_packages,
+                )
                 return k, gl, er
             if len(rich_items) == 1:
                 k, glyph, err = _run_rich(rich_items[0])
@@ -1600,6 +2176,9 @@ def layout_inline_glyph(
     glyph: RenderedGlyph,
     tm: TermMetrics,
     bg_hex: str | None = None,
+    *,
+    baseline_ratio: float | None = None,
+    weight: float = 1.0,
 ) -> tuple[bytes, int, int, bool]:
     """Return (png_bytes, cols, rows, promoted_to_display) padded to exact cell multiples."""
     img_mod, _ = _pil()
@@ -1615,8 +2194,10 @@ def layout_inline_glyph(
 
     # Auto-promote very tall inline expressions (e.g. matrices, displaystyle integrals)
     if im.height > ch * MAX_INLINE_HEIGHT_RATIO or im.width + pad_x * 2 > max_w:
-        png, cols, rows = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=2)
+        png, cols, rows = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=2, weight=weight)
         return png, cols, rows, True
+
+    im = _apply_stroke_weight(im, weight)
 
     # Gently scale down if slightly taller than 1 terminal cell so adjacent lines never overlap
     avail_h = max(8, ch - 2)
@@ -1635,7 +2216,8 @@ def layout_inline_glyph(
 
     paste_x = max(0, (canvas_w - im.width) // 2)
     if glyph.has_baseline:
-        baseline_y = round(BASELINE_RATIO * ch)
+        br = BASELINE_RATIO if baseline_ratio is None else baseline_ratio
+        baseline_y = round(br * ch)
         paste_y = baseline_y - height
         paste_y = max(0, min(canvas_h - im.height, paste_y))
     else:
@@ -1647,6 +2229,58 @@ def layout_inline_glyph(
     return buf.getvalue(), cols, 1, False
 
 
+def layout_inline_cell_png(
+    glyph: RenderedGlyph,
+    cw: float,
+    ch: float,
+    *,
+    bg_hex: str | None = None,
+    baseline_ratio: float = BASELINE_RATIO,
+    weight: float = 1.0,
+) -> tuple[bytes, int, int] | None:
+    """Pad an inline glyph onto an exact (cols*cw) x ch canvas aligned to the terminal baseline.
+
+    Returns None when the glyph is too tall for a single row so callers can fall back to
+    multi-row display placement without squashing tall matrices or integrals.
+    """
+    if cw <= 0 or ch < 8:
+        return None
+    img_mod, _ = _pil()
+    with img_mod.open(glyph.png_path) as raw_im:
+        im = raw_im.convert("RGBA") if raw_im.mode != "RGBA" else raw_im.copy()
+
+    height = glyph.height
+    if im.height > ch * MAX_INLINE_HEIGHT_RATIO:
+        return None
+
+    im = _apply_stroke_weight(im, weight)
+    canvas_h = max(8, math.floor(ch))
+    if im.height > canvas_h:
+        ratio = max(8, canvas_h - 1) / im.height
+        im = im.resize(
+            (max(1, round(im.width * ratio)), max(1, round(im.height * ratio))),
+            img_mod.Resampling.LANCZOS,
+        )
+        height = round(height * ratio)
+
+    pad_x = 0 if im.width <= cw else 1
+    cols = max(1, math.ceil((im.width + pad_x * 2 - 1e-6) / cw))
+    canvas_w = max(im.width, math.floor(cols * cw))
+    canvas = img_mod.new("RGBA", (canvas_w, canvas_h), _bg_rgba(bg_hex))
+
+    paste_x = max(0, (canvas_w - im.width) // 2)
+    if glyph.has_baseline:
+        baseline_y = round(baseline_ratio * ch)
+        paste_y = max(0, min(canvas_h - im.height, baseline_y - height))
+    else:
+        paste_y = max(0, (canvas_h - im.height) // 2)
+
+    canvas.alpha_composite(im, (paste_x, paste_y))
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG", compress_level=1, optimize=False)
+    return buf.getvalue(), canvas_w, canvas_h
+
+
 def layout_display_glyph(
     glyph: RenderedGlyph,
     tm: TermMetrics,
@@ -1654,11 +2288,14 @@ def layout_display_glyph(
     indent: int = 2,
     pad: tuple[int, int] = (6, 6),
     reserve_rows: int = 3,
+    *,
+    weight: float = 1.0,
 ) -> tuple[bytes, int, int]:
     """Return (png_bytes, cols, rows) for a display math block fitted inside terminal width."""
     img_mod, _ = _pil()
     with img_mod.open(glyph.png_path) as raw_im:
         im = raw_im.convert("RGBA")
+    im = _apply_stroke_weight(im, weight)
 
     cw = tm.cw
     ch = tm.ch
@@ -1695,8 +2332,9 @@ def render_export_png(
     *,
     pad: int | None = None,
     crop: bool | None = None,
+    weight: float = 1.0,
 ) -> bytes:
-    if not card and not bg_hex and pad == 0 and (crop is False or not glyph.has_baseline):
+    if not card and not bg_hex and pad == 0 and abs(weight - 1.0) < 0.01 and (crop is False or not glyph.has_baseline):
         return glyph.png_path.read_bytes()
     img_mod, draw_mod = _pil()
     with img_mod.open(glyph.png_path) as raw_im:
@@ -1707,6 +2345,7 @@ def render_export_png(
             bbox = im.getbbox()
             if bbox:
                 im = im.crop(bbox)
+        im = _apply_stroke_weight(im, weight)
         if card:
             pal = theme or load_theme()
             bg = bg_hex or pal["BG"]
@@ -1869,8 +2508,9 @@ def render_text_chunk(
 
         inner_sgr = extract_sgr(raw[raw_start:raw_end])
 
+        eff_weight = 1.0 if _is_diagram_expr(sp.expr, sp.is_env) else renderer.weight
         if sp.display:
-            png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent)
+            png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=eff_weight)
             if sp.is_whole_line and out:
                 # Drop leading indentation on a display-only line so we don't emit a spurious blank line
                 last = out[-1]
@@ -1895,7 +2535,9 @@ def render_text_chunk(
             if raw_end < len(raw) and raw[raw_end] == "\n":
                 raw_end += 1
         else:
-            png, ic, ir, promoted = layout_inline_glyph(glyph, tm, bg_hex=bg_hex)
+            png, ic, ir, promoted = layout_inline_glyph(
+                glyph, tm, bg_hex=bg_hex, baseline_ratio=renderer.baseline_ratio, weight=eff_weight,
+            )
             if promoted:
                 if col > 0:
                     out.append("\n")
@@ -1998,11 +2640,15 @@ def render_markdown(
             continue
         if sp.display:
             token = f"LTXDP{idx}Z"
-            png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent)
+            eff_w = 1.0 if _is_diagram_expr(sp.expr, sp.is_env) else renderer.weight
+            png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=eff_w)
             replacements[token] = (kitty_image_seq(png, ic, ir), True, ic)
             masked.append(f"\n\n{token}\n\n")
         else:
-            png, ic, ir, promoted = layout_inline_glyph(glyph, tm, bg_hex=bg_hex)
+            eff_w = 1.0 if _is_diagram_expr(sp.expr, sp.is_env) else renderer.weight
+            png, ic, ir, promoted = layout_inline_glyph(
+                glyph, tm, bg_hex=bg_hex, baseline_ratio=renderer.baseline_ratio, weight=eff_w,
+            )
             if promoted:
                 token = f"LTXDP{idx}Z"
                 replacements[token] = (kitty_image_seq(png, ic, ir), True, ic)
@@ -2299,8 +2945,8 @@ def run_repl(
                 continue
 
             tm = get_term_metrics(force_kitty)
-            inline_dpi = max(72, round(5.2 * tm.ch * scale))
-            display_dpi = max(96, round(6.5 * tm.ch * scale))
+            inline_dpi = max(72, min(600, round(renderer.inline_dpi_factor * tm.ch * scale)))
+            display_dpi = max(96, min(600, round(renderer.display_dpi_factor * tm.ch * scale)))
             spans = scan_math(line)
             if spans and not (len(spans) == 1 and spans[0].start == 0 and spans[0].end == len(line)):
                 rendered, _, errs = render_text_chunk(line + "\n", renderer, tm, inline_dpi, display_dpi, bg_hex, indent, center, True)
@@ -2323,12 +2969,15 @@ def run_repl(
             if not tm.is_kitty:
                 print(inner)
                 continue
+            eff_w = 1.0 if _is_diagram_expr(inner, is_env) else renderer.weight
             if disp or is_env:
-                png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent)
+                png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=eff_w)
                 pad = " " * (max(0, (tm.cols - ic) // 2) if center else indent)
                 sys.stdout.write(f"{pad}{kitty_image_seq(png, ic, ir)}\n")
             else:
-                png, ic, ir, _ = layout_inline_glyph(glyph, tm, bg_hex=bg_hex)
+                png, ic, ir, _ = layout_inline_glyph(
+                    glyph, tm, bg_hex=bg_hex, baseline_ratio=renderer.baseline_ratio, weight=eff_w,
+                )
                 sys.stdout.write(f"{' ' * indent}{kitty_image_seq(png, ic, ir)}\n")
             sys.stdout.flush()
     finally:
@@ -3012,6 +3661,7 @@ def _compile_tikz_once(
     need_glyph: bool,
     vector_out: Path | None,
     warm_addon_fmt: bool,
+    base_packages: str = BASE_PACKAGES,
 ) -> tuple[RenderedGlyph | None, str]:
     key = _tikz_cache_key(body, preamble, dpi, fg, border, theme, adapt_dark, map_white, page_bg)
     if need_glyph and not no_cache and vector_out is None:
@@ -3058,6 +3708,7 @@ def _compile_tikz_once(
                             body, preamble, fg, border, fmt_path, td,
                             theme=theme, adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
                             timeout=30, compress_pdf=want_compressed_pdf, warm_addon_fmt=warm_addon_fmt,
+                            base_packages=base_packages,
                         )
                         if pdf is None:
                             return None, err
@@ -3132,20 +3783,21 @@ def compile_tikz_diagram(
     vector_out: Path | None = None,
     fallback_preamble: str | None = None,
     warm_addon_fmt: bool = False,
+    base_packages: str = BASE_PACKAGES,
 ) -> tuple[RenderedGlyph | None, str]:
     """Compile a single TikZ diagram, caching PDFs/PNGs and optionally writing PDF/SVG."""
     glyph, err = _compile_tikz_once(
         body, preamble, dpi, fg, border, theme, fmt_path,
         adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
         no_cache=no_cache, need_glyph=need_glyph, vector_out=vector_out,
-        warm_addon_fmt=warm_addon_fmt,
+        warm_addon_fmt=warm_addon_fmt, base_packages=base_packages,
     )
     if err and fallback_preamble is not None and fallback_preamble != preamble:
         return _compile_tikz_once(
             body, fallback_preamble, dpi, fg, border, theme, fmt_path,
             adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
             no_cache=no_cache, need_glyph=need_glyph, vector_out=vector_out,
-            warm_addon_fmt=False,
+            warm_addon_fmt=False, base_packages=base_packages,
         )
     return glyph, err
 
@@ -3197,9 +3849,10 @@ def _emit_tikz_glyph(
     indent: int,
     center: bool,
     reserve_rows: int = 3,
+    weight: float = 1.0,
 ) -> None:
     pad = (14, 10) if bg_hex else (6, 6)
-    png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, pad=pad, reserve_rows=reserve_rows)
+    png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, pad=pad, reserve_rows=reserve_rows, weight=weight)
     lead = " " * (max(0, (tm.cols - ic) // 2) if center else indent)
     sys.stdout.write(f"{lead}{kitty_image_seq(png, ic, ir)}\n")
     sys.stdout.flush()
@@ -3227,6 +3880,9 @@ def run_tikz(
     card: bool,
     no_cache: bool,
     rebuild_fmt: bool,
+    base_packages: str = BASE_PACKAGES,
+    replaces_amssymb: bool = False,
+    weight: float = 1.0,
 ) -> int:
     """Render TikZ snippets, files, or stdin in Kitty and/or export to PNG/SVG/PDF."""
     export_mode = bool(out_path or copy)
@@ -3264,7 +3920,7 @@ def run_tikz(
         parsed.append((label, job))
 
     total_diagrams = sum(len(job.diagrams) for _, job in parsed)
-    fmt_path = _ensure_rich_format(rebuild=rebuild_fmt)
+    fmt_path = None if replaces_amssymb else _ensure_rich_format(rebuild=rebuild_fmt)
     is_vector = out_path is not None and out_path.suffix.lower() in (".pdf", ".svg")
     dpi = dpi_arg if dpi_arg else (300 if export_mode else max(96, round(6.5 * tm.ch * scale)))
 
@@ -3290,7 +3946,7 @@ def run_tikz(
             body, job.preamble_for(b_idx), dpi, fg, job.border, theme, fmt_path,
             adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
             no_cache=no_cache, need_glyph=need_glyph, vector_out=vec_dest,
-            fallback_preamble=job.preamble,
+            fallback_preamble=job.preamble, base_packages=base_packages,
         )
 
     compiled: list[tuple[RenderedGlyph | None, str] | None] = [None] * len(tasks)
@@ -3332,13 +3988,13 @@ def run_tikz(
         exported_png: bytes | None = None
         if dest is not None and not is_vector and glyph is not None:
             dest.parent.mkdir(parents=True, exist_ok=True)
-            exported_png = render_export_png(glyph, bg_hex=bg, card=card, theme=theme)
+            exported_png = render_export_png(glyph, bg_hex=bg, card=card, theme=theme, weight=weight)
             dest.write_bytes(exported_png)
             if not copy:
                 sys.stderr.write(f"Saved {dest}\n")
 
         if copy and glyph is not None:
-            png_bytes = exported_png if exported_png is not None else render_export_png(glyph, bg_hex=bg, card=card, theme=theme)
+            png_bytes = exported_png if exported_png is not None else render_export_png(glyph, bg_hex=bg, card=card, theme=theme, weight=weight)
             if copy_png_to_clipboard(png_bytes):
                 sys.stderr.write("Copied PNG to clipboard\n")
             else:
@@ -3348,7 +4004,7 @@ def run_tikz(
                 sys.stderr.write(f"Saved {vec_dest}\n")
 
         if not export_mode and glyph is not None:
-            _emit_tikz_glyph(glyph, tm, bg, indent, center)
+            _emit_tikz_glyph(glyph, tm, bg, indent, center, weight=weight)
 
     return 1 if had_err else 0
 
@@ -3822,6 +4478,40 @@ MCP_TOOLS: list[dict[str, object]] = [
                     "type": "string",
                     "description": "Short alt-text label used in the returned Markdown image reference.",
                 },
+                "font": {
+                    "type": "string",
+                    "enum": ["auto", *MATH_FONTS.keys()],
+                    "description": "Math font preset (default: auto, matched to the detected terminal font).",
+                },
+                "weight": {
+                    "type": "number",
+                    "minimum": 0.7,
+                    "maximum": 2.0,
+                    "description": "Optical stroke-weight compensation (0.7–2.0; default: auto from terminal font).",
+                },
+                "optical": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Enable optical font/size/weight matching and measured baseline alignment.",
+                },
+                "scale": {
+                    "type": "number",
+                    "minimum": 0.3,
+                    "maximum": 4.0,
+                    "description": "Size multiplier applied when computing DPI from cell_height.",
+                },
+                "cell_width": {
+                    "type": "number",
+                    "minimum": 2,
+                    "maximum": 256,
+                    "description": "Terminal cell width in pixels (enables 1:1 sub-cell baseline canvas for inline math).",
+                },
+                "cell_height": {
+                    "type": "number",
+                    "minimum": 8,
+                    "maximum": 256,
+                    "description": "Terminal cell height in pixels (computes optical DPI when dpi is omitted, and aligns inline math baseline).",
+                },
             },
             "required": ["latex"],
             "additionalProperties": False,
@@ -3887,6 +4577,22 @@ MCP_TOOLS: list[dict[str, object]] = [
                 "fg": {
                     "type": "string",
                     "description": "Foreground hex color.",
+                },
+                "font": {
+                    "type": "string",
+                    "enum": ["auto", *MATH_FONTS.keys()],
+                    "description": "Optional math font preset for labels inside the diagram.",
+                },
+                "weight": {
+                    "type": "number",
+                    "minimum": 0.7,
+                    "maximum": 2.0,
+                    "description": "Optional explicit stroke-weight compensation (0.7–2.0). Not auto-applied to diagrams so semi-transparent fills stay unchanged.",
+                },
+                "optical": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Enable optical font matching for diagrams when font is auto.",
                 },
                 "bg": {
                     "type": "string",
@@ -4009,13 +4715,40 @@ def _mcp_write_render_png(
     pad: int | None = None,
     crop: bool | None = None,
     need_bytes: bool = True,
+    weight: float = 1.0,
+    cell_width: float | None = None,
+    cell_height: float | None = None,
+    baseline_ratio: float | None = None,
 ) -> tuple[Path, bytes, tuple[int, int]]:
-    if not card and not bg_hex and pad == 0 and (crop is False or not glyph.has_baseline) and glyph.png_path.is_file():
+    use_cell_inline = (
+        not card
+        and cell_width is not None
+        and cell_height is not None
+        and cell_width > 0
+        and cell_height >= 8
+    )
+    if (
+        not use_cell_inline
+        and not card
+        and not bg_hex
+        and pad == 0
+        and abs(weight - 1.0) < 0.01
+        and (crop is False or not glyph.has_baseline)
+        and glyph.png_path.is_file()
+    ):
         data = glyph.png_path.read_bytes() if need_bytes else b""
         return glyph.png_path, data, (glyph.w, glyph.h)
 
     RENDER_DIR.mkdir(parents=True, exist_ok=True)
-    extra = f"|{pad}|{crop}" if (pad is not None or crop is not None) else ""
+    extra_parts: list[str] = []
+    if pad is not None or crop is not None:
+        extra_parts.append(f"{pad}|{crop}")
+    if abs(weight - 1.0) >= 0.01:
+        extra_parts.append(f"w={weight:.3f}")
+    if use_cell_inline:
+        br = BASELINE_RATIO if baseline_ratio is None else baseline_ratio
+        extra_parts.append(f"cell={cell_width:.2f}x{cell_height:.2f}@{br:.4f}")
+    extra = ("|" + "|".join(extra_parts)) if extra_parts else ""
     key = hashlib.sha256(
         f"render-v{RICH_VERSION}|{glyph.png_path.name}|{bg_hex or ''}|{card}|"
         f"{theme.get('BG', '')}|{theme.get('BG_SELECTED', '')}{extra}".encode("utf-8")
@@ -4028,7 +4761,17 @@ def _mcp_write_render_png(
                 return out_path, b"", sz
         data = out_path.read_bytes()
     else:
-        data = render_export_png(glyph, bg_hex=bg_hex, card=card, theme=theme, pad=pad, crop=crop)
+        data: bytes | None = None
+        if use_cell_inline:
+            br = BASELINE_RATIO if baseline_ratio is None else baseline_ratio
+            res = layout_inline_cell_png(
+                glyph, float(cell_width or 0), float(cell_height or 0),
+                bg_hex=bg_hex, baseline_ratio=br, weight=weight,
+            )
+            if res is not None:
+                data = res[0]
+        if data is None:
+            data = render_export_png(glyph, bg_hex=bg_hex, card=card, theme=theme, pad=pad, crop=crop, weight=weight)
         tmp = _atomic_tmp(RENDER_DIR, key, "png")
         tmp.write_bytes(data)
         os.replace(tmp, out_path)
@@ -4115,17 +4858,26 @@ def _mcp_get_renderer(
     fg: str,
     preamble: str,
     no_cache: bool,
+    optical: OpticalProfile | None = None,
 ) -> LatexRenderer:
+    mf = optical.font if optical is not None else MATH_FONTS["cm"]
+    rkey = (mf.name, preamble.strip(), no_cache)
     lk = _mcp_state_lock(state)
     with lk:
         rebuild = bool(state.get("rebuild_latex"))
-        renderer: LatexRenderer | None = state.get("renderer")  # type: ignore[assignment]
-        if renderer is None or renderer.preamble != preamble or renderer.no_cache != no_cache or rebuild:
-            renderer = LatexRenderer(
-                fg=fg, preamble=preamble, no_cache=no_cache, rebuild_fmt=rebuild, warm_addon_fmt=True,
-            )
-            state["renderer"] = renderer
+        renderers: dict[tuple[str, str, bool], LatexRenderer] = state.setdefault("renderers", {})  # type: ignore[assignment]
+        if rebuild:
+            renderers.clear()
             state["rebuild_latex"] = False
+        renderer = renderers.get(rkey)
+        if renderer is None:
+            if len(renderers) > 16:
+                renderers.clear()
+            renderer = LatexRenderer(
+                fg=fg, preamble=preamble, no_cache=no_cache, rebuild_fmt=rebuild,
+                warm_addon_fmt=True, math_font=mf, optical=optical,
+            )
+            renderers[rkey] = renderer
         else:
             renderer.fg = fg
         return renderer
@@ -4156,14 +4908,32 @@ class _ParsedLatexReq:
     bg: str | None
     alt: str
     theme: dict[str, str]
+    optical: OpticalProfile
+    renderer: LatexRenderer
     spec: RenderSpec
     key: str
+    cell_width: float | None = None
+    cell_height: float | None = None
+
+
+def _mcp_opt_float(args: dict[str, object], name: str, lo: float, hi: float) -> float | None:
+    if name not in args or args[name] is None:
+        return None
+    val = args[name]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{name} must be a number")
+    fval = float(val)
+    if not math.isfinite(fval) or fval < lo or fval > hi:
+        raise ValueError(f"{name} must be between {lo:g} and {hi:g}")
+    return fval
 
 
 def _mcp_parse_latex_req(
     args: dict[str, object],
-    renderer_preamble_hash: str,
+    preamble: str,
+    no_cache: bool,
     theme: dict[str, str],
+    state: dict[str, object],
 ) -> tuple[_ParsedLatexReq | None, dict[str, object] | None]:
     raw = args.get("latex")
     if not isinstance(raw, str) or not raw.strip():
@@ -4174,22 +4944,51 @@ def _mcp_parse_latex_req(
     try:
         card = _mcp_bool(args, "card", True)
         light = _mcp_bool(args, "light", False)
-        dpi = _mcp_int(args, "dpi", 300, 72, 600)
+        dpi_arg = None if args.get("dpi") is None else _mcp_int(args, "dpi", 300, 72, 600)
         fg_arg = _mcp_hex(args, "fg")
         bg_arg = _mcp_hex(args, "bg")
         display_arg = None if args.get("display") is None else _mcp_bool(args, "display", True)
+        default_opt = bool(state.get("default_optical", True))
+        optical_flag = _mcp_bool(args, "optical", default_opt)
+        weight_arg = _mcp_opt_float(args, "weight", 0.7, 2.0)
+        if weight_arg is None and state.get("default_weight") is not None:
+            weight_arg = float(state["default_weight"])  # type: ignore[arg-type]
+        scale = _mcp_opt_float(args, "scale", 0.3, 4.0) or 1.0
+        cell_w = _mcp_opt_float(args, "cell_width", 2.0, 256.0)
+        cell_h = _mcp_opt_float(args, "cell_height", 8.0, 256.0)
+        font_raw = args.get("font")
+        if font_raw is not None and not isinstance(font_raw, str):
+            raise ValueError("font must be a string")
+        font_arg = font_raw if font_raw is not None else str(state.get("default_font") or "auto")
     except ValueError as exc:
         return None, _mcp_tool_error(str(exc))
 
     alt = _mcp_alt_text(args.get("title"), "Rendered LaTeX")
     fg = fg_arg or (DEFAULT_LIGHT_FG if light else theme["FG"])
     bg = bg_arg or (DEFAULT_LIGHT_BG if light else None)
+    eff_light = light or (bg is not None and not is_dark_hex(bg)) or (fg_arg is not None and is_dark_hex(fg))
+    opt, oerr = resolve_optical_profile(font_arg, weight_arg, optical=optical_flag, is_light=eff_light)
+    if oerr or opt is None:
+        return None, _mcp_tool_error(oerr or "invalid optical font configuration")
+
     inner, forced_disp, is_env = strip_outer_delims(raw)
     if not inner:
         return None, _mcp_tool_error("latex expression is empty")
     disp = display_arg if display_arg is not None else (True if forced_disp is None else forced_disp)
-    spec = RenderSpec(inner, disp or is_env, is_env, dpi, fg, renderer_preamble_hash)
-    return _ParsedLatexReq(inner, disp, is_env, card, dpi, fg, bg, alt, theme, spec, _spec_key(spec)), None
+    is_disp_like = disp or is_env
+    if dpi_arg is not None:
+        dpi = dpi_arg
+    elif cell_h is not None:
+        dpi = opt.display_dpi(cell_h, scale) if is_disp_like else opt.inline_dpi(cell_h, scale)
+    else:
+        dpi = 300
+
+    renderer = _mcp_get_renderer(state, fg, preamble, no_cache, optical=opt)
+    spec = RenderSpec(inner, is_disp_like, is_env, dpi, fg, renderer.preamble_hash)
+    return _ParsedLatexReq(
+        inner, disp, is_env, card, dpi, fg, bg, alt, theme, opt, renderer, spec, _spec_key(spec),
+        cell_width=cell_w, cell_height=cell_h,
+    ), None
 
 
 def _mcp_finish_latex_req(
@@ -4198,6 +4997,15 @@ def _mcp_finish_latex_req(
     no_cache: bool,
     need_image: bool,
 ) -> dict[str, object]:
+    is_diag = _is_diagram_expr(req.inner, req.is_env)
+    eff_weight = 1.0 if is_diag else req.optical.weight
+    align_inline = (
+        not req.card
+        and not req.disp
+        and not req.is_env
+        and req.cell_width is not None
+        and req.cell_height is not None
+    )
     if not req.card and req.bg is None:
         pad = 2 if (req.disp or req.is_env) else 0
         crop: bool | None = None if (req.disp or req.is_env) else False
@@ -4205,7 +5013,11 @@ def _mcp_finish_latex_req(
         pad = None
         crop = None
     out_path, png_bytes, (w, h) = _mcp_write_render_png(
-        glyph, req.bg, req.card, req.theme, no_cache, pad=pad, crop=crop, need_bytes=need_image,
+        glyph, req.bg, req.card, req.theme, no_cache,
+        pad=pad, crop=crop, need_bytes=need_image, weight=eff_weight,
+        cell_width=req.cell_width if align_inline else None,
+        cell_height=req.cell_height if align_inline else None,
+        baseline_ratio=req.optical.baseline_ratio if align_inline else None,
     )
     _mcp_record_render(out_path, kind="latex", title=req.alt, width=w, height=h, dpi=req.dpi, source=req.inner)
     note = f"Saved PNG ({w}x{h}): {out_path}\nMarkdown: ![{req.alt}]({out_path.as_uri()})"
@@ -4224,14 +5036,13 @@ def _mcp_handle_render_latex(
 ) -> dict[str, object]:
     theme = load_theme()
     preamble = _mcp_load_preamble(extra_preamble_path)
-    renderer = _mcp_get_renderer(state, theme["FG"], preamble, no_cache)
-    req, err_res = _mcp_parse_latex_req(args, renderer.preamble_hash, theme)
+    req, err_res = _mcp_parse_latex_req(args, preamble, no_cache, theme, state)
     if err_res is not None or req is None:
         return err_res or _mcp_tool_error("invalid latex request")
 
-    glyph = renderer.lookup_cached(req.spec)
+    glyph = req.renderer.lookup_cached(req.spec)
     if glyph is None:
-        glyphs, errors = renderer.render_batch([req.spec])
+        glyphs, errors = req.renderer.render_batch([req.spec])
         glyph = glyphs.get(req.key)
         if glyph is None:
             return _mcp_tool_error(errors.get(req.key, "LaTeX render failed"))
@@ -4245,35 +5056,37 @@ def _mcp_handle_render_latex_batch(
     state: dict[str, object],
     emit: Callable[[object, dict[str, object]], None],
 ) -> None:
-    """Serve cached LaTeX requests immediately and compile all misses in one batched call."""
+    """Serve cached LaTeX requests immediately and compile all misses batched per font/renderer."""
     theme = load_theme()
     preamble = _mcp_load_preamble(extra_preamble_path)
-    renderer = _mcp_get_renderer(state, theme["FG"], preamble, no_cache)
     need_image = _mcp_include_inline_image()
 
-    pending: list[tuple[object, _ParsedLatexReq]] = []
-    specs: list[RenderSpec] = []
+    groups: dict[str, tuple[LatexRenderer, list[tuple[object, _ParsedLatexReq]], list[RenderSpec]]] = {}
     for req_id, args in items:
-        req, err_res = _mcp_parse_latex_req(args, renderer.preamble_hash, theme)
+        req, err_res = _mcp_parse_latex_req(args, preamble, no_cache, theme, state)
         if err_res is not None or req is None:
             emit(req_id, err_res or _mcp_tool_error("invalid latex request"))
             continue
-        cached = renderer.lookup_cached(req.spec)
+        cached = req.renderer.lookup_cached(req.spec)
         if cached is not None:
             emit(req_id, _mcp_finish_latex_req(req, cached, no_cache, need_image))
             continue
-        pending.append((req_id, req))
-        specs.append(req.spec)
+        gk = req.renderer.preamble_hash
+        bucket = groups.get(gk)
+        if bucket is None:
+            bucket = (req.renderer, [], [])
+            groups[gk] = bucket
+        bucket[1].append((req_id, req))
+        bucket[2].append(req.spec)
 
-    if not pending:
-        return
-    glyphs, errors = renderer.render_batch(specs)
-    for req_id, req in pending:
-        glyph = glyphs.get(req.key)
-        if glyph is None:
-            emit(req_id, _mcp_tool_error(errors.get(req.key, "LaTeX render failed")))
-        else:
-            emit(req_id, _mcp_finish_latex_req(req, glyph, no_cache, need_image))
+    for renderer, pending, specs in groups.values():
+        glyphs, errors = renderer.render_batch(specs)
+        for req_id, req in pending:
+            glyph = glyphs.get(req.key)
+            if glyph is None:
+                emit(req_id, _mcp_tool_error(errors.get(req.key, "LaTeX render failed")))
+            else:
+                emit(req_id, _mcp_finish_latex_req(req, glyph, no_cache, need_image))
 
 
 def _mcp_handle_render_tikz(
@@ -4296,6 +5109,13 @@ def _mcp_handle_render_tikz(
         border = _mcp_float(args, "border", 0.0, 72.0)
         fg_arg = _mcp_hex(args, "fg")
         bg_arg = _mcp_hex(args, "bg")
+        default_opt = bool(state.get("default_optical", True))
+        optical_flag = _mcp_bool(args, "optical", default_opt)
+        explicit_weight = _mcp_opt_float(args, "weight", 0.7, 2.0)
+        font_raw = args.get("font")
+        if font_raw is not None and not isinstance(font_raw, str):
+            raise ValueError("font must be a string")
+        font_arg = font_raw if font_raw is not None else str(state.get("default_font") or "auto")
     except ValueError as exc:
         return _mcp_tool_error(str(exc))
 
@@ -4315,11 +5135,17 @@ def _mcp_handle_render_tikz(
     alt = _mcp_alt_text(args.get("title"), "Rendered TikZ diagram")
     theme = load_theme()
     preamble = _mcp_load_preamble(extra_preamble_path)
+    opt, oerr = resolve_optical_profile(font_arg, explicit_weight, optical=optical_flag, is_light=light)
+    if oerr or opt is None:
+        return _mcp_tool_error(oerr or "invalid font configuration")
+    tikz_base_pkgs = BASE_PACKAGES_NO_AMSSYMB if opt.font.replaces_amssymb else BASE_PACKAGES
+    if opt.font.preamble:
+        preamble = (opt.font.preamble + "\n" + preamble).strip() if preamble else opt.font.preamble
     job, perr = parse_tikz_source(raw, cli_libs=cli_libs, base_preamble=preamble, border_override=border)
     if perr or job is None:
         return _mcp_tool_error(perr or "failed to parse TikZ source")
 
-    fmt_path = _mcp_get_rich_fmt(state)
+    fmt_path = None if opt.font.replaces_amssymb else _mcp_get_rich_fmt(state)
     need_image = _mcp_include_inline_image()
     # When rendering inline for a local viewer (no card, no explicit bg, dark theme),
     # map white -> ltxbg so circuitikz/node white fills blend with the dark terminal.
@@ -4351,7 +5177,7 @@ def _mcp_handle_render_tikz(
             body, diag_pre, dpi, fg, job.border, theme, fmt_path,
             adapt_dark=adapt_dark, map_white=map_white, page_bg=eff_page_bg,
             no_cache=no_cache, need_glyph=True, vector_out=vec_path,
-            fallback_preamble=job.preamble, warm_addon_fmt=True,
+            fallback_preamble=job.preamble, warm_addon_fmt=True, base_packages=tikz_base_pkgs,
         )
         if glyph is not None and not no_cache and vec_path is None:
             with lk:
@@ -4370,12 +5196,13 @@ def _mcp_handle_render_tikz(
     content: list[dict[str, object]] = []
     notes: list[str] = []
     pad = 4 if (not card and bg is None) else None
+    tikz_weight = explicit_weight if explicit_weight is not None else 1.0
     for body, vec_path, glyph, err in compiled:
         if err or glyph is None:
             return _mcp_tool_error(err or "TikZ render failed")
 
         out_png, png_bytes, (w, h) = _mcp_write_render_png(
-            glyph, bg, card, theme, no_cache, pad=pad, need_bytes=need_image,
+            glyph, bg, card, theme, no_cache, pad=pad, need_bytes=need_image, weight=tikz_weight,
         )
         _mcp_record_render(out_png, kind="tikz", title=alt, width=w, height=h, dpi=dpi, source=body)
         if need_image:
@@ -4494,6 +5321,9 @@ def run_mcp_server(
     *,
     no_cache: bool,
     rebuild_fmt: bool,
+    default_font: str = "auto",
+    default_weight: float | None = None,
+    default_optical: bool = True,
 ) -> int:
     """Serve render_latex and render_tikz concurrently over stdio using MCP (JSON-RPC 2.0, NDJSON)."""
     in_stream = sys.stdin.buffer
@@ -4502,6 +5332,9 @@ def run_mcp_server(
     state: dict[str, object] = {
         "rebuild_latex": rebuild_fmt,
         "rebuild_rich": rebuild_fmt,
+        "default_font": default_font,
+        "default_weight": default_weight,
+        "default_optical": default_optical,
         "_lock": threading.Lock(),
     }
     send_lock = threading.Lock()
@@ -4761,6 +5594,10 @@ def build_parser(prog: str) -> argparse.ArgumentParser:
     p.add_argument("--card", action="store_true", help="With --copy/--out, render on a rounded theme-colored card")
     p.add_argument("-s", "--scale", type=float, default=1.0, help="Size multiplier relative to terminal cell (default: 1.0)")
     p.add_argument("--dpi", type=int, help="Explicit DPI (overrides auto cell-height scaling)")
+    p.add_argument("--font", default="auto", choices=("auto", *MATH_FONTS.keys()), help="Math font preset (default: auto, matched to terminal font)")
+    p.add_argument("--weight", type=float, metavar="N", help="Optical stroke-weight compensation (0.7–2.0; default: auto)")
+    p.add_argument("--no-optical", action="store_true", help="Disable optical font/size/weight matching and baseline measurement")
+    p.add_argument("--font-info", action="store_true", help="Print detected terminal font metrics, available math fonts, and exit")
     p.add_argument("--center", action="store_true", help="Center display equations horizontally")
     p.add_argument("--indent", type=int, default=2, help="Left indent (columns) for display equations (default: 2)")
     p.add_argument("-w", "--width", type=int, help="Wrap width for texmd (default: terminal width up to 110)")
@@ -4797,11 +5634,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(f"{prog}: {exc}\n")
         return 2
 
+    optical_enabled = not args.no_optical
+    eff_light = bool(args.light) or (bg is not None and not is_dark_hex(bg)) or (fg_arg is not None and is_dark_hex(fg))
+    opt, oerr = resolve_optical_profile(args.font, args.weight, optical=optical_enabled, is_light=eff_light)
+    if oerr or opt is None:
+        sys.stderr.write(f"{prog}: {oerr}\n")
+        return 2
+
+    if args.font_info:
+        print(format_font_info(opt, _available_math_fonts()))
+        return 0
+
     if args.mcp:
         if args.preamble and not args.preamble.is_file():
             sys.stderr.write(f"{prog}: preamble not found: {args.preamble}\n")
             return 2
-        return run_mcp_server(args.preamble, no_cache=args.no_cache, rebuild_fmt=args.rebuild_fmt)
+        return run_mcp_server(
+            args.preamble,
+            no_cache=args.no_cache,
+            rebuild_fmt=args.rebuild_fmt,
+            default_font=args.font,
+            default_weight=args.weight,
+            default_optical=optical_enabled,
+        )
 
     is_tikz = args.tikz or (prog == "tikz" and not args.filter and not args.md and not args.overlay)
     is_md = args.md or (prog == "texmd" and not args.tikz and not args.filter and not args.overlay)
@@ -4817,7 +5672,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         preamble_parts.append(args.preamble.read_text(encoding="utf-8", errors="ignore"))
     base_preamble = "\n".join(p.strip() for p in preamble_parts if p.strip())
 
-    renderer = LatexRenderer(fg=fg, preamble=base_preamble, no_cache=args.no_cache, rebuild_fmt=args.rebuild_fmt)
+    renderer = LatexRenderer(fg=fg, preamble=base_preamble, no_cache=args.no_cache, rebuild_fmt=args.rebuild_fmt, optical=opt)
 
     if args.rebuild_fmt and not args.inputs and not args.repl and not args.overlay and not args.filter and not args.md and not args.watch:
         if is_tikz:
@@ -4839,8 +5694,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     tm = get_term_metrics(force_kitty=args.force or args.overlay)
     scale = max(0.3, min(4.0, args.scale))
-    inline_dpi = args.dpi if args.dpi else max(72, round(5.2 * tm.ch * scale))
-    display_dpi = args.dpi if args.dpi else max(96, round(6.5 * tm.ch * scale))
+    inline_dpi = args.dpi if args.dpi else opt.inline_dpi(tm.ch, scale)
+    display_dpi = args.dpi if args.dpi else opt.display_dpi(tm.ch, scale)
 
     if is_tikz:
         if args.watch:
@@ -4860,13 +5715,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 scale=scale, indent=args.indent, center=args.center,
                 force_kitty=args.force, no_cache=args.no_cache, rebuild_fmt=args.rebuild_fmt,
             )
+        tikz_pre = (opt.font.preamble + "\n" + base_preamble).strip() if opt.font.preamble else base_preamble
+        tikz_base_pkgs = BASE_PACKAGES_NO_AMSSYMB if opt.font.replaces_amssymb else BASE_PACKAGES
+        tikz_weight = args.weight if args.weight is not None else 1.0
         return run_tikz(
-            prog, args.inputs, theme, base_preamble, tm,
+            prog, args.inputs, theme, tikz_pre, tm,
             cli_libs=args.lib, fg_arg=fg_arg, bg_arg=bg, light=args.light,
             raw_colors=args.raw_colors, border_override=args.border,
             scale=scale, dpi_arg=args.dpi, indent=args.indent, center=args.center,
             out_path=args.out, copy=args.copy, card=args.card,
             no_cache=args.no_cache, rebuild_fmt=args.rebuild_fmt,
+            base_packages=tikz_base_pkgs, replaces_amssymb=opt.font.replaces_amssymb,
+            weight=tikz_weight,
         )
 
     if args.overlay:
@@ -4898,7 +5758,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.tex:
                 raw = sys.stdin.read()
                 macros, body = extract_tex_preamble(raw)
-                r_use = LatexRenderer(fg, (base_preamble + "\n" + macros).strip(), args.no_cache) if macros else renderer
+                r_use = LatexRenderer(fg, (base_preamble + "\n" + macros).strip(), args.no_cache, optical=opt) if macros else renderer
                 rendered, _, errs = render_text_chunk(body, r_use, tm, inline_dpi, display_dpi, bg, args.indent, args.center, args.strict)
                 sys.stdout.write(rendered)
                 for e in errs:
@@ -4922,7 +5782,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.tex or pth.suffix.lower() == ".tex":
                 macros, raw = extract_tex_preamble(raw)
                 if macros:
-                    r_use = LatexRenderer(fg, (base_preamble + "\n" + macros).strip(), args.no_cache)
+                    r_use = LatexRenderer(fg, (base_preamble + "\n" + macros).strip(), args.no_cache, optical=opt)
             rendered, _, errs = render_text_chunk(raw, r_use, tm, inline_dpi, display_dpi, bg, args.indent, args.center, args.strict)
             sys.stdout.write(rendered)
             sys.stdout.flush()
@@ -4967,8 +5827,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(f"{prog}: {errors.get(key, 'render failed')}\n")
         return 1
 
+    eff_w = 1.0 if (_is_diagram_expr(inner, is_env) and args.weight is None) else renderer.weight
     if export_mode:
-        png = render_export_png(glyph, bg_hex=bg, card=args.card, theme=theme)
+        png = render_export_png(glyph, bg_hex=bg, card=args.card, theme=theme, weight=eff_w)
         if args.out:
             args.out.write_bytes(png)
             if not args.copy:
@@ -4986,11 +5847,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if disp or is_env:
-        png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg, indent=0 if args.center else args.indent)
+        png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg, indent=0 if args.center else args.indent, weight=eff_w)
         pad = " " * (max(0, (tm.cols - ic) // 2) if args.center else args.indent)
         sys.stdout.write(f"{pad}{kitty_image_seq(png, ic, ir)}\n")
     else:
-        png, ic, ir, _ = layout_inline_glyph(glyph, tm, bg_hex=bg)
+        png, ic, ir, _ = layout_inline_glyph(
+            glyph, tm, bg_hex=bg, baseline_ratio=renderer.baseline_ratio, weight=eff_w,
+        )
         sys.stdout.write(f"{kitty_image_seq(png, ic, ir)}\n")
     sys.stdout.flush()
     return 0
