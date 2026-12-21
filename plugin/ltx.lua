@@ -86,11 +86,52 @@ end, { desc = "Pick a recent ltx MCP render to preview" })
 
 vim.api.nvim_create_user_command("LtxToggle", function()
   ltx().inline_toggle(0)
-end, { desc = "Toggle inline ltx rendering in the current buffer" })
+end, { desc = "Toggle inline ltx rendering in the current buffer (closes side-by-side split)" })
+
+vim.api.nvim_create_user_command("LtxSplit", function(opts)
+  local arg = vim.trim(opts.args or ""):lower()
+  local pos = opts.bang and "below" or ((arg == "right" or arg == "below") and arg or nil)
+  ltx().split_open(0, { position = pos })
+end, {
+  nargs = "?",
+  bang = true,
+  complete = function()
+    return { "right", "below" }
+  end,
+  desc = "Open side-by-side rendered view for the current buffer (right or below; ! for below)",
+})
+
+vim.api.nvim_create_user_command("LtxSplitToggle", function(opts)
+  local arg = vim.trim(opts.args or ""):lower()
+  local pos = opts.bang and "below" or ((arg == "right" or arg == "below") and arg or nil)
+  ltx().split_toggle(0, { position = pos })
+end, {
+  nargs = "?",
+  bang = true,
+  complete = function()
+    return { "right", "below" }
+  end,
+  desc = "Toggle side-by-side rendered view for the current buffer (! for below)",
+})
+
+vim.api.nvim_create_user_command("LtxSplitStop", function()
+  ltx().split_close(0)
+end, { desc = "Close side-by-side rendered view for the current buffer" })
+
+vim.api.nvim_create_user_command("LtxMode", function(opts)
+  local arg = vim.trim(opts.args or ""):lower()
+  ltx().set_mode(arg, 0)
+end, {
+  nargs = 1,
+  complete = function()
+    return { "inline", "split", "side-by-side", "off" }
+  end,
+  desc = "Switch current buffer rendering mode (inline, split/side-by-side, or off)",
+})
 
 vim.api.nvim_create_user_command("LtxClear", function(opts)
   ltx().clear(0, opts.bang)
-end, { bang = true, desc = "Clear inline ltx renders in current buffer (! for all)" })
+end, { bang = true, desc = "Clear inline and side-by-side ltx renders in current buffer (! for all)" })
 
 vim.api.nvim_create_user_command("LtxClose", function()
   ltx().close()

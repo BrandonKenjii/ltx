@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ltx.constants import HISTORY_FILE
-from ltx.modes.filter import render_text_chunk
+from ltx.modes.filter import _term_font_args, render_text_chunk
+from ltx.render.composite import DocumentScene, copy_scene_to_clipboard
 from ltx.render.engine import LatexRenderer
 from ltx.render.layout import layout_display_glyph, layout_inline_glyph, render_export_png
 from ltx.render.types import RenderSpec, spec_key
@@ -22,6 +23,8 @@ class _ReplState:
     scale: float
     display_mode: bool = True
     last_spec: RenderSpec | None = None
+    auto_copy: bool = False
+    card: bool = False
 
 
 def _export_last(
@@ -88,8 +91,11 @@ def _handle_command(
             print(f"{red}{exc}{rst}")
     elif line in (":copy", ":card") or line.startswith(":save "):
         _export_last(line, st, renderer, bg_hex, theme, dim, red, grn, rst)
+    elif line == ":autocopy":
+        st.auto_copy = not st.auto_copy
+        print(f"{dim}auto-copy: {'on' if st.auto_copy else 'off'}{rst}")
     elif line == ":help":
-        print(f"{dim}:d display | :i inline | :scale N | :fg #hex | :copy | :card | :save FILE | :clear | :q{rst}")
+        print(f"{dim}:d display | :i inline | :autocopy | :scale N | :fg #hex | :copy | :card | :save FILE | :clear | :q{rst}")
     else:
         return None
     return "handled"
@@ -103,6 +109,9 @@ def run_repl(
     indent: int,
     center: bool,
     force_kitty: bool,
+    *,
+    auto_copy: bool = False,
+    card: bool = False,
 ) -> int:
     acc = ansi_fg(theme["ACCENT"])
     dim = ansi_fg(theme["FG_DARK"])
@@ -112,8 +121,8 @@ def run_repl(
     # Wrap ANSI escapes in \001/\002 so readline calculates prompt width accurately
     prompt = f"\x01{acc}\x02ltx\x01{rst}\x02 \x01{dim}\x02❯\x01{rst}\x02 "
 
-    st = _ReplState(scale=scale)
-    print(f"{acc}ltx{rst} {dim}interactive LaTeX · :d display · :i inline · :copy · :scale N · :fg #hex · :clear · :q{rst}")
+    st = _ReplState(scale=scale, auto_copy=auto_copy, card=card)
+    print(f"{acc}ltx{rst} {dim}interactive LaTeX · :d display · :i inline · :autocopy · :copy · :scale N · :fg #hex · :clear · :q{rst}")
 
     with readline_history(HISTORY_FILE):
         while True:
@@ -139,11 +148,23 @@ def run_repl(
             display_dpi = max(96, min(600, round(renderer.display_dpi_factor * tm.ch * st.scale)))
             spans = scan_math(line)
             if spans and not (len(spans) == 1 and spans[0].start == 0 and spans[0].end == len(line)):
-                rendered, _, errs = render_text_chunk(line + "\n", renderer, tm, inline_dpi, display_dpi, bg_hex, indent, center, True)
+                scene = DocumentScene()
+                rendered, _, errs = render_text_chunk(
+                    line + "\n", renderer, tm, inline_dpi, display_dpi, bg_hex, indent, center, True,
+                    collector=scene.items if st.auto_copy else None,
+                )
                 sys.stdout.write(rendered)
                 sys.stdout.flush()
                 for e in errs:
                     print(f"{red}{e}{rst}")
+                if st.auto_copy:
+                    font_path, cell_pct = _term_font_args(renderer)
+                    ok, msg = copy_scene_to_clipboard(
+                        scene, tm, theme, fg=renderer.fg, bg_hex=bg_hex, card=st.card,
+                        baseline_ratio=renderer.baseline_ratio,
+                        term_font_path=font_path, cell_height_pct=cell_pct,
+                    )
+                    print(f"{grn if ok else red}{msg.lower()}{rst}")
                 continue
 
             inner, forced_disp, is_env = strip_outer_delims(line)
@@ -158,16 +179,19 @@ def run_repl(
             st.last_spec = spec
             if not tm.is_kitty:
                 print(inner)
-                continue
-            eff_w = 1.0 if is_diagram_expr(inner, is_env) else renderer.weight
-            if disp or is_env:
-                png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=eff_w)
-                pad = " " * (max(0, (tm.cols - ic) // 2) if center else indent)
-                sys.stdout.write(f"{pad}{kitty_image_seq(png, ic, ir)}\n")
             else:
-                png, ic, ir, _ = layout_inline_glyph(
-                    glyph, tm, bg_hex=bg_hex, baseline_ratio=renderer.baseline_ratio, weight=eff_w,
-                )
-                sys.stdout.write(f"{' ' * indent}{kitty_image_seq(png, ic, ir)}\n")
-            sys.stdout.flush()
+                eff_w = 1.0 if is_diagram_expr(inner, is_env) else renderer.weight
+                if disp or is_env:
+                    png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=eff_w)
+                    pad = " " * (max(0, (tm.cols - ic) // 2) if center else indent)
+                    sys.stdout.write(f"{pad}{kitty_image_seq(png, ic, ir)}\n")
+                else:
+                    png, ic, ir, _ = layout_inline_glyph(
+                        glyph, tm, bg_hex=bg_hex, baseline_ratio=renderer.baseline_ratio, weight=eff_w,
+                    )
+                    sys.stdout.write(f"{' ' * indent}{kitty_image_seq(png, ic, ir)}\n")
+                sys.stdout.flush()
+
+            if st.auto_copy:
+                _export_last(":card" if st.card else ":copy", st, renderer, bg_hex, theme, dim, red, grn, rst)
     return 0

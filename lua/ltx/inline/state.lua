@@ -10,6 +10,12 @@ local M = {}
 
 ---@class LtxInlineState
 ---@field buf integer
+---@field source_buf? integer Source buffer when rendering a mirrored side-by-side split
+---@field always_conceal? boolean Keep images concealed/rendered regardless of cursor position
+---@field card? boolean Optional card override for mirrored split buffers
+---@field max_width? integer Optional max image width override
+---@field max_height? integer Optional max image height override
+---@field debounce_ms? integer Optional debounce override
 ---@field group integer
 ---@field timer? uv.uv_timer_t
 ---@field items table<string, LtxInlineItem>
@@ -36,10 +42,18 @@ M.states = {} ---@type table<integer, LtxInlineState>
 
 ---@param buf integer
 ---@param group integer
+---@param opts? { source_buf?: integer, always_conceal?: boolean, card?: boolean, max_width?: integer, max_height?: integer, debounce_ms?: integer }
 ---@return LtxInlineState
-function M.new_state(buf, group)
+function M.new_state(buf, group, opts)
+  opts = opts or {}
   return {
     buf = buf,
+    source_buf = opts.source_buf,
+    always_conceal = opts.always_conceal == true,
+    card = opts.card,
+    max_width = opts.max_width,
+    max_height = opts.max_height,
+    debounce_ms = opts.debounce_ms,
     group = group,
     timer = nil,
     items = {},

@@ -14,6 +14,15 @@ from ltx.render.cache import load_cache_entry, save_cache_entry
 from ltx.render.pdf import compile_rich_pdf, pdf_to_svg, rasterize_pdf
 from ltx.render.types import RenderedGlyph
 from ltx.theme import is_dark_hex
+from ltx.tikz.incremental import (
+    SlotPlan,
+    plan_slots,
+    prepare_pgfplots_cache,
+    save_layer_template,
+    save_pgfplots_captures,
+    slot_preamble,
+    try_patch_from_layer_cache,
+)
 from ltx.util import atomic_tmp, get_pil, named_lock
 
 _inflight_tikz_guard = threading.Lock()
@@ -94,6 +103,7 @@ def _obtain_pdf(
     want_compressed_pdf: bool,
     warm_addon_fmt: bool,
     base_packages: str,
+    slot_plan: SlotPlan | None = None,
 ) -> tuple[Path | None, str]:
     cached_pdf = PDF_CACHE_DIR / f"{pdf_key}.pdf"
     local_pdf = tp / "doc.pdf"
@@ -112,14 +122,48 @@ def _obtain_pdf(
             hit = _copy_cached_pdf(cached_pdf, local_pdf)
             if hit is not None:
                 return hit, ""
+
+        use_slots = (slot_plan is not None) and (not no_cache) and (not want_compressed_pdf)
+        base_body = slot_plan.tagged_body if (use_slots and slot_plan is not None) else body
+        plot_plan = prepare_pgfplots_cache(base_body, preamble, tp) if not no_cache else None
+        compile_body = plot_plan.body if plot_plan is not None else base_body
+        pre_extras: list[str] = []
+        if use_slots:
+            pre_extras.append(slot_preamble())
+        if plot_plan is not None and plot_plan.preamble_extra:
+            pre_extras.append(plot_plan.preamble_extra)
+        compile_pre = ("\n".join(pre_extras) + "\n" + preamble).strip() if pre_extras else preamble
+        instrumented = use_slots or (plot_plan is not None)
+
         pdf, err = compile_rich_pdf(
-            body, preamble, fg, border, fmt_path, td,
+            compile_body, compile_pre, fg, border, fmt_path, td,
             theme=theme, adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
             timeout=30, compress_pdf=want_compressed_pdf, warm_addon_fmt=warm_addon_fmt,
             base_packages=base_packages,
         )
+        used_instrumented = instrumented
+        if pdf is None and instrumented:
+            # Never let slot/plot instrumentation break a valid TikZ compile
+            used_instrumented = False
+            pdf, err = compile_rich_pdf(
+                body, preamble, fg, border, fmt_path, td,
+                theme=theme, adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
+                timeout=30, compress_pdf=want_compressed_pdf, warm_addon_fmt=warm_addon_fmt,
+                base_packages=base_packages,
+            )
         if pdf is None:
             return None, err
+
+        if used_instrumented:
+            if plot_plan is not None:
+                save_pgfplots_captures(plot_plan, tp)
+            if use_slots and slot_plan is not None:
+                save_layer_template(
+                    slot_plan, pdf, preamble, fg, border, theme,
+                    adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
+                    base_packages=base_packages,
+                )
+
         if use_pdf_cache:
             try:
                 PDF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -184,6 +228,16 @@ def _compile_tikz_once(
             if cached is not None:
                 return cached, ""
 
+        slot_plan = plan_slots(body) if (need_glyph and not no_cache and vector_out is None) else None
+        if slot_plan is not None:
+            patched = try_patch_from_layer_cache(
+                slot_plan, key, preamble, dpi, fg, border, theme,
+                adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
+                base_packages=base_packages,
+            )
+            if patched is not None:
+                return patched, ""
+
         with tempfile.TemporaryDirectory(prefix="ltx-tikz-") as td:
             tp = Path(td)
             pdf, err = _obtain_pdf(
@@ -191,6 +245,7 @@ def _compile_tikz_once(
                 adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
                 no_cache=no_cache, want_compressed_pdf=want_compressed_pdf,
                 warm_addon_fmt=warm_addon_fmt, base_packages=base_packages,
+                slot_plan=slot_plan,
             )
             if pdf is None:
                 return None, err

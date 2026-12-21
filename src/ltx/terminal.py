@@ -172,12 +172,30 @@ def kitty_image_seq(png_bytes: bytes, cols: int, rows: int) -> str:
 def copy_png_to_clipboard(png_bytes: bytes) -> bool:
     wl_copy = shutil.which("wl-copy")
     if wl_copy:
-        res = subprocess.run([wl_copy, "-t", "image/png"], input=png_bytes, capture_output=True)
-        return res.returncode == 0
+        try:
+            res = subprocess.run(
+                [wl_copy, "-t", "image/png"],
+                input=png_bytes,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            return res.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
     xclip = shutil.which("xclip")
     if xclip:
-        res = subprocess.run([xclip, "-selection", "clipboard", "-t", "image/png"], input=png_bytes, capture_output=True)
-        return res.returncode == 0
+        try:
+            res = subprocess.run(
+                [xclip, "-selection", "clipboard", "-t", "image/png"],
+                input=png_bytes,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            return res.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
     return False
 
 

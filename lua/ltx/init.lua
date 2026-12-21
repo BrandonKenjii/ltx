@@ -3,6 +3,7 @@ local config = require("ltx.config")
 local display = require("ltx.display")
 local inline = require("ltx.inline")
 local scan = require("ltx.scan")
+local split = require("ltx.split")
 local ui = require("ltx.ui")
 
 local M = {}
@@ -218,6 +219,7 @@ end
 
 ---@param buf? integer
 function M.inline_enable(buf)
+  split.close(buf)
   inline.enable(buf)
 end
 
@@ -228,16 +230,63 @@ end
 
 ---@param buf? integer
 function M.inline_toggle(buf)
+  if not inline.is_enabled(buf) then
+    split.close(buf)
+  end
   local on = inline.toggle(buf)
   vim.notify("ltx inline rendering: " .. (on and "ON" or "OFF"), vim.log.levels.INFO)
+end
+
+---@param buf? integer
+---@param opts? { position?: "right"|"below", focus?: boolean }
+function M.split_open(buf, opts)
+  split.open(buf, opts)
+end
+
+---@param buf? integer
+function M.split_close(buf)
+  split.close(buf)
+end
+
+---@param buf? integer
+---@param opts? { position?: "right"|"below", focus?: boolean }
+function M.split_toggle(buf, opts)
+  local on = split.toggle(buf, opts)
+  vim.notify("ltx side-by-side: " .. (on and "ON" or "OFF"), vim.log.levels.INFO)
+end
+
+---@param mode "inline"|"split"|"side-by-side"|"off"
+---@param buf? integer
+---@param opts? { position?: "right"|"below", focus?: boolean }
+function M.set_mode(mode, buf, opts)
+  local m = (mode or ""):lower()
+  if m == "inline" then
+    split.close(buf)
+    if inline.enable(buf) then
+      vim.notify("ltx mode: inline", vim.log.levels.INFO)
+    end
+  elseif m == "split" or m == "side-by-side" then
+    inline.disable(buf)
+    if split.open(buf, opts) then
+      vim.notify("ltx mode: side-by-side", vim.log.levels.INFO)
+    end
+  elseif m == "off" then
+    split.close(buf)
+    inline.disable(buf)
+    vim.notify("ltx mode: off", vim.log.levels.INFO)
+  else
+    vim.notify("ltx.nvim: invalid mode (use inline, split, or off)", vim.log.levels.ERROR)
+  end
 end
 
 ---@param buf? integer
 ---@param all? boolean
 function M.clear(buf, all)
   if all then
+    split.close_all()
     inline.clear_all()
   else
+    split.close(buf)
     inline.disable(buf)
   end
 end
@@ -257,6 +306,8 @@ function M.status()
     env = display.env(),
     term_size = display.term_size(),
     watching = ui.is_watching(),
+    inline_active = inline.is_enabled(0),
+    split_active = split.is_enabled(0),
     render_dir = config.get().render_dir,
   }
 end

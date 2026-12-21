@@ -23,6 +23,16 @@
 ---@field max_height number Maximum height in terminal cells
 ---@field debounce_ms number Debounce interval for buffer edits and scrolling
 
+---@class LtxSplitConfig
+---@field position "right"|"below" Split placement for side-by-side rendered view
+---@field width number Fraction of editor columns (<= 1) or absolute columns (> 1)
+---@field height number Fraction of editor lines (<= 1) or absolute lines (> 1)
+---@field sync_scroll boolean Keep source and rendered pane aligned on scroll/cursor movement
+---@field card boolean Render spans on rounded cards (false = transparent)
+---@field max_width number Maximum image width in terminal cells (clamped to split width)
+---@field max_height number Maximum image height in terminal cells
+---@field debounce_ms number Debounce interval for source buffer edits
+
 ---@class LtxConfig
 ---@field cmd string[] Command to launch the ltx MCP stdio server
 ---@field render_dir string Directory where ltx --mcp writes rendered PNGs and metadata
@@ -43,6 +53,7 @@
 ---@field preview LtxPreviewConfig
 ---@field watch LtxWatchConfig
 ---@field inline LtxInlineConfig
+---@field split LtxSplitConfig
 
 local M = {}
 
@@ -88,6 +99,16 @@ M.defaults = {
     max_width = 80,
     max_height = 24,
     debounce_ms = 200,
+  },
+  split = {
+    position = "right",
+    width = 0.5,
+    height = 0.4,
+    sync_scroll = true,
+    card = false,
+    max_width = 80,
+    max_height = 24,
+    debounce_ms = 150,
   },
 }
 

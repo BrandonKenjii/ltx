@@ -32,8 +32,8 @@ local function warn_snacks_once()
   end
 end
 
-local function collect_wanted(buf, spans, tex_preamble, sz, cfg, win_text_w, vis_from, vis_to)
-  local cfg_max_cols = cfg.inline.max_width or 80
+local function collect_wanted(src_buf, spans, tex_preamble, sz, cfg, win_text_w, vis_from, vis_to, max_width_override)
+  local cfg_max_cols = max_width_override or cfg.inline.max_width or 80
   local wanted = {} ---@type table<string, LtxWantedSpan>
   local wanted_list = {} ---@type LtxWantedSpan[]
   for _, span in ipairs(spans) do
@@ -47,7 +47,7 @@ local function collect_wanted(buf, spans, tex_preamble, sz, cfg, win_text_w, vis
       then
         src = tex_preamble .. "\n" .. src
       end
-      local layout = state.span_layout(buf, span)
+      local layout = state.span_layout(src_buf, span)
       local span_max_cols = math.min(cfg_max_cols, math.max(8, win_text_w - layout.indent - 1))
       local ckey = state.content_key(span, src, sz, cfg)
       local key = state.span_key(span, ckey)
@@ -110,7 +110,8 @@ local function take_reusable(reusable, w)
   return best_i and table.remove(bucket, best_i) or nil
 end
 
-local function request_span(buf, st, w, tick, max_rows, sz, cfg)
+local function request_span(buf, src_buf, st, w, tick, max_rows, sz, cfg)
+  local use_card = st.card ~= nil and st.card or cfg.inline.card
   local item = {
     key = w.key,
     content_key = w.content_key,
@@ -123,7 +124,7 @@ local function request_span(buf, st, w, tick, max_rows, sz, cfg)
 
   local function on_done(err, res)
     local cur = states[buf]
-    if not cur or cur.items[w.key] ~= item or not vim.api.nvim_buf_is_valid(buf) then
+    if not cur or cur.items[w.key] ~= item or not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_buf_is_valid(src_buf) then
       return
     end
     item.pending = false
@@ -131,12 +132,16 @@ local function request_span(buf, st, w, tick, max_rows, sz, cfg)
       cur.items[w.key] = nil
       return
     end
-    if vim.api.nvim_buf_get_changedtick(buf) ~= tick then
+    if vim.api.nvim_buf_get_changedtick(src_buf) ~= tick then
       cur.items[w.key] = nil
-      schedule_refresh(buf, vim.fn.mode():sub(1, 1) == "i" and nil or 10)
+      if not cur.always_conceal then
+        schedule_refresh(buf, vim.fn.mode():sub(1, 1) == "i" and nil or 10)
+      end
       return
     end
     local latest_cfg = config.get()
+    local latest_conceal = cur.always_conceal or latest_cfg.inline.conceal
+    local latest_card = cur.card ~= nil and cur.card or latest_cfg.inline.card
     local p = display.place(buf, res.path, {
       mode = "inline",
       start_row = w.span.start_row,
@@ -147,10 +152,10 @@ local function request_span(buf, st, w, tick, max_rows, sz, cfg)
       max_rows = max_rows,
       indent = w.layout.indent,
       standalone = w.layout.standalone,
-      conceal = latest_cfg.inline.conceal,
+      conceal = latest_conceal,
       inline_single = w.layout.inline_single,
-      fit_inline_row = w.layout.inline_single and latest_cfg.inline.card == true,
-      hidden = conceal.overlaps_cursor(buf, w.span, latest_cfg),
+      fit_inline_row = w.layout.inline_single and latest_card == true,
+      hidden = (not cur.always_conceal) and conceal.overlaps_cursor(buf, w.span, latest_cfg),
       px_w = res.width,
       px_h = res.height,
       pixel_scale = 1.0,
@@ -164,11 +169,11 @@ local function request_span(buf, st, w, tick, max_rows, sz, cfg)
 
   if w.span.kind == "tikz" then
     local dpi = cfg.tikz_dpi or display.auto_dpi("tikz", true)
-    client.render_tikz(w.src, { card = cfg.inline.card, dpi = dpi, title = w.span.title or "TikZ" }, on_done)
+    client.render_tikz(w.src, { card = use_card, dpi = dpi, title = w.span.title or "TikZ" }, on_done)
   else
     local req_opts = {
       display = w.span.display,
-      card = cfg.inline.card,
+      card = use_card,
       title = w.span.title or "LaTeX",
       scale = cfg.scale,
       cell_width = sz.cell_width,
@@ -189,16 +194,22 @@ function M.refresh(buf)
   if not st or not vim.api.nvim_buf_is_valid(buf) then
     return
   end
+  local src_buf = st.source_buf or buf
+  if not vim.api.nvim_buf_is_valid(src_buf) then
+    return
+  end
   local vis_from, vis_to, win_text_w = state.visible_bounds(buf)
   if vis_to < vis_from then
     return
   end
 
-  conceal.apply_level(st, buf)
+  if not st.always_conceal then
+    conceal.apply_level(st, buf)
+  end
 
   local cfg = config.get()
-  local total = vim.api.nvim_buf_line_count(buf)
-  local tick = vim.api.nvim_buf_get_changedtick(buf)
+  local total = vim.api.nvim_buf_line_count(src_buf)
+  local tick = vim.api.nvim_buf_get_changedtick(src_buf)
   local full_scan = total <= state.EAGER_MAX_LINES
   local scan_start = full_scan and 1 or math.max(1, vis_from - 200)
   local scan_end = full_scan and total or math.min(total, vis_to + 200)
@@ -206,22 +217,22 @@ function M.refresh(buf)
   st.last_win_text_w = win_text_w
   st.last_tick = tick
 
-  local lines = vim.api.nvim_buf_get_lines(buf, scan_start - 1, scan_end, false)
+  local lines = vim.api.nvim_buf_get_lines(src_buf, scan_start - 1, scan_end, false)
   local spans = scan.find_spans(lines, {
     line_offset = scan_start - 1,
-    filetype = vim.bo[buf].filetype,
+    filetype = vim.bo[src_buf].filetype,
     from_row = full_scan and 1 or vis_from,
     to_row = full_scan and total or vis_to,
   })
 
-  local tex_preamble = scan.tex_preamble_for_buf(buf)
+  local tex_preamble = scan.tex_preamble_for_buf(src_buf)
   local sz = display.term_size()
-  local max_rows = cfg.inline.max_height or 24
-  local wanted, wanted_list = collect_wanted(buf, spans, tex_preamble, sz, cfg, win_text_w, vis_from, vis_to)
+  local max_rows = st.max_height or cfg.inline.max_height or 24
+  local wanted, wanted_list = collect_wanted(src_buf, spans, tex_preamble, sz, cfg, win_text_w, vis_from, vis_to, st.max_width)
   local reusable, to_drop = partition_stale(st, wanted)
 
   -- Group latex first so the MCP server's micro-batcher compiles all fast-path math in one pass.
-  local cur_row = vim.api.nvim_get_current_buf() == buf and vim.fn.line(".") or vis_from
+  local cur_row = vim.api.nvim_get_current_buf() == src_buf and vim.fn.line(".") or vis_from
   table.sort(wanted_list, function(a, b)
     if a.span.kind ~= b.span.kind then
       return a.span.kind == "latex"
@@ -239,6 +250,7 @@ function M.refresh(buf)
     return a.span.start_col < b.span.start_col
   end)
 
+  local use_conceal = st.always_conceal or cfg.inline.conceal
   for _, w in ipairs(wanted_list) do
     if not st.items[w.key] then
       local reused = take_reusable(reusable, w)
@@ -254,11 +266,11 @@ function M.refresh(buf)
           indent = w.layout.indent,
           standalone = w.layout.standalone,
           inline_single = w.layout.inline_single,
-          conceal = cfg.inline.conceal,
+          conceal = use_conceal,
         })
         st.items[w.key] = reused
       else
-        request_span(buf, st, w, tick, max_rows, sz, cfg)
+        request_span(buf, src_buf, st, w, tick, max_rows, sz, cfg)
       end
     end
   end
@@ -273,7 +285,9 @@ function M.refresh(buf)
       item.placement:close()
     end
   end
-  conceal.update(buf)
+  if not st.always_conceal then
+    conceal.update(buf)
+  end
 end
 
 schedule_refresh = function(buf, delay_ms)
@@ -284,7 +298,7 @@ schedule_refresh = function(buf, delay_ms)
   util.close_timer(st.timer)
   local t = uv.new_timer()
   st.timer = t
-  local delay = delay_ms ~= nil and delay_ms or (config.get().inline.debounce_ms or 200)
+  local delay = delay_ms ~= nil and delay_ms or (st.debounce_ms or config.get().inline.debounce_ms or 200)
   if t then
     t:start(delay, 0, function()
       util.close_timer(t)
@@ -437,6 +451,32 @@ function M.clear_all()
     M.disable(buf)
   end
   display.clear_all()
+end
+
+---@param view_buf integer
+---@param src_buf integer
+---@param opts? { card?: boolean, max_width?: integer, max_height?: integer, debounce_ms?: integer }
+---@return boolean
+function M.attach_mirrored(view_buf, src_buf, opts)
+  opts = opts or {}
+  if not vim.api.nvim_buf_is_valid(view_buf) or not vim.api.nvim_buf_is_valid(src_buf) then
+    return false
+  end
+  if not display.env().placeholders then
+    return false
+  end
+  local group = vim.api.nvim_create_augroup("ltx.mirrored." .. view_buf, { clear = true })
+  local st = state.new_state(view_buf, group, {
+    source_buf = src_buf,
+    always_conceal = true,
+    card = opts.card,
+    max_width = opts.max_width,
+    max_height = opts.max_height,
+    debounce_ms = opts.debounce_ms,
+  })
+  states[view_buf] = st
+  M.refresh(view_buf)
+  return true
 end
 
 ---@param buf? integer

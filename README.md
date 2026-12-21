@@ -13,7 +13,7 @@ Theme-synced inline LaTeX and TikZ renderer for [Kitty](https://sw.kovidgoyal.ne
 - **Persistent disk cache:** caches compiled PNGs and `.fmt` files in `~/.cache/ltx/`, keyed by expression, foreground color, DPI, preamble, and mode
 - **Smart scanning:** handles `$...$`, `\(...\)`, `$$...$$`, `\[...\]`, and standard math environments while skipping fenced code blocks, inline code spans, escaped `\$`, and currency like `$5`
 - **Theme sync:** reads colors from `~/.config/theme/current` (when present) or falls back to built-in defaults; override with `--fg` and `--bg`
-- **PNG export & clipboard:** save high-DPI (300 DPI default) transparent or rounded theme-colored card PNGs to a file or clipboard
+- **PNG export & clipboard:** save high-DPI (300 DPI default) transparent or rounded theme-colored card PNGs to a file, or copy rendered output to the clipboard with `-c`/`--copy` across `ltx`, `texcat`, `texmd`, `--overlay`, and `tikz` (composite text + math PNGs for documents and mixed prose; terminal output continues rendering alongside copy)
 - **MCP server for CLI agents:** run `ltx --mcp` for a zero-dependency stdio JSON-RPC 2.0 MCP server exposing `render_latex` and `render_tikz`, returning inline base64 PNG `image` blocks and cached card files
 - **Safe by default:** runs TeX with `-no-shell-escape`, `openin_any=p`, `openout_any=p`, Ghostscript with `-dSAFER`, and blocks dangerous TeX primitives (such as `\write18`, `\input`, `\include`, `\catcode`, and LuaTeX escapes)
 
@@ -137,7 +137,7 @@ Run `ltx` with no arguments on a TTY (or pass `-r` / `--repl`):
 ltx
 ```
 
-REPL commands: `:d` (display mode), `:i` (inline mode), `:scale N` (0.3–4.0), `:fg #hex`, `:copy`, `:card`, `:save FILE`, `:clear`, `:help`, `:q` (also `:quit` / `:exit`).
+REPL commands: `:d` (display mode), `:i` (inline mode), `:autocopy` (auto-copy each render to clipboard), `:scale N` (0.3–4.0), `:fg #hex`, `:copy`, `:card`, `:save FILE`, `:clear`, `:help`, `:q` (also `:quit` / `:exit`).
 
 ![Interactive ltx REPL rendering a Fourier transform, matrix, inline prose, and color-customized cancellation](assets/repl.png)
 
@@ -145,6 +145,7 @@ REPL commands: `:d` (display mode), `:i` (inline mode), `:scale N` (0.3–4.0), 
 
 ```sh
 texcat notes.md
+texcat -c notes.md          # render in terminal and copy composite PNG to clipboard
 texcat paper.tex
 cmd | texcat
 cmd | ltx
@@ -212,7 +213,7 @@ Add `ltx` to any MCP-compatible CLI agent configuration (pass `-p FILE` in `args
 
 This repository also ships a zero-dependency Neovim 0.10+ plugin (`plugin/ltx.lua`, `lua/ltx/`) that communicates with a persistent `ltx --mcp` process and displays PNGs via the Kitty graphics protocol (using Unicode placeholders on Kitty/Ghostty, `tmux` passthrough when applicable, chunked transfer over SSH, and a direct fallback where placeholders are unsupported). Requires `termguicolors`.
 
-It works both for **editing buffers** (floating previews and opt-in inline rendering of LaTeX/TikZ) and as a **live side-pane viewer** for external MCP clients (such as Antigravity CLI) that don't display MCP image blocks inline in chat.
+It works both for **editing buffers** (floating previews, inline rendering, or a live side-by-side rendered split pane) and as a **live side-pane viewer** for external MCP clients (such as Antigravity CLI) that don't display MCP image blocks inline in chat.
 
 Install with [`lazy.nvim`](https://github.com/folke/lazy.nvim):
 
@@ -221,10 +222,11 @@ Install with [`lazy.nvim`](https://github.com/folke/lazy.nvim):
   dir = vim.fn.expand("~/Projects/ltx"),
   name = "ltx.nvim",
   main = "ltx",
-  cmd = { "Ltx", "LtxTikz", "LtxWatch", "LtxWatchToggle", "LtxWatchStop", "LtxLatest", "LtxPick", "LtxToggle", "LtxClear", "LtxClose", "LtxRestart" },
+  cmd = { "Ltx", "LtxTikz", "LtxWatch", "LtxWatchToggle", "LtxWatchStop", "LtxLatest", "LtxPick", "LtxToggle", "LtxSplit", "LtxSplitToggle", "LtxSplitStop", "LtxMode", "LtxClear", "LtxClose", "LtxRestart" },
   opts = {
     -- cmd = { vim.fn.expand("~/Projects/ltx/ltx"), "--mcp" }, -- override if `ltx` on PATH is older
     -- inline = { auto = false }, -- opt-in; set `image.math.enabled = false` in snacks.nvim to avoid duplicates
+    -- split = { position = "right", width = 0.5, sync_scroll = true },
   },
 }
 ```
@@ -235,7 +237,10 @@ Commands:
 - `:LtxTikz [code]` (also `:'<,'>LtxTikz`, add `!` to pin) — preview bare TikZ or a diagram environment/buffer.
 - `:LtxWatch [split|float]` / `:LtxWatchToggle` / `:LtxWatchStop` — watch `~/.cache/ltx/renders/` live for renders triggered by Antigravity CLI or any other `ltx --mcp` client (add `!` for float). Inside the watch pane: `[`/`]` (or `k`/`j`) cycle history, `g` latest, `r` refresh, `s` toggle split/float, `y` yank path, `Enter` centered preview, `q` quit.
 - `:LtxLatest` (add `!` to pin) / `:LtxPick` — preview the most recent render or choose from recent renders.
-- `:LtxToggle` / `:LtxClear` (add `!` for all buffers) — toggle inline rendering in the current buffer (hides each image while the cursor is on its lines).
+- `:LtxToggle` — toggle inline rendering in the current buffer (hides each image while the cursor is on its lines; closes side-by-side split if open).
+- `:LtxSplit [right|below]` / `:LtxSplitToggle [right|below]` / `:LtxSplitStop` — open, toggle, or close a live side-by-side rendered view of the current buffer (add `!` for `below`; keeps the editable source buffer unconcealed and syncs edits/scroll; closes inline mode if open). Inside the split pane: `i`/`m` switch to inline, `s` toggle `right`/`below`, `r` refresh, `Enter` focus source, `q` close.
+- `:LtxMode inline|split|off` — switch the current buffer between `inline`, `split` (`side-by-side`), and `off`.
+- `:LtxClear` (add `!` for all buffers) — clear inline rendering and close side-by-side split(s).
 - `:LtxClose` / `:LtxRestart` / `:checkhealth ltx` — close preview float, restart the background `ltx --mcp` worker, or verify setup.
 
 ### CLI options
@@ -270,7 +275,7 @@ Commands:
 | `-p`, `--preamble FILE` | Additional LaTeX macro preamble file |
 | `--tex` | Extract macros and body from `\begin{document}...\end{document}` |
 | `-o`, `--out FILE` | Save rendered output to `FILE` (`.png`; `tikz` also supports `.svg` and `.pdf`) |
-| `-c`, `--copy` | Copy rendered PNG of a direct expression to clipboard |
+| `-c`, `--copy` | Copy rendered PNG to clipboard (composite text + math PNG in `texcat`/`texmd`/`--overlay`/prose; also renders to terminal unless `-o` is set; enables auto-copy in REPL) |
 | `--force` | Emit Kitty graphics sequences even if stdout is not a TTY |
 | `--strict` | Report LaTeX compile errors in filter mode |
 | `--no-cache` | Bypass cached PNGs |

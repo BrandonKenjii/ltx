@@ -176,7 +176,7 @@ def run_tikz(
     is_vector = out_path is not None and out_path.suffix.lower() in (".pdf", ".svg")
     dpi = dpi_arg if dpi_arg else (300 if export_mode else max(96, round(6.5 * tm.ch * scale)))
     fg, bg, adapt_dark, map_white, page_bg = resolve_tikz_colors(
-        theme, fg_arg, bg_arg, light, raw_colors, for_display=not export_mode, card=card,
+        theme, fg_arg, bg_arg, light, raw_colors, for_display=out_path is None, card=card,
     )
 
     tasks: list[_TikzTask] = []
@@ -226,7 +226,7 @@ def run_tikz(
             if t.vec_dest is not None:
                 sys.stderr.write(f"Saved {t.vec_dest}\n")
 
-        if not export_mode and glyph is not None:
+        if out_path is None and tm.is_kitty and glyph is not None:
             emit_tikz_glyph(glyph, tm, bg, indent, center, weight=weight)
 
     return 1 if had_err else 0

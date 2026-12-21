@@ -85,8 +85,11 @@ With \fBtikz\fR, watch input file(s) and re-render on save.
 Write rendered PNG (or SVG/PDF with \fBtikz\fR) to \fIFILE\fR.
 .TP
 .BR \-c ", " \-\-copy ", " \-\-card
-Copy PNG to clipboard (\fBwl\-copy\fR/\fBxclip\fR) or wrap on a rounded
-theme-colored card.
+Copy rendered PNG to clipboard (\fBwl\-copy\fR/\fBxclip\fR) or wrap on a rounded
+theme-colored card. Works across \fBltx\fR, \fBtexcat\fR, \fBtexmd\fR,
+\fB\-\-overlay\fR, and \fBtikz\fR; produces a composite text + math PNG for
+documents and mixed prose, continues rendering to the terminal unless \fB\-o\fR
+is set, and enables auto-copy in the REPL.
 .TP
 .BI \-s ", " \-\-scale " N" "\fR, " \-\-dpi " N"
 Scale relative to terminal cell height or set an explicit DPI.

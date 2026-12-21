@@ -119,6 +119,39 @@ def layout_inline_cell_png(
     return _encode_png(canvas), canvas_w, canvas_h
 
 
+def measure_glyph_cells(
+    glyph: RenderedGlyph,
+    tm: TermMetrics,
+    *,
+    display: bool,
+    indent: int = 2,
+    center: bool = False,
+    pad: tuple[int, int] = (6, 6),
+    reserve_rows: int = 3,
+) -> tuple[int, int, bool]:
+    """Compute (cols, rows, promoted_to_display) without encoding a PNG."""
+    cw, ch = tm.cw, tm.ch
+    if not display:
+        max_w = max(cw * 2, (tm.cols - 2) * cw)
+        if glyph.h > ch * MAX_INLINE_HEIGHT_RATIO or glyph.w + 4 > max_w:
+            c, r, _ = measure_glyph_cells(
+                glyph, tm, display=True, indent=2, center=False, pad=pad, reserve_rows=reserve_rows,
+            )
+            return c, r, True
+        avail_h = max(8, ch - 2)
+        w = max(1, round(glyph.w * (avail_h / glyph.h))) if glyph.h > avail_h else glyph.w
+        return max(1, (w + 4 + cw - 1) // cw), 1, False
+
+    pad_x, pad_y = pad
+    eff_indent = 0 if center else indent
+    max_w = max(cw * 8, (tm.cols - eff_indent - 1) * cw - pad_x * 2)
+    max_h = max(ch * 4, (tm.rows - reserve_rows) * ch - pad_y * 2)
+    scale = min(1.0, max_w / max(1, glyph.w), max_h / max(1, glyph.h))
+    w = max(1, round(glyph.w * scale)) if scale < 1.0 else glyph.w
+    h = max(1, round(glyph.h * scale)) if scale < 1.0 else glyph.h
+    return max(1, (w + pad_x * 2 + cw - 1) // cw), max(1, (h + pad_y * 2 + ch - 1) // ch), False
+
+
 def layout_display_glyph(
     glyph: RenderedGlyph,
     tm: TermMetrics,

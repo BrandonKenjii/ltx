@@ -73,7 +73,7 @@ def build_parser(prog: str) -> argparse.ArgumentParser:
     p.add_argument("-p", "--preamble", type=Path, help="Extra LaTeX macro preamble file")
     p.add_argument("--tex", action="store_true", help="Extract macros/body from \\begin{document}..\\\\end{document}")
     p.add_argument("-o", "--out", type=Path, help="Save rendered output to file (.png; tikz also supports .svg and .pdf)")
-    p.add_argument("-c", "--copy", action="store_true", help="Copy rendered PNG of direct expression to clipboard")
+    p.add_argument("-c", "--copy", action="store_true", help="Copy rendered PNG to clipboard (also renders to terminal; REPL enables auto-copy)")
     p.add_argument("--force", action="store_true", help="Emit Kitty graphics sequences even if stdout is not a TTY")
     p.add_argument("--strict", action="store_true", help="Report LaTeX compile errors in filter mode")
     p.add_argument("--no-cache", action="store_true", help="Bypass cached PNGs")
@@ -258,17 +258,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.overlay:
         from ltx.modes.overlay import run_overlay
 
-        return run_overlay(renderer, tm, theme, inline_dpi, display_dpi, bg, args.indent, args.center)
+        return run_overlay(
+            renderer, tm, theme, inline_dpi, display_dpi, bg, args.indent, args.center,
+            copy=args.copy, card=args.card,
+        )
 
     if args.repl or (not is_filter and not is_md and not args.inputs and sys.stdin.isatty()):
         from ltx.modes.repl import run_repl
 
-        return run_repl(renderer, theme, scale, bg, args.indent, args.center, args.force)
+        return run_repl(
+            renderer, theme, scale, bg, args.indent, args.center, args.force,
+            auto_copy=args.copy, card=args.card,
+        )
 
     if is_md:
         from ltx.modes.markdown import run_markdown
 
-        return run_markdown(prog, args.inputs, renderer, tm, inline_dpi, display_dpi, bg, args.indent, args.center, args.width)
+        return run_markdown(
+            prog, args.inputs, renderer, tm, inline_dpi, display_dpi, bg, args.indent, args.center, args.width,
+            copy=args.copy, card=args.card, theme=theme,
+        )
 
     if is_filter or (not args.inputs and not sys.stdin.isatty()):
         from ltx.modes.filter import run_filter
@@ -279,6 +288,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             inline_dpi=inline_dpi, display_dpi=display_dpi,
             bg_hex=bg, indent=args.indent, center=args.center,
             strict=args.strict, tex_mode=args.tex, no_cache=args.no_cache,
+            copy=args.copy, card=args.card, theme=theme,
         )
 
     from ltx.modes.direct import run_direct
