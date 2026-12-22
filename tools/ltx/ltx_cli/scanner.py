@@ -25,6 +25,15 @@ class MathSpan:
     is_whole_line: bool = False
 
 
+@dataclass(frozen=True)
+class FencedDiagramSpan:
+    start: int       # start index of opening fence in plain text
+    end: int         # end index of closing fence in plain text (before trailing \n)
+    code: str        # full TikZ source preserving preambles/libraries/styles
+    lang: str        # lowercase fence language tag
+    replace: bool = True  # True to replace fence with rendered diagram; False to append preview below
+
+
 def preceding_backslashes(text: str, pos: int) -> int:
     n = 0
     i = pos - 1
@@ -125,6 +134,29 @@ def _find_closing_double_dollar(text: str, start: int) -> int:
     return k
 
 
+def _find_matching_env_end(plain: str, env_name: str, search_start: int) -> int:
+    """Return index of matching `\\end{env_name}` handling nested same-name environments."""
+    begin_tok = f"\\begin{{{env_name}}}"
+    end_tok = f"\\end{{{env_name}}}"
+    depth = 1
+    pos = search_start
+    n = len(plain)
+    while pos < n and depth > 0:
+        next_end = _find_unescaped(plain, end_tok, pos, 1)
+        if next_end == -1:
+            return -1
+        next_begin = _find_unescaped(plain, begin_tok, pos, 1)
+        if next_begin != -1 and next_begin < next_end:
+            depth += 1
+            pos = next_begin + len(begin_tok)
+        else:
+            depth -= 1
+            if depth == 0:
+                return next_end
+            pos = next_end + len(end_tok)
+    return -1
+
+
 def _scan_backslash_math(plain: str, i: int) -> tuple[MathSpan | None, int]:
     nxt = plain[i + 1]
     if nxt in ("[", "("):
@@ -140,7 +172,7 @@ def _scan_backslash_math(plain: str, i: int) -> tuple[MathSpan | None, int]:
         em = ENV_BEGIN_RE.match(plain, i)
         if em and em.group(1) in MATH_ENVS:
             end_tok = f"\\end{{{em.group(1)}}}"
-            k = _find_unescaped(plain, end_tok, em.end(), 1)
+            k = _find_matching_env_end(plain, em.group(1), em.end())
             if k != -1:
                 end_pos = k + len(end_tok)
                 return MathSpan(i, end_pos, plain[i:end_pos].strip(), display=True, is_env=True), end_pos
@@ -208,7 +240,45 @@ def _annotate_whole_lines(plain: str, spans: list[MathSpan]) -> list[MathSpan]:
     return out
 
 
-def scan_math(plain: str) -> list[MathSpan]:
+_FENCED_MATH_LANGS = frozenset({"math"})
+_DEDICATED_DIAGRAM_LANGS = frozenset({"tikz", "tikzcd", "tikz-cd", "pgfplots", "circuitikz", "forest"})
+_FENCED_DIAGRAM_LANGS = _DEDICATED_DIAGRAM_LANGS | frozenset({"latex", "tex"})
+_TIKZ_CMD_RE = re.compile(
+    r"\\(?:draw|fill|filldraw|path|node|coordinate|shade|shadedraw|clip|foreach|addplot|"
+    r"usetikzlibrary|tikzset|tikzstyle|pgfplotsset|pgfmathsetmacro|pic|matrix|graph|tikz|"
+    r"arrow|ar|ctikzset|forestset|tdplot|tkz|chemfig)\b"
+)
+_STANDALONE_DOC_WRAP_RE = re.compile(
+    r"\\(?:centering|(?:begin|end)\{(?:document|figure\*?|center)\}(?:\[[^\]]*\])?)"
+)
+_DIRECTIVE_HEAD_RE = re.compile(
+    r"^(?:%.*|\\(?:documentclass|usepackage|usetikzlibrary|usepgflibrary|usepgfplotslibrary|"
+    r"useforestlibrary|standaloneconfig|tikzset|tikzstyle|pgfplotsset|ctikzset|forestset|"
+    r"pgfdeclarelayer|pgfsetlayers|definecolor|colorlet|newcommand|renewcommand|providecommand|"
+    r"DeclareMathOperator|DeclarePairedDelimiter|pgfmathsetmacro|pgfmathsetlengthmacro|"
+    r"pgfmathsetcount|tdplotsetmaincoords)\b.*)$"
+)
+
+
+def _fence_lang(plain: str, line_start: int, body_start: int, fc: str) -> str:
+    header = plain[line_start:body_start].strip().lstrip(fc).strip()
+    if not header:
+        return ""
+    return header.split()[0].lower()
+
+
+def _fence_body(plain: str, body_start: int, close_end: int, fc: str, count: int) -> str:
+    chunk = plain[body_start:close_end]
+    lines = chunk.splitlines()
+    if lines:
+        last_stripped = lines[-1].lstrip(" ")
+        if len(lines[-1]) - len(last_stripped) <= 3 and last_stripped.startswith(fc * count):
+            if last_stripped.lstrip(fc).strip(" \t") == "":
+                lines.pop()
+    return "\n".join(lines).strip()
+
+
+def scan_math(plain: str, *, include_fenced_math: bool = False) -> list[MathSpan]:
     """Scan plain text for inline and display LaTeX spans."""
     spans: list[MathSpan] = []
     n = len(plain)
@@ -226,7 +296,15 @@ def scan_math(plain: str) -> list[MathSpan]:
             fence = _find_fence_open(plain, i)
             if fence is not None:
                 fc, count, body_start = fence
-                i = _find_fence_close(plain, body_start, fc, count)
+                close_end = _find_fence_close(plain, body_start, fc, count)
+                if include_fenced_math and _fence_lang(plain, i, body_start, fc) in _FENCED_MATH_LANGS:
+                    body = _fence_body(plain, body_start, close_end, fc, count)
+                    if body:
+                        em = ENV_BEGIN_RE.match(body)
+                        is_env = bool(em and em.group(1) in MATH_ENVS and body.endswith(f"\\end{{{em.group(1)}}}"))
+                        span_end = close_end - 1 if close_end > i and plain[close_end - 1] == "\n" else close_end
+                        spans.append(MathSpan(i, span_end, body, display=True, is_env=is_env))
+                i = close_end
                 at_line_start = True
                 continue
         if ch not in (" ", "\t"):
@@ -251,6 +329,111 @@ def scan_math(plain: str) -> list[MathSpan]:
         i += 1
 
     return _annotate_whole_lines(plain, spans)
+
+
+def scan_fenced_diagrams(plain: str) -> list[FencedDiagramSpan]:
+    """Find TikZ/diagram code inside fenced ```tikz/```tikzcd/```pgfplots/```latex blocks.
+
+    Preserves the full TikZ source (including `\\usetikzlibrary`, `\\tikzset`, `\\usepackage`,
+    `\\definecolor`, `\\documentclass{standalone}`, etc.) so the internal `tikz` renderer
+    can compile it cleanly.
+    """
+    found: list[FencedDiagramSpan] = []
+    n = len(plain)
+    pos = 0
+    while pos < n:
+        fence = _find_fence_open(plain, pos)
+        if fence is not None:
+            fc, count, body_start = fence
+            close_end = _find_fence_close(plain, body_start, fc, count)
+            lang = _fence_lang(plain, pos, body_start, fc)
+            if lang in _FENCED_DIAGRAM_LANGS:
+                body = _fence_body(plain, body_start, close_end, fc, count)
+                if body:
+                    prepared = _prepare_fenced_diagram(body, lang)
+                    if prepared is not None:
+                        code, replace = prepared
+                        span_end = close_end - 1 if close_end > pos and plain[close_end - 1] == "\n" else close_end
+                        found.append(FencedDiagramSpan(pos, span_end, code, lang, replace=replace))
+            pos = close_end
+            continue
+        nl = plain.find("\n", pos)
+        pos = n if nl == -1 else nl + 1
+    return found
+
+
+def _has_diagram_env(body: str) -> bool:
+    for em in ENV_BEGIN_RE.finditer(body):
+        env_name = em.group(1)
+        if env_name in ALL_DIAGRAM_ENVS:
+            if _find_matching_env_end(body, env_name, em.end()) != -1:
+                return True
+    return False
+
+
+def _strip_diagram_envs(body: str) -> str:
+    """Remove all top-level diagram environments from `body` to inspect surrounding text."""
+    out: list[str] = []
+    n = len(body)
+    i = 0
+    while i < n:
+        if body[i] == "\\" and body.startswith("\\begin{", i) and not is_escaped(body, i):
+            em = ENV_BEGIN_RE.match(body, i)
+            if em and em.group(1) in ALL_DIAGRAM_ENVS:
+                end_tok = f"\\end{{{em.group(1)}}}"
+                k = _find_matching_env_end(body, em.group(1), em.end())
+                if k != -1:
+                    i = k + len(end_tok)
+                    continue
+        out.append(body[i])
+        i += 1
+    return "".join(out)
+
+
+def _is_pure_diagram_latex(body: str) -> bool:
+    """Return True if a ```latex/```tex block consists solely of preamble directives + diagram env(s)."""
+    doc_m = re.search(r"\\begin\{document\}", body)
+    check_body = body[doc_m.end() :] if doc_m else body
+    if doc_m:
+        end_m = re.search(r"\\end\{document\}", check_body)
+        if end_m:
+            check_body = check_body[: end_m.start()]
+    rem = _strip_diagram_envs(check_body)
+    rem = _STANDALONE_DOC_WRAP_RE.sub("", rem)
+    brace_depth = 0
+    for ln in rem.splitlines():
+        st = ln.strip()
+        if not st or st.startswith("%"):
+            continue
+        if brace_depth > 0:
+            brace_depth = max(0, brace_depth + st.count("{") - st.count("}"))
+            continue
+        if _DIRECTIVE_HEAD_RE.match(st):
+            brace_depth = max(0, st.count("{") - st.count("}"))
+            continue
+        return False
+    return True
+
+
+def _prepare_fenced_diagram(body: str, lang: str) -> tuple[str, bool] | None:
+    """Return `(tikz_source, replace_fence)` if `body` is a renderable diagram block, else None."""
+    has_env = _has_diagram_env(body)
+    if has_env:
+        if lang in _DEDICATED_DIAGRAM_LANGS:
+            return body, True
+        return body, _is_pure_diagram_latex(body)
+
+    if lang == "tikz" and _TIKZ_CMD_RE.search(body):
+        return body, True
+    if lang in ("tikzcd", "tikz-cd") and ("\\arrow" in body or "\\ar" in body or "&" in body):
+        return f"\\begin{{tikzcd}}\n{body}\n\\end{{tikzcd}}", True
+    if lang == "circuitikz" and _TIKZ_CMD_RE.search(body):
+        return f"\\begin{{circuitikz}}\n{body}\n\\end{{circuitikz}}", True
+    if lang == "forest" and "[" in body and "]" in body:
+        return f"\\begin{{forest}}\n{body}\n\\end{{forest}}", True
+    if lang == "pgfplots" and ("\\addplot" in body or "\\pgfplotsset" in body):
+        return body, True
+    return None
 
 
 def has_unclosed_block(text: str) -> bool:

@@ -56,7 +56,13 @@ Render Markdown via \fBglow\fR with embedded math (\fBtexmd\fR).
 TikZ renderer mode (\fBtikz\fR).
 .TP
 .BR \-r ", " \-\-repl
-Start interactive LaTeX or TikZ REPL.
+Start interactive LaTeX or TikZ REPL (type \fB:ai\fR to toggle Ask AI mode, or \fB:ask QUESTION\fR).
+.TP
+.BR \-\-ai ", " \-\-ai\-cmd " " \fICMD\fR ", " \-\-ai\-continue ", " \-\-ai\-resume " " \fIID\fR
+Enable Ask AI mode in the REPL (or send a one-shot prompt when arguments or piped stdin are given)
+using \fBagy\fR, \fBclaude\fR, \fBgemini\fR, \fBcodex\fR, \fBopencode\fR, or a custom CLI command
+(also configurable via \fBLTX_AI_CMD\fR), instructing the agent to use TikZ (never HTML-to-PNG)
+for diagrams and rendering Markdown, LaTeX, and internal \fBtikz\fR diagrams inline in the chat.
 .TP
 .B \-\-overlay
 Kitty overlay viewer reading stdin with ANSI formatting preserved.

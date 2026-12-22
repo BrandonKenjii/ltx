@@ -23,7 +23,9 @@ def build_parser(prog: str) -> argparse.ArgumentParser:
             "  ltx '\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}'\n"
             "  ltx 'Let $R/I \\cong S$ be a ring isomorphism.'\n"
             "  ltx --card --copy '\\sum_{n=1}^\\infty \\frac{1}{n^2} = \\frac{\\pi^2}{6}'\n"
-            "  ltx                       # interactive REPL\n"
+            "  ltx                       # interactive REPL (type :ai to toggle Ask AI)\n"
+            "  ltx --ai                  # start REPL directly in Ask AI mode\n"
+            "  ltx --ai 'Derive Stokes theorem'  # ask AI once and render Markdown/LaTeX/TikZ\n"
             "  texcat notes.md           # render file with inline & display math\n"
             "  cmd | texcat              # stream-render command output\n"
             "  texmd notes.md            # render Markdown via glow + inline LaTeX\n"
@@ -45,6 +47,11 @@ def build_parser(prog: str) -> argparse.ArgumentParser:
     style = p.add_mutually_exclusive_group()
     style.add_argument("-d", "--display", action="store_true", help="Force display-style math for direct expression")
     style.add_argument("-i", "--inline", action="store_true", help="Force inline-style math for direct expression")
+
+    p.add_argument("--ai", action="store_true", help="Ask AI mode: toggle on in REPL, or send prompt inputs to a CLI agent and render Markdown, LaTeX, and TikZ")
+    p.add_argument("--ai-cmd", metavar="CMD", help="CLI AI agent tool/command (default: LTX_AI_CMD or auto-detect agy/claude/gemini/codex/opencode)")
+    p.add_argument("--ai-continue", action="store_true", help="With --ai, continue the agent's most recent conversation")
+    p.add_argument("--ai-resume", metavar="ID", help="With --ai, resume a specific agent conversation/session ID")
 
     p.add_argument("--fg", help="Foreground hex color (default: active ~/.config/theme FG)")
     p.add_argument("--bg", help="Background hex color (default: transparent)")
@@ -195,7 +202,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         is_md = args.md or (prog == "texmd" and not args.filter and not args.overlay)
         is_filter = args.filter or (prog == "texcat" and not args.md and not args.overlay)
 
-        if args.rebuild_fmt and not args.inputs and not args.repl and not args.overlay and not args.filter and not args.md:
+        if args.rebuild_fmt and not args.inputs and not args.repl and not args.ai and not args.overlay and not args.filter and not args.md:
             fast_fmt, rich_fmt, rerr = client.rebuild_fmt(font=args.font, optical=optical_enabled, is_light=eff_light)
             if rerr or fast_fmt is None:
                 sys.stderr.write(f"{prog}: {rerr or 'failed to build precompiled LaTeX format'}\n")
@@ -230,12 +237,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 copy=args.copy, card=args.card,
             )
 
-        if args.repl or (not is_filter and not is_md and not args.inputs and sys.stdin.isatty()):
+        if args.ai and not args.repl and (args.inputs or not sys.stdin.isatty()):
+            from ltx_cli.modes.ai import run_ai_oneshot
+
+            return run_ai_oneshot(
+                prog, args.inputs, renderer, tm, theme, inline_dpi, display_dpi,
+                bg, args.indent, args.center, args.width,
+                ai_cmd=args.ai_cmd, ai_continue=args.ai_continue, ai_resume=args.ai_resume,
+                copy=args.copy, card=args.card, out_path=args.out,
+            )
+
+        if args.repl or (args.ai and not args.inputs and sys.stdin.isatty()) or (not is_filter and not is_md and not args.inputs and sys.stdin.isatty()):
             from ltx_cli.modes.repl import run_repl
 
             return run_repl(
                 renderer, theme, scale, bg, args.indent, args.center, args.force,
-                auto_copy=args.copy, card=args.card,
+                auto_copy=args.copy, card=args.card, width=args.width,
+                ai_mode=args.ai, ai_cmd=args.ai_cmd,
+                ai_continue=args.ai_continue, ai_resume=args.ai_resume,
             )
 
         if is_md:

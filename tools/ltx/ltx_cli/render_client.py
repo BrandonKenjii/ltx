@@ -168,6 +168,7 @@ class RenderClient:
         self._pending: dict[int, tuple[threading.Event, list[dict[str, Any]]]] = {}
         self._stderr_lines: list[str] = []
         self._closed = False
+        self._tikz_client: TikzClient | None = None
         atexit.register(self.close)
 
     def _build_cmd(self) -> list[str]:
@@ -433,6 +434,417 @@ class RenderClient:
         res = reply.get("result") or {}
         return str(res.get("cache_dir") or ""), None
 
+    def has_tikz(self) -> bool:
+        return find_tool_bin("tikz", "LTX_TIKZ_BIN", "tikz/bin/tikz") is not None
+
+    def _get_tikz_client(self) -> TikzClient:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("ltx-render client is closed")
+            if self._tikz_client is None:
+                self._tikz_client = TikzClient(
+                    preamble_path=self._preamble_path,
+                    no_cache=self._no_cache,
+                    rebuild_fmt=self._rebuild_fmt,
+                    default_font=self._default_font,
+                    default_weight=self._default_weight,
+                    default_optical=self._default_optical,
+                )
+            return self._tikz_client
+
+    def render_tikz(
+        self,
+        code: str,
+        *,
+        dpi: int,
+        fg: str,
+        bg: str | None = None,
+        card: bool = False,
+        light: bool = False,
+        raw_colors: bool = False,
+        font: str = "auto",
+        weight: float | None = None,
+        optical: bool = True,
+        border: float | None = None,
+        libraries: Sequence[str] | None = None,
+    ) -> tuple[list[RenderedGlyph], str | None]:
+        return self._get_tikz_client().render_tikz(
+            code,
+            dpi=dpi,
+            fg=fg,
+            bg=bg,
+            card=card,
+            light=light,
+            raw_colors=raw_colors,
+            font=font,
+            weight=weight,
+            optical=optical,
+            border=border,
+            libraries=libraries,
+        )
+
+    def render_tikz_batch(
+        self,
+        items: Sequence[tuple[str, int]],
+        *,
+        fg: str,
+        bg: str | None = None,
+        card: bool = False,
+        light: bool = False,
+        raw_colors: bool = False,
+        font: str = "auto",
+        weight: float | None = None,
+        optical: bool = True,
+    ) -> tuple[dict[int, list[RenderedGlyph]], dict[int, str]]:
+        if not items:
+            return {}, {}
+        return self._get_tikz_client().render_tikz_batch(
+            items,
+            fg=fg,
+            bg=bg,
+            card=card,
+            light=light,
+            raw_colors=raw_colors,
+            font=font,
+            weight=weight,
+            optical=optical,
+        )
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            proc = self._proc
+            self._proc = None
+            tikz_client = self._tikz_client
+            self._tikz_client = None
+        if tikz_client is not None:
+            tikz_client.close()
+        if proc is None:
+            return
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def _glyph_from_png(path: Path, fallback_w: int = 0, fallback_h: int = 0) -> RenderedGlyph | None:
+    if not path.is_file():
+        return None
+    w, h = fallback_w, fallback_h
+    if w <= 0 or h <= 0:
+        try:
+            from PIL import Image
+
+            with Image.open(path) as im:
+                w, h = im.size
+        except Exception:
+            return None
+    if w <= 0 or h <= 0:
+        return None
+    return RenderedGlyph(png_path=path, w=w, h=h, depth=0, height=h, has_baseline=False)
+
+
+def _parse_tikz_reply(reply: dict[str, Any]) -> tuple[list[RenderedGlyph], str | None]:
+    if not reply.get("ok"):
+        return [], str(reply.get("error") or "TikZ render failed")
+    res = reply.get("result") or {}
+    raw_paths = res.get("paths")
+    if isinstance(raw_paths, list) and raw_paths:
+        paths = [Path(str(p)) for p in raw_paths if isinstance(p, str) and p]
+    elif isinstance(res.get("path"), str) and res["path"]:
+        paths = [Path(str(res["path"]))]
+    else:
+        return [], "tikz worker returned empty path"
+
+    first_w = int(res.get("width") or 0)
+    first_h = int(res.get("height") or 0)
+    glyphs: list[RenderedGlyph] = []
+    for idx, pth in enumerate(paths):
+        gl = _glyph_from_png(pth, first_w if idx == 0 else 0, first_h if idx == 0 else 0)
+        if gl is not None:
+            glyphs.append(gl)
+    if not glyphs:
+        return [], "tikz render produced unreadable PNG"
+    return glyphs, None
+
+
+class TikzClient:
+    """Thread-safe persistent NDJSON subprocess client for standalone `tikz --worker`."""
+
+    def __init__(
+        self,
+        *,
+        preamble_path: Path | None = None,
+        no_cache: bool = False,
+        rebuild_fmt: bool = False,
+        default_font: str = "auto",
+        default_weight: float | None = None,
+        default_optical: bool = True,
+    ) -> None:
+        self._preamble_path = preamble_path
+        self._no_cache = no_cache
+        self._rebuild_fmt = rebuild_fmt
+        self._default_font = default_font
+        self._default_weight = default_weight
+        self._default_optical = default_optical
+
+        self._lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._next_id = 0
+        self._pending: dict[int, tuple[threading.Event, list[dict[str, Any]]]] = {}
+        self._stderr_lines: list[str] = []
+        self._closed = False
+        atexit.register(self.close)
+
+    def _build_cmd(self) -> list[str]:
+        exe = find_tool_bin("tikz", "LTX_TIKZ_BIN", "tikz/bin/tikz")
+        if exe is None:
+            raise RuntimeError("tikz executable not found (install tikz or set LTX_TIKZ_BIN)")
+        cmd = [exe, "--worker"]
+        if self._preamble_path is not None:
+            cmd.extend(["--preamble", str(self._preamble_path)])
+        if self._no_cache:
+            cmd.append("--no-cache")
+        if self._rebuild_fmt:
+            cmd.append("--rebuild-fmt")
+        if self._default_font and self._default_font != "auto":
+            cmd.extend(["--font", self._default_font])
+        if self._default_weight is not None:
+            cmd.extend(["--weight", str(self._default_weight)])
+        if not self._default_optical:
+            cmd.append("--no-optical")
+        return cmd
+
+    def _fail_all_pending(self, reason: str) -> None:
+        with self._lock:
+            items = list(self._pending.values())
+            self._pending.clear()
+        for ev, box in items:
+            box.append({"ok": False, "error": reason})
+            ev.set()
+
+    def _stdout_reader(self, proc: subprocess.Popen[bytes]) -> None:
+        assert proc.stdout is not None
+        try:
+            for raw_line in proc.stdout:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                rid = msg.get("id")
+                if not isinstance(rid, int):
+                    continue
+                with self._lock:
+                    entry = self._pending.pop(rid, None)
+                if entry is not None:
+                    ev, box = entry
+                    box.append(msg)
+                    ev.set()
+        finally:
+            rc = proc.poll()
+            detail = " | ".join(self._stderr_lines[-4:]).strip()
+            msg_err = f"tikz worker exited (code {rc})" + (f": {detail}" if detail else "")
+            self._fail_all_pending(msg_err)
+
+    def _stderr_reader(self, proc: subprocess.Popen[bytes]) -> None:
+        assert proc.stderr is not None
+        for raw_line in proc.stderr:
+            text = raw_line.decode("utf-8", errors="replace").strip()
+            if text:
+                self._stderr_lines.append(text)
+                if len(self._stderr_lines) > 20:
+                    del self._stderr_lines[:-20]
+
+    def _ensure_started(self) -> subprocess.Popen[bytes]:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return self._proc
+            if self._closed:
+                raise RuntimeError("tikz client is closed")
+            cmd = self._build_cmd()
+            self._stderr_lines.clear()
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self._proc = proc
+            threading.Thread(target=self._stdout_reader, args=(proc,), name="ltx-tikz-stdout", daemon=True).start()
+            threading.Thread(target=self._stderr_reader, args=(proc,), name="ltx-tikz-stderr", daemon=True).start()
+            return proc
+
+    def _submit(self, op: str, args: dict[str, object]) -> tuple[int | None, threading.Event | None, list[dict[str, Any]]]:
+        try:
+            proc = self._ensure_started()
+        except Exception as exc:
+            return None, None, [{"ok": False, "error": str(exc)}]
+        ev = threading.Event()
+        box: list[dict[str, Any]] = []
+        with self._lock:
+            self._next_id += 1
+            rid = self._next_id
+            self._pending[rid] = (ev, box)
+        payload = {"id": rid, "op": op, "args": args}
+        line = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            with self._write_lock:
+                assert proc.stdin is not None
+                proc.stdin.write(line)
+                proc.stdin.flush()
+        except OSError as exc:
+            with self._lock:
+                self._pending.pop(rid, None)
+            return None, None, [{"ok": False, "error": f"failed writing to tikz worker: {exc}"}]
+        return rid, ev, box
+
+    def _await(
+        self,
+        rid: int | None,
+        ev: threading.Event | None,
+        box: list[dict[str, Any]],
+        timeout: float,
+    ) -> dict[str, Any]:
+        if ev is None or rid is None:
+            return box[0] if box else {"ok": False, "error": "failed to submit tikz request"}
+        if not ev.wait(timeout):
+            with self._lock:
+                self._pending.pop(rid, None)
+            return {"ok": False, "error": f"tikz worker timed out after {timeout:g}s"}
+        return box[0] if box else {"ok": False, "error": "empty reply from tikz worker"}
+
+    def _build_tikz_args(
+        self,
+        code: str,
+        *,
+        dpi: int,
+        fg: str,
+        bg: str | None,
+        card: bool,
+        light: bool,
+        raw_colors: bool,
+        font: str,
+        weight: float | None,
+        optical: bool,
+        border: float | None = None,
+        libraries: Sequence[str] | None = None,
+    ) -> dict[str, object]:
+        eff_dpi = max(72, min(600, int(dpi)))
+        args: dict[str, object] = {
+            "code": code,
+            "dpi": eff_dpi,
+            "fg": fg,
+            "card": card,
+            "light": light,
+            "raw_colors": raw_colors,
+            "font": font,
+            "optical": optical,
+            "format": "png",
+        }
+        if bg is not None:
+            args["bg"] = bg
+        if weight is not None:
+            args["weight"] = weight
+        if border is not None:
+            args["border"] = border
+        if libraries:
+            args["libraries"] = list(libraries)
+        return args
+
+    def render_tikz(
+        self,
+        code: str,
+        *,
+        dpi: int,
+        fg: str,
+        bg: str | None = None,
+        card: bool = False,
+        light: bool = False,
+        raw_colors: bool = False,
+        font: str = "auto",
+        weight: float | None = None,
+        optical: bool = True,
+        border: float | None = None,
+        libraries: Sequence[str] | None = None,
+        timeout: float = 90.0,
+    ) -> tuple[list[RenderedGlyph], str | None]:
+        args = self._build_tikz_args(
+            code,
+            dpi=dpi,
+            fg=fg,
+            bg=bg,
+            card=card,
+            light=light,
+            raw_colors=raw_colors,
+            font=font,
+            weight=weight,
+            optical=optical,
+            border=border,
+            libraries=libraries,
+        )
+        rid, ev, box = self._submit("tikz", args)
+        reply = self._await(rid, ev, box, timeout)
+        return _parse_tikz_reply(reply)
+
+    def render_tikz_batch(
+        self,
+        items: Sequence[tuple[str, int]],
+        *,
+        fg: str,
+        bg: str | None = None,
+        card: bool = False,
+        light: bool = False,
+        raw_colors: bool = False,
+        font: str = "auto",
+        weight: float | None = None,
+        optical: bool = True,
+        timeout: float = 90.0,
+    ) -> tuple[dict[int, list[RenderedGlyph]], dict[int, str]]:
+        if not items:
+            return {}, {}
+        pending: list[tuple[int, int | None, threading.Event | None, list[dict[str, Any]]]] = []
+        for idx, (code, dpi) in enumerate(items):
+            args = self._build_tikz_args(
+                code,
+                dpi=dpi,
+                fg=fg,
+                bg=bg,
+                card=card,
+                light=light,
+                raw_colors=raw_colors,
+                font=font,
+                weight=weight,
+                optical=optical,
+            )
+            rid, ev, box = self._submit("tikz", args)
+            pending.append((idx, rid, ev, box))
+
+        glyphs: dict[int, list[RenderedGlyph]] = {}
+        errors: dict[int, str] = {}
+        for idx, rid, ev, box in pending:
+            reply = self._await(rid, ev, box, timeout)
+            res_glyphs, err = _parse_tikz_reply(reply)
+            if err or not res_glyphs:
+                errors[idx] = err or "TikZ render failed"
+            else:
+                glyphs[idx] = res_glyphs
+        return glyphs, errors
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
@@ -512,6 +924,87 @@ class RemoteRenderer:
             is_light=self.is_light,
             no_cache=self.no_cache,
         )
+
+    def _with_extra_preamble(self, code: str) -> str:
+        if not self.preamble or "\\documentclass" in code:
+            return code
+        return f"{self.preamble}\n{code}"
+
+    def render_tikz(
+        self,
+        code: str,
+        *,
+        dpi: int,
+        fg: str | None = None,
+        bg: str | None = None,
+        card: bool = False,
+        raw_colors: bool = False,
+        border: float | None = None,
+        libraries: Sequence[str] | None = None,
+    ) -> tuple[list[RenderedGlyph], str | None]:
+        eff_fg = fg or self.fg
+        if self.client.has_tikz():
+            return self.client.render_tikz(
+                self._with_extra_preamble(code),
+                dpi=dpi,
+                fg=eff_fg,
+                bg=bg,
+                card=card,
+                light=self.is_light,
+                raw_colors=raw_colors,
+                font=self.font_arg,
+                weight=self.weight_arg,
+                optical=self.optical.enabled,
+                border=border,
+                libraries=libraries,
+            )
+        # Fallback to `ltx-render` if the standalone `tikz` tool is unavailable
+        spec = RenderSpec(code, True, True, dpi, eff_fg, self.preamble_hash)
+        glyphs, errors = self.render_batch([spec])
+        key = spec_key(spec)
+        gl = glyphs.get(key)
+        if gl is None:
+            return [], errors.get(key, "TikZ render failed")
+        return [gl], None
+
+    def render_tikz_batch(
+        self,
+        items: Sequence[tuple[str, int]],
+        *,
+        fg: str | None = None,
+        bg: str | None = None,
+        card: bool = False,
+        raw_colors: bool = False,
+    ) -> tuple[dict[int, list[RenderedGlyph]], dict[int, str]]:
+        if not items:
+            return {}, {}
+        eff_fg = fg or self.fg
+        if self.client.has_tikz():
+            prep = [(self._with_extra_preamble(code), dpi) for code, dpi in items]
+            return self.client.render_tikz_batch(
+                prep,
+                fg=eff_fg,
+                bg=bg,
+                card=card,
+                light=self.is_light,
+                raw_colors=raw_colors,
+                font=self.font_arg,
+                weight=self.weight_arg,
+                optical=self.optical.enabled,
+            )
+        # Fallback to `ltx-render` if the standalone `tikz` tool is unavailable
+        specs = [RenderSpec(code, True, True, dpi, eff_fg, self.preamble_hash) for code, dpi in items]
+        glyphs_map, err_map = self.render_batch(specs)
+        out_g: dict[int, list[RenderedGlyph]] = {}
+        out_e: dict[int, str] = {}
+        for idx, spec in enumerate(specs):
+            key = spec_key(spec)
+            gl = glyphs_map.get(key)
+            if gl is not None:
+                out_g[idx] = [gl]
+            else:
+                out_e[idx] = err_map.get(key, "TikZ render failed")
+        return out_g, out_e
 
     def render_export(
         self,

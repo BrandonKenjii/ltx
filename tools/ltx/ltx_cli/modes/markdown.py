@@ -1,4 +1,4 @@
-"""Markdown viewer mode using `glow` with inline and display LaTeX (`texmd` / `ltx -m`)."""
+"""Markdown viewer mode using `glow` (with built-in ANSI fallback) + inline LaTeX & TikZ (`texmd` / `ltx -m`)."""
 
 from __future__ import annotations
 
@@ -19,19 +19,23 @@ from ltx_cli.composite import (
     VisualRow,
     copy_scene_to_clipboard,
 )
+from ltx_cli.images import ImageSpan, load_image_glyph, scan_images
 from ltx_cli.layout import layout_display_glyph, layout_inline_glyph, measure_glyph_cells
+from ltx_cli.md_ansi import render_markdown_ansi
 from ltx_cli.modes.filter import _term_font_args, render_text_chunk
 from ltx_cli.render_client import RemoteRenderer, RenderedGlyph, RenderSpec, spec_key
-from ltx_cli.scanner import MathSpan, is_diagram_expr, scan_math
+from ltx_cli.scanner import FencedDiagramSpan, MathSpan, is_diagram_expr, scan_fenced_diagrams, scan_math
 from ltx_cli.terminal import TermMetrics, kitty_image_seq, strip_ansi_with_map
-from ltx_cli.theme import load_theme
+from ltx_cli.theme import ansi_fg, load_theme
 
-_SGR_NOBG_CODE = r"(?:0|1|2|22|3[0-9]|9[0-7]|38;5;\d+|38;2;\d+;\d+;\d+)"
+_SGR_NOBG_CODE = r"(?:0|1|2|3|4|9|22|23|24|29|3[0-9]|9[0-7]|38;5;\d+|38;2;\d+;\d+;\d+)"
 _TRAILING_ANSI_SPACE_RE = re.compile(
     rf"(?:\x1b\[(?:{_SGR_NOBG_CODE}(?:;{_SGR_NOBG_CODE})*)?m|[ \t])+$"
 )
 _ANSI_BG_SET_RE = re.compile(r"(?:^|;)(?:4[0-7]|48;|10[0-7])")
 _ANSI_BG_CLR_RE = re.compile(r"(?:^|;)(?:0|49)(?:;|$)")
+_LEADING_HR_RE = re.compile(r"^([ \t]*)---+[ \t]*(\r?\n|$)")
+_TOKEN_PREFIX_CANDIDATES: tuple[str, ...] = ("LTX", "QTX", "ZTX", "XTX", "VTX", "KTX")
 
 
 @dataclass(frozen=True)
@@ -40,9 +44,21 @@ class _TokenRep:
     is_display: bool
     cols: int
     rows: int
-    glyph: RenderedGlyph
+    glyph: RenderedGlyph | None
     weight: float
     raw_text: str
+
+
+def _pick_token_prefix(text: str) -> str:
+    for cand in _TOKEN_PREFIX_CANDIDATES:
+        if cand not in text:
+            return cand
+    i = 0
+    while True:
+        cand = f"LTX{i}X"
+        if cand not in text:
+            return cand
+        i += 1
 
 
 def _has_open_bg(text: str) -> bool:
@@ -75,17 +91,110 @@ def _strip_glow_padding(line: str) -> str:
     return head + ("\x1b[0m" if "\x1b[" in tail and head else "")
 
 
-def _run_glow(glow: str, text: str, tm: TermMetrics, width: int | None) -> str:
-    env = os.environ.copy()
-    env["CLICOLOR_FORCE"] = "1"
-    w = width or max(40, min(110, tm.cols - 2))
-    res = subprocess.run([glow, "-s", "dark", "-w", str(w), "-"], input=text, text=True, capture_output=True, env=env)
-    return res.stdout if res.returncode == 0 else text
+def _clean_styled_lines(styled: str) -> list[str]:
+    return [_strip_glow_padding(ln) for ln in styled.splitlines()]
 
 
-def _mask_math_spans(
+def _guard_leading_frontmatter(text: str) -> str:
+    """Prevent `glow`/goldmark from swallowing a leading `---` rule as YAML frontmatter."""
+    m = _LEADING_HR_RE.match(text)
+    if not m:
+        return text
+    return f"{m.group(1)}***{m.group(2)}{text[m.end():]}"
+
+
+def _resolve_wrap_width(tm: TermMetrics, width: int | None) -> int:
+    return width or max(40, min(110, tm.cols - 2))
+
+
+def _run_glow(
+    glow: str,
     text: str,
-    spans: list[MathSpan],
+    tm: TermMetrics,
+    width: int | None,
+    *,
+    is_light: bool = False,
+) -> str | None:
+    env = os.environ.copy()
+    env.pop("NO_COLOR", None)
+    env["CLICOLOR_FORCE"] = "1"
+    env["GLOW_IMAGE_PROTOCOL"] = "none"
+    w = _resolve_wrap_width(tm, width)
+    style = "light" if is_light else "dark"
+    safe_text = _guard_leading_frontmatter(text.replace("\r\n", "\n").replace("\r", "\n"))
+    try:
+        res = subprocess.run(
+            [glow, "-s", style, "-w", str(w), "-"],
+            input=safe_text,
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if res.returncode != 0 or not res.stdout:
+        return None
+    return res.stdout
+
+
+def _style_markdown_text(
+    text: str,
+    tm: TermMetrics,
+    width: int | None,
+    *,
+    theme: dict[str, str] | None = None,
+    is_light: bool = False,
+) -> str:
+    """Style Markdown via `glow`, falling back to built-in ANSI Markdown rendering."""
+    glow = shutil.which("glow")
+    if glow:
+        styled = _run_glow(glow, text, tm, width, is_light=is_light)
+        if styled is not None:
+            return styled
+    w = _resolve_wrap_width(tm, width)
+    return render_markdown_ansi(text, width=w, theme=theme, is_light=is_light)
+
+
+def _make_display_token_rep(
+    glyph: RenderedGlyph,
+    tm: TermMetrics,
+    bg_hex: str | None,
+    indent: int,
+    center: bool,
+    weight: float,
+    raw_text: str,
+) -> _TokenRep:
+    if tm.is_kitty:
+        png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=weight)
+        seq = kitty_image_seq(png, ic, ir)
+    else:
+        ic, ir, _ = measure_glyph_cells(glyph, tm, display=True, indent=indent, center=center)
+        seq = raw_text
+    return _TokenRep(seq, True, ic, ir, glyph, weight, raw_text)
+
+
+def _expand_emphasis_for_display(text: str, start: int, end: int) -> tuple[int, int]:
+    """If a display-promoted span is tightly wrapped in `**...**` or `*...*`, absorb those delimiters."""
+    for delim in ("***", "___", "**", "__", "*", "_"):
+        dlen = len(delim)
+        if start >= dlen and end + dlen <= len(text):
+            if text[start - dlen : start] == delim and text[end : end + dlen] == delim:
+                # Ensure we are not matching part of a longer delimiter run (e.g., `*` inside `**`)
+                ch = delim[0]
+                if start - dlen > 0 and text[start - dlen - 1] == ch:
+                    continue
+                if end + dlen < len(text) and text[end + dlen] == ch:
+                    continue
+                return start - dlen, end + dlen
+    return start, end
+
+
+def _mask_spans(
+    text: str,
+    math_spans: list[MathSpan],
+    img_spans: list[ImageSpan],
+    fenced_diagrams: list[FencedDiagramSpan],
     renderer: RemoteRenderer,
     tm: TermMetrics,
     inline_dpi: int,
@@ -93,85 +202,218 @@ def _mask_math_spans(
     bg_hex: str | None,
     indent: int,
     center: bool,
+    wrap_w: int,
+    *,
+    need_render: bool,
+    diag_errors: list[str] | None = None,
 ) -> tuple[str, dict[str, _TokenRep]]:
-    specs = [
-        RenderSpec(
-            expr=sp.expr,
-            display=sp.display,
-            is_env=sp.is_env,
-            dpi=display_dpi if sp.display else inline_dpi,
-            fg=renderer.fg,
-            preamble_hash=renderer.preamble_hash,
-        )
-        for sp in spans
-    ]
-    glyphs, _ = renderer.render_batch(specs)
+    pfx = _pick_token_prefix(text)
+    max_inline_cols = max(12, wrap_w - 8)
+
+    # Partition math spans: regular LaTeX goes to `ltx-render`; diagram envs go to internal `tikz`.
+    regular_math: list[tuple[int, MathSpan, RenderSpec]] = []
+    raw_diag_math: list[tuple[int, MathSpan]] = []
+    for idx, sp in enumerate(math_spans):
+        if is_diagram_expr(sp.expr, sp.is_env):
+            raw_diag_math.append((idx, sp))
+        else:
+            regular_math.append((
+                idx,
+                sp,
+                RenderSpec(
+                    expr=sp.expr,
+                    display=sp.display,
+                    is_env=sp.is_env,
+                    dpi=display_dpi if sp.display else inline_dpi,
+                    fg=renderer.fg,
+                    preamble_hash=renderer.preamble_hash,
+                ),
+            ))
+
+    glyphs: dict[str, RenderedGlyph] = {}
+    tikz_glyphs: dict[int, list[RenderedGlyph]] = {}
+    tikz_errs: dict[int, str] = {}
+
+    if need_render:
+        if regular_math:
+            glyphs, _ = renderer.render_batch([spec for _, _, spec in regular_math])
+        tikz_items: list[tuple[str, int]] = []
+        for _, sp in raw_diag_math:
+            tikz_items.append((sp.expr, display_dpi))
+        for diag in fenced_diagrams:
+            tikz_items.append((diag.code, display_dpi))
+        if tikz_items:
+            tikz_glyphs, tikz_errs = renderer.render_tikz_batch(tikz_items, bg=bg_hex, card=False)
 
     replacements: dict[str, _TokenRep] = {}
-    masked: list[str] = []
-    cur = 0
-    for idx, (sp, spec) in enumerate(zip(spans, specs)):
-        masked.append(text[cur : sp.start])
+    edits: list[tuple[int, int, int, str]] = []  # (start, end, seq_order, replacement_text)
+    order = 0
+
+    def _make_inline_token(idx: int, ic: int) -> str:
+        base = f"{pfx}I{idx}"
+        pad = max(0, min(ic, max_inline_cols) - len(base) - 1)
+        return f"{base}{'Q' * pad}Z"
+
+    # 1. Regular LaTeX math spans
+    for idx, sp, spec in regular_math:
         raw_span = text[sp.start : sp.end]
+        if not need_render:
+            if sp.display:
+                token = f"{pfx}DP{idx}Z"
+                replacements[token] = _TokenRep(raw_span, True, len(raw_span), 1, None, 1.0, raw_span)
+                edits.append((sp.start, sp.end, order, f"\n\n{token}\n\n"))
+            else:
+                token = _make_inline_token(idx, max(1, len(raw_span)))
+                replacements[token] = _TokenRep(raw_span, False, max(1, len(raw_span)), 1, None, 1.0, raw_span)
+                edits.append((sp.start, sp.end, order, token))
+            order += 1
+            continue
+
         glyph = glyphs.get(spec_key(spec))
         if glyph is None:
-            masked.append(raw_span)
-            cur = sp.end
             continue
-        eff_w = 1.0 if is_diagram_expr(sp.expr, sp.is_env) else renderer.weight
+        eff_w = renderer.weight
         if sp.display:
-            token = f"LTXDP{idx}Z"
-            if tm.is_kitty:
-                png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=eff_w)
-                seq = kitty_image_seq(png, ic, ir)
-            else:
-                ic, ir, _ = measure_glyph_cells(glyph, tm, display=True, indent=indent, center=center)
-                seq = raw_span
-            replacements[token] = _TokenRep(seq, True, ic, ir, glyph, eff_w, raw_span)
-            masked.append(f"\n\n{token}\n\n")
+            token = f"{pfx}DP{idx}Z"
+            replacements[token] = _make_display_token_rep(glyph, tm, bg_hex, indent, center, eff_w, raw_span)
+            es, ee = _expand_emphasis_for_display(text, sp.start, sp.end)
+            edits.append((es, ee, order, f"\n\n{token}\n\n"))
         else:
             if tm.is_kitty:
                 png, ic, ir, promoted = layout_inline_glyph(
                     glyph, tm, bg_hex=bg_hex, baseline_ratio=renderer.baseline_ratio, weight=eff_w,
                 )
+                if not promoted and ic > max_inline_cols:
+                    png, ic, ir = layout_display_glyph(
+                        glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=eff_w,
+                    )
+                    promoted = True
                 seq = kitty_image_seq(png, ic, ir)
             else:
                 ic, ir, promoted = measure_glyph_cells(glyph, tm, display=False, indent=indent, center=center)
+                if not promoted and ic > max_inline_cols:
+                    ic, ir, _ = measure_glyph_cells(glyph, tm, display=True, indent=indent, center=center)
+                    promoted = True
                 seq = raw_span
             if promoted:
-                token = f"LTXDP{idx}Z"
+                token = f"{pfx}DP{idx}Z"
                 replacements[token] = _TokenRep(seq, True, ic, ir, glyph, eff_w, raw_span)
-                masked.append(f"\n\n{token}\n\n")
+                es, ee = _expand_emphasis_for_display(text, sp.start, sp.end)
+                edits.append((es, ee, order, f"\n\n{token}\n\n"))
             else:
-                base = f"LTXIN{idx}"
-                token = f"{base}{'Q' * max(1, ic - len(base) - 1)}Z"
+                token = _make_inline_token(idx, ic)
                 replacements[token] = _TokenRep(seq, False, ic, ir, glyph, eff_w, raw_span)
-                masked.append(token)
-        cur = sp.end
-    masked.append(text[cur:])
+                edits.append((sp.start, sp.end, order, token))
+        order += 1
+
+    # 2. Raw TikZ/diagram environments (outside code fences), compiled via internal `tikz`
+    for ti, (idx, sp) in enumerate(raw_diag_math):
+        raw_span = text[sp.start : sp.end]
+        if not need_render:
+            token = f"{pfx}DP{idx}Z"
+            replacements[token] = _TokenRep(raw_span, True, len(raw_span), 1, None, 1.0, raw_span)
+            edits.append((sp.start, sp.end, order, f"\n\n{token}\n\n"))
+            order += 1
+            continue
+        d_glyphs = tikz_glyphs.get(ti)
+        if not d_glyphs:
+            if diag_errors is not None and ti in tikz_errs:
+                diag_errors.append(tikz_errs[ti])
+            continue
+        tokens: list[str] = []
+        for gi, glyph in enumerate(d_glyphs):
+            tok = f"{pfx}DP{idx}P{gi}Z" if len(d_glyphs) > 1 else f"{pfx}DP{idx}Z"
+            replacements[tok] = _make_display_token_rep(glyph, tm, bg_hex, indent, center, 1.0, raw_span)
+            tokens.append(tok)
+        es, ee = _expand_emphasis_for_display(text, sp.start, sp.end)
+        edits.append((es, ee, order, "\n\n" + "\n\n".join(tokens) + "\n\n"))
+        order += 1
+
+    # 3. Fenced TikZ/diagram blocks, compiled via internal `tikz`
+    fenced_base = len(raw_diag_math)
+    if need_render:
+        for idx, diag in enumerate(fenced_diagrams):
+            ti = fenced_base + idx
+            d_glyphs = tikz_glyphs.get(ti)
+            if not d_glyphs:
+                if diag_errors is not None and ti in tikz_errs:
+                    diag_errors.append(tikz_errs[ti])
+                continue
+            tokens = []
+            for gi, glyph in enumerate(d_glyphs):
+                tok = f"{pfx}DG{idx}P{gi}Z" if len(d_glyphs) > 1 else f"{pfx}DG{idx}Z"
+                replacements[tok] = _make_display_token_rep(glyph, tm, bg_hex, indent, center, 1.0, diag.code)
+                tokens.append(tok)
+            block_rep = "\n\n" + "\n\n".join(tokens) + "\n\n"
+            if diag.replace:
+                edits.append((diag.start, diag.end, order, block_rep))
+            else:
+                edits.append((diag.end, diag.end, order, block_rep))
+            order += 1
+
+    # 4. Local image references (e.g., PNGs created by internal `tikz -o` / `ltx-render -o`)
+    if need_render:
+        for idx, img in enumerate(img_spans):
+            glyph = load_image_glyph(img.path)
+            if glyph is None:
+                continue
+            raw_span = text[img.start : img.end]
+            token = f"{pfx}IM{idx}Z"
+            replacements[token] = _make_display_token_rep(glyph, tm, bg_hex, indent, center, 1.0, raw_span)
+            if img.replace:
+                edits.append((img.start, img.end, order, f"\n\n{token}\n\n"))
+            else:
+                nl = text.find("\n", img.end)
+                ins_pos = len(text) if nl == -1 else nl
+                edits.append((ins_pos, ins_pos, order, f"\n\n{token}\n\n"))
+            order += 1
+
+    if not edits:
+        return text, replacements
+
+    edits.sort(key=lambda e: (e[0], e[1], e[2]))
+    masked: list[str] = []
+    cur = 0
+    for start, end, _, rep_text in edits:
+        if start < cur:
+            continue
+        if start > cur:
+            masked.append(text[cur:start])
+        masked.append(rep_text)
+        cur = end
+    if cur < len(text):
+        masked.append(text[cur:])
     return "".join(masked), replacements
 
 
+def _is_trivial_display_prefix(seg: str) -> bool:
+    plain = strip_ansi_with_map(seg)[0].strip()
+    return plain in ("", "│", "|", ">")
+
+
 def _styled_to_rows(
-    styled: str,
+    clean_lines: list[str],
     replacements: dict[str, _TokenRep],
     bg_hex: str | None,
     indent: int,
     center: bool,
 ) -> list[VisualRow]:
     if not replacements:
-        return [InlineRow([_strip_glow_padding(ln)]) for ln in styled.splitlines()]
+        return [InlineRow([ln]) for ln in clean_lines]
     tok_re = re.compile("|".join(re.escape(k) for k in replacements))
     rows: list[VisualRow] = []
-    for line in styled.splitlines():
-        clean_line = _strip_glow_padding(line)
+    for clean_line in clean_lines:
         stripped_plain = strip_ansi_with_map(clean_line)[0].strip()
         if stripped_plain in replacements and replacements[stripped_plain].is_display:
             rep = replacements[stripped_plain]
-            rows.append(DisplayRow(
-                glyph=rep.glyph, weight=rep.weight, bg_hex=bg_hex,
-                indent=indent, center=center, cols=rep.cols, rows=rep.rows, raw_text=rep.raw_text,
-            ))
+            if rep.glyph is not None:
+                rows.append(DisplayRow(
+                    glyph=rep.glyph, weight=rep.weight, bg_hex=bg_hex,
+                    indent=indent, center=center, cols=rep.cols, rows=rep.rows, raw_text=rep.raw_text,
+                ))
+            else:
+                for raw_ln in rep.raw_text.splitlines() or [rep.raw_text]:
+                    rows.append(InlineRow([raw_ln]))
             continue
         row = InlineRow()
         pos = 0
@@ -179,14 +421,95 @@ def _styled_to_rows(
             if m.start() > pos:
                 row.items.append(clean_line[pos : m.start()])
             rep = replacements[m.group(0)]
-            row.items.append(InlineGlyph(
-                glyph=rep.glyph, weight=rep.weight, bg_hex=bg_hex, cols=rep.cols, raw_text=rep.raw_text,
-            ))
+            if rep.is_display:
+                if row.items:
+                    joined = "".join(x for x in row.items if isinstance(x, str))
+                    has_glyph = any(isinstance(x, InlineGlyph) for x in row.items)
+                    if has_glyph or not _is_trivial_display_prefix(joined):
+                        rows.append(row)
+                    row = InlineRow()
+                if rep.glyph is not None:
+                    rows.append(DisplayRow(
+                        glyph=rep.glyph, weight=rep.weight, bg_hex=bg_hex,
+                        indent=indent, center=center, cols=rep.cols, rows=rep.rows, raw_text=rep.raw_text,
+                    ))
+                else:
+                    for raw_ln in rep.raw_text.splitlines() or [rep.raw_text]:
+                        rows.append(InlineRow([raw_ln]))
+            else:
+                if rep.glyph is not None:
+                    row.items.append(InlineGlyph(
+                        glyph=rep.glyph, weight=rep.weight, bg_hex=bg_hex, cols=rep.cols, raw_text=rep.raw_text,
+                    ))
+                else:
+                    row.items.append(rep.raw_text)
             pos = m.end()
         if pos < len(clean_line):
             row.items.append(clean_line[pos:])
-        rows.append(row)
+        if row.items or not rows or not isinstance(rows[-1], DisplayRow):
+            rows.append(row)
     return rows
+
+
+def _emit_styled_lines(
+    clean_lines: list[str],
+    replacements: dict[str, _TokenRep],
+    tm: TermMetrics,
+    indent: int,
+    center: bool,
+) -> str:
+    if not replacements:
+        return "\n".join(clean_lines) + "\n"
+
+    tok_re = re.compile("|".join(re.escape(k) for k in replacements))
+    out_lines: list[str] = []
+
+    def _format_display(rep: _TokenRep) -> str:
+        if tm.is_kitty and rep.glyph is not None:
+            pad_cols = max(0, (tm.cols - rep.cols) // 2) if center else indent
+            return f"{' ' * pad_cols}{rep.seq}"
+        return rep.seq
+
+    for clean_line in clean_lines:
+        stripped_plain = strip_ansi_with_map(clean_line)[0].strip()
+        if stripped_plain in replacements and replacements[stripped_plain].is_display:
+            out_lines.append(_format_display(replacements[stripped_plain]))
+            continue
+
+        matches = list(tok_re.finditer(clean_line))
+        if not matches:
+            out_lines.append(clean_line)
+            continue
+
+        has_display = any(replacements[m.group(0)].is_display for m in matches)
+        if not has_display:
+            out_lines.append(tok_re.sub(lambda m: replacements[m.group(0)].seq, clean_line))
+            continue
+
+        # Line contains one or more display tokens (e.g. inside a blockquote `│ LTXDP0Z`):
+        # split cleanly so multi-row Kitty graphics never collide with text prefixes.
+        buf: list[str] = []
+        pos = 0
+        for m in matches:
+            if m.start() > pos:
+                buf.append(clean_line[pos : m.start()])
+            rep = replacements[m.group(0)]
+            if rep.is_display:
+                prefix = "".join(buf)
+                buf.clear()
+                if prefix and not _is_trivial_display_prefix(prefix):
+                    out_lines.append(prefix)
+                out_lines.append(_format_display(rep))
+            else:
+                buf.append(rep.seq)
+            pos = m.end()
+        if pos < len(clean_line):
+            buf.append(clean_line[pos:])
+        tail = "".join(buf)
+        if tail and strip_ansi_with_map(tail)[0].strip():
+            out_lines.append(tail)
+
+    return "\n".join(out_lines) + "\n"
 
 
 def render_markdown(
@@ -200,48 +523,73 @@ def render_markdown(
     center: bool = False,
     width: int | None = None,
     collector: list[VisualRow] | None = None,
+    *,
+    base_dir: Path | None = None,
+    render_images: bool = True,
+    render_fenced_math: bool = False,
+    always_render_md: bool = False,
+    theme: dict[str, str] | None = None,
+    report_diagram_errors: bool = False,
 ) -> str:
-    glow = shutil.which("glow")
-    if not glow or (not tm.is_kitty and collector is None):
+    should_style_md = always_render_md or tm.is_kitty or sys.stdout.isatty() or collector is not None
+    if not should_style_md:
         rendered, _, _ = render_text_chunk(
-            text, renderer, tm, inline_dpi, display_dpi, bg_hex, indent, center, collector=collector,
+            text, renderer, tm, inline_dpi, display_dpi, bg_hex, indent, center,
+            collector=collector, base_dir=base_dir, render_images=render_images,
+            include_fenced_math=render_fenced_math,
         )
         return rendered
 
-    spans = scan_math(text)
-    if not spans:
-        styled = _run_glow(glow, text, tm, width)
-        if collector is not None:
-            collector.extend(_styled_to_rows(styled, {}, bg_hex, indent, center))
-        return styled
+    need_render = tm.is_kitty or collector is not None
+    wrap_w = _resolve_wrap_width(tm, width)
+    math_spans = scan_math(text, include_fenced_math=render_fenced_math)
+    fenced_diagrams = scan_fenced_diagrams(text) if render_fenced_math else []
+    math_ranges = [(sp.start, sp.end) for sp in math_spans]
+    img_spans = scan_images(text, base_dir=base_dir, exclude_ranges=math_ranges) if (render_images and need_render) else []
 
-    masked_text, replacements = _mask_math_spans(
-        text, spans, renderer, tm, inline_dpi, display_dpi, bg_hex, indent, center
+    if not math_spans and not img_spans and not fenced_diagrams:
+        styled = _style_markdown_text(text, tm, width, theme=theme, is_light=renderer.is_light)
+        clean_lines = _clean_styled_lines(styled)
+        if collector is not None:
+            collector.extend(_styled_to_rows(clean_lines, {}, bg_hex, indent, center))
+        return "\n".join(clean_lines) + "\n"
+
+    diag_errors: list[str] = []
+    masked_text, replacements = _mask_spans(
+        text,
+        math_spans,
+        img_spans,
+        fenced_diagrams,
+        renderer,
+        tm,
+        inline_dpi,
+        display_dpi,
+        bg_hex,
+        indent,
+        center,
+        wrap_w,
+        need_render=need_render,
+        diag_errors=diag_errors if report_diagram_errors else None,
     )
-    styled = _run_glow(glow, masked_text, tm, width)
+
+    if report_diagram_errors and diag_errors:
+        pal = theme or load_theme()
+        dim = ansi_fg(pal.get("FG_DARK", "#7d8b82"))
+        for err in diag_errors:
+            first_ln = err.splitlines()[0] if err else "compile failed"
+            sys.stderr.write(f"{dim}ltx tikz: {first_ln}\x1b[0m\n")
+
+    styled = _style_markdown_text(masked_text, tm, width, theme=theme, is_light=renderer.is_light)
+    clean_lines = _clean_styled_lines(styled)
     if not replacements:
         if collector is not None:
-            collector.extend(_styled_to_rows(styled, {}, bg_hex, indent, center))
-        return styled
+            collector.extend(_styled_to_rows(clean_lines, {}, bg_hex, indent, center))
+        return "\n".join(clean_lines) + "\n"
 
     if collector is not None:
-        collector.extend(_styled_to_rows(styled, replacements, bg_hex, indent, center))
+        collector.extend(_styled_to_rows(clean_lines, replacements, bg_hex, indent, center))
 
-    tok_re = re.compile("|".join(re.escape(k) for k in replacements))
-    out_lines: list[str] = []
-    for line in styled.splitlines():
-        clean_line = _strip_glow_padding(line)
-        stripped_plain = strip_ansi_with_map(clean_line)[0].strip()
-        if stripped_plain in replacements and replacements[stripped_plain].is_display:
-            rep = replacements[stripped_plain]
-            if tm.is_kitty:
-                pad_cols = max(0, (tm.cols - rep.cols) // 2) if center else indent
-                out_lines.append(f"{' ' * pad_cols}{rep.seq}")
-            else:
-                out_lines.append(rep.seq)
-        else:
-            out_lines.append(tok_re.sub(lambda m: replacements[m.group(0)].seq, clean_line))
-    return "\n".join(out_lines) + "\n"
+    return _emit_styled_lines(clean_lines, replacements, tm, indent, center)
 
 
 def run_markdown(
@@ -260,6 +608,7 @@ def run_markdown(
     card: bool = False,
     theme: dict[str, str] | None = None,
 ) -> int:
+    base_dir: Path | None = None
     if inputs and list(inputs) != ["-"]:
         chunks: list[str] = []
         for fp in inputs:
@@ -267,6 +616,8 @@ def run_markdown(
             if not pth.is_file():
                 sys.stderr.write(f"{prog}: {fp}: No such file\n")
                 return 1
+            if base_dir is None:
+                base_dir = pth.resolve().parent
             chunks.append(pth.read_text(encoding="utf-8", errors="replace"))
         content = "\n".join(chunks)
     else:
@@ -276,6 +627,8 @@ def run_markdown(
     rendered = render_markdown(
         content, renderer, tm, inline_dpi, display_dpi, bg_hex, indent, center, width,
         collector=scene.items if copy else None,
+        base_dir=base_dir,
+        theme=theme,
     )
     sys.stdout.write(rendered)
     sys.stdout.flush()

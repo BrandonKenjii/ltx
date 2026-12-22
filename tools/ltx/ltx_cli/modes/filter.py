@@ -19,9 +19,17 @@ from ltx_cli.composite import (
     copy_scene_to_clipboard,
     drop_trailing_blank_indent,
 )
+from ltx_cli.images import ImageSpan, load_image_glyph, scan_images
 from ltx_cli.layout import layout_display_glyph, layout_inline_glyph, measure_glyph_cells
 from ltx_cli.render_client import RemoteRenderer, RenderSpec, spec_key
-from ltx_cli.scanner import extract_tex_preamble, has_unclosed_block, is_diagram_expr, scan_math
+from ltx_cli.scanner import (
+    FencedDiagramSpan,
+    extract_tex_preamble,
+    has_unclosed_block,
+    is_diagram_expr,
+    scan_fenced_diagrams,
+    scan_math,
+)
 from ltx_cli.terminal import TermMetrics, advance_col, extract_sgr, kitty_image_seq, strip_ansi_with_map
 from ltx_cli.theme import load_theme
 
@@ -62,38 +70,175 @@ def render_text_chunk(
     col: int = 0,
     stats: dict[str, int] | None = None,
     collector: list[VisualRow] | None = None,
+    *,
+    base_dir: Path | None = None,
+    render_images: bool = True,
+    include_fenced_math: bool = False,
 ) -> tuple[str, int, list[str]]:
-    """Render all LaTeX spans inside `raw` into Kitty graphics sequences (and optional scene rows)."""
+    """Render all LaTeX spans and local PNG references inside `raw` into Kitty graphics sequences."""
     if not tm.is_kitty and collector is None:
         return raw, advance_col(raw, col, tm.cols), []
 
     plain, idx_map = strip_ansi_with_map(raw)
-    spans = scan_math(plain)
-    if not spans:
+    spans = scan_math(plain, include_fenced_math=include_fenced_math)
+    fenced_diagrams: list[FencedDiagramSpan] = scan_fenced_diagrams(plain) if include_fenced_math else []
+    math_ranges = [(sp.start, sp.end) for sp in spans]
+    img_spans: list[ImageSpan] = (
+        scan_images(plain, base_dir=base_dir, exclude_ranges=math_ranges) if render_images else []
+    )
+    if not spans and not img_spans and not fenced_diagrams:
         if collector is not None:
             append_text_to_rows(collector, raw)
         return raw, advance_col(raw, col, tm.cols), []
 
-    specs = [
-        RenderSpec(
-            expr=sp.expr,
-            display=sp.display,
-            is_env=sp.is_env,
-            dpi=display_dpi if sp.display else inline_dpi,
-            fg=renderer.fg,
-            preamble_hash=renderer.preamble_hash,
-        )
-        for sp in spans
-    ]
-    glyphs, errors = renderer.render_batch(specs)
+    regular_specs: list[RenderSpec] = []
+    regular_idx: dict[int, RenderSpec] = {}
+    tikz_items: list[tuple[str, int]] = []
+    math_tikz_idx: dict[int, int] = {}
+    for s_idx, sp in enumerate(spans):
+        if is_diagram_expr(sp.expr, sp.is_env):
+            math_tikz_idx[s_idx] = len(tikz_items)
+            tikz_items.append((sp.expr, display_dpi))
+        else:
+            spec = RenderSpec(
+                expr=sp.expr,
+                display=sp.display,
+                is_env=sp.is_env,
+                dpi=display_dpi if sp.display else inline_dpi,
+                fg=renderer.fg,
+                preamble_hash=renderer.preamble_hash,
+            )
+            regular_specs.append(spec)
+            regular_idx[s_idx] = spec
+
+    fenced_tikz_base = len(tikz_items)
+    for diag in fenced_diagrams:
+        tikz_items.append((diag.code, display_dpi))
+
+    glyphs, errors = renderer.render_batch(regular_specs) if regular_specs else ({}, {})
+    tikz_glyphs, tikz_errors = (
+        renderer.render_tikz_batch(tikz_items, bg=bg_hex, card=False) if tikz_items else ({}, {})
+    )
+
+    # Merge math, TikZ diagram, and image events in plain-text order
+    events: list[tuple[int, int, int, str, object, object]] = []
+    ev_order = 0
+    for s_idx, sp in enumerate(spans):
+        if s_idx in math_tikz_idx:
+            ti = math_tikz_idx[s_idx]
+            events.append((sp.start, sp.end, ev_order, "tikz_math", sp, (tikz_glyphs.get(ti), tikz_errors.get(ti))))
+        else:
+            events.append((sp.start, sp.end, ev_order, "math", sp, regular_idx[s_idx]))
+        ev_order += 1
+    for d_idx, diag in enumerate(fenced_diagrams):
+        ti = fenced_tikz_base + d_idx
+        d_glyphs = tikz_glyphs.get(ti)
+        if not d_glyphs:
+            continue
+        if diag.replace:
+            events.append((diag.start, diag.end, ev_order, "tikz_replace", diag, d_glyphs))
+        else:
+            events.append((diag.end, diag.end, ev_order, "tikz_append", diag, d_glyphs))
+        ev_order += 1
+    for img in img_spans:
+        ig = load_image_glyph(img.path)
+        if ig is None:
+            continue
+        if img.replace:
+            events.append((img.start, img.end, ev_order, "img_replace", img, ig))
+        else:
+            nl = plain.find("\n", img.end)
+            line_end = len(plain) if nl == -1 else nl
+            events.append((line_end, line_end, ev_order, "img_append", img, ig))
+        ev_order += 1
+    events.sort(key=lambda e: (e[0], e[1], e[2]))
 
     out: list[str] = []
     err_list: list[str] = []
     cursor = 0
 
-    for sp, spec in zip(spans, specs):
-        raw_start = idx_map[sp.start]
-        raw_end = idx_map[sp.end]
+    for ev_start, ev_end, _, kind, payload, extra in events:
+        raw_start = idx_map[ev_start]
+        raw_end = idx_map[ev_end]
+
+        if kind == "img_append":
+            img = payload  # type: ignore[assignment]
+            ig = extra     # type: ignore[assignment]
+            if raw_start > cursor:
+                before = raw[cursor:raw_start]
+                out.append(before)
+                if collector is not None:
+                    append_text_to_rows(collector, before)
+                col = advance_col(before, col, tm.cols)
+            if raw_start >= cursor:
+                if raw_start < len(raw) and raw[raw_start] == "\n":
+                    out.append("\n")
+                    if collector is not None:
+                        collector.append(InlineRow())
+                    col = 0
+                    cursor = raw_start + 1
+                else:
+                    cursor = raw_start
+            if stats is not None:
+                stats["rendered"] = stats.get("rendered", 0) + 1
+            raw_img_ref = str(img.path)
+            if tm.is_kitty:
+                png, ic, ir = layout_display_glyph(ig, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=1.0)
+                col = _emit_display_block(out, png, ic, ir, "", tm, indent, center, col)
+                if collector is not None:
+                    collector.append(DisplayRow(
+                        glyph=ig, weight=1.0, bg_hex=bg_hex,
+                        indent=indent, center=center, cols=ic, rows=ir, raw_text=raw_img_ref,
+                    ))
+                    collector.append(InlineRow())
+            elif collector is not None:
+                collector.append(DisplayRow(
+                    glyph=ig, weight=1.0, bg_hex=bg_hex,
+                    indent=indent, center=center, raw_text=raw_img_ref,
+                ))
+                collector.append(InlineRow())
+            continue
+
+        if kind == "tikz_append":
+            diag = payload  # type: ignore[assignment]
+            d_glyphs = extra  # type: ignore[assignment]
+            if raw_start > cursor:
+                before = raw[cursor:raw_start]
+                out.append(before)
+                if collector is not None:
+                    append_text_to_rows(collector, before)
+                col = advance_col(before, col, tm.cols)
+            if raw_start >= cursor:
+                if raw_start < len(raw) and raw[raw_start] == "\n":
+                    out.append("\n")
+                    if collector is not None:
+                        collector.append(InlineRow())
+                    col = 0
+                    cursor = raw_start + 1
+                else:
+                    cursor = raw_start
+            for gl in d_glyphs:
+                if stats is not None:
+                    stats["rendered"] = stats.get("rendered", 0) + 1
+                if tm.is_kitty:
+                    png, ic, ir = layout_display_glyph(gl, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=1.0)
+                    col = _emit_display_block(out, png, ic, ir, "", tm, indent, center, col)
+                    if collector is not None:
+                        collector.append(DisplayRow(
+                            glyph=gl, weight=1.0, bg_hex=bg_hex,
+                            indent=indent, center=center, cols=ic, rows=ir, raw_text=diag.code,
+                        ))
+                        collector.append(InlineRow())
+                elif collector is not None:
+                    collector.append(DisplayRow(
+                        glyph=gl, weight=1.0, bg_hex=bg_hex,
+                        indent=indent, center=center, raw_text=diag.code,
+                    ))
+                    collector.append(InlineRow())
+            continue
+
+        if raw_start < cursor:
+            continue
         if raw_start > cursor:
             before = raw[cursor:raw_start]
             out.append(before)
@@ -101,6 +246,123 @@ def render_text_chunk(
                 append_text_to_rows(collector, before)
             col = advance_col(before, col, tm.cols)
 
+        if kind in ("tikz_replace", "tikz_math"):
+            raw_span = raw[raw_start:raw_end]
+            inner_sgr = extract_sgr(raw_span)
+            if kind == "tikz_math":
+                sp_t = payload  # type: ignore[assignment]
+                d_glyphs, t_err = extra  # type: ignore[misc]
+                whole_line = sp_t.is_whole_line
+                raw_label = sp_t.expr
+            else:
+                diag_t = payload  # type: ignore[assignment]
+                d_glyphs = extra  # type: ignore[assignment]
+                t_err = None
+                whole_line = True
+                raw_label = diag_t.code
+
+            if not d_glyphs:
+                if strict and t_err:
+                    err_list.append(f"{raw_label!r}: {t_err}")
+                out.append(raw_span)
+                if collector is not None:
+                    append_text_to_rows(collector, raw_span)
+                col = advance_col(raw_span, col, tm.cols)
+                cursor = raw_end
+                continue
+
+            if tm.is_kitty:
+                if whole_line and out:
+                    last = out[-1]
+                    nl_pos = last.rfind("\n")
+                    prefix = last[: nl_pos + 1] if nl_pos != -1 else ""
+                    suffix = last[nl_pos + 1 :]
+                    if strip_ansi_with_map(suffix)[0].strip() == "":
+                        out[-1] = prefix + extract_sgr(suffix)
+                        col = 0
+                if collector is not None and whole_line:
+                    drop_trailing_blank_indent(collector)
+                for gl in d_glyphs:
+                    if stats is not None:
+                        stats["rendered"] = stats.get("rendered", 0) + 1
+                    png, ic, ir = layout_display_glyph(gl, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=1.0)
+                    col = _emit_display_block(out, png, ic, ir, inner_sgr, tm, indent, center, col)
+                    if collector is not None:
+                        collector.append(DisplayRow(
+                            glyph=gl, weight=1.0, bg_hex=bg_hex,
+                            indent=indent, center=center, cols=ic, rows=ir, raw_text=raw_span,
+                        ))
+                        collector.append(InlineRow())
+                if raw_end < len(raw) and raw[raw_end] == "\n":
+                    raw_end += 1
+            else:
+                out.append(raw_span)
+                col = advance_col(raw_span, col, tm.cols)
+                if collector is not None:
+                    if whole_line:
+                        drop_trailing_blank_indent(collector)
+                    for gl in d_glyphs:
+                        collector.append(DisplayRow(
+                            glyph=gl, weight=1.0, bg_hex=bg_hex,
+                            indent=indent, center=center, raw_text=raw_span,
+                        ))
+                        collector.append(InlineRow())
+                    if raw_end < len(raw) and raw[raw_end] == "\n":
+                        raw_end += 1
+            cursor = raw_end
+            continue
+
+        if kind == "img_replace":
+            img = payload  # type: ignore[assignment]
+            ig = extra     # type: ignore[assignment]
+            raw_span = raw[raw_start:raw_end]
+            inner_sgr = extract_sgr(raw_span)
+            ls = plain.rfind("\n", 0, img.start) + 1
+            le = plain.find("\n", img.end)
+            if le == -1:
+                le = len(plain)
+            whole_line = plain[ls : img.start].strip() == "" and plain[img.end : le].strip() == ""
+            if stats is not None:
+                stats["rendered"] = stats.get("rendered", 0) + 1
+            if tm.is_kitty:
+                png, ic, ir = layout_display_glyph(ig, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=1.0)
+                if whole_line and out:
+                    last = out[-1]
+                    nl_pos = last.rfind("\n")
+                    prefix = last[: nl_pos + 1] if nl_pos != -1 else ""
+                    suffix = last[nl_pos + 1 :]
+                    if strip_ansi_with_map(suffix)[0].strip() == "":
+                        out[-1] = prefix + extract_sgr(suffix)
+                        col = 0
+                col = _emit_display_block(out, png, ic, ir, inner_sgr, tm, indent, center, col)
+                if collector is not None:
+                    if whole_line:
+                        drop_trailing_blank_indent(collector)
+                    collector.append(DisplayRow(
+                        glyph=ig, weight=1.0, bg_hex=bg_hex,
+                        indent=indent, center=center, cols=ic, rows=ir, raw_text=raw_span,
+                    ))
+                    collector.append(InlineRow())
+                if raw_end < len(raw) and raw[raw_end] == "\n":
+                    raw_end += 1
+            else:
+                out.append(raw_span)
+                col = advance_col(raw_span, col, tm.cols)
+                if collector is not None:
+                    if whole_line:
+                        drop_trailing_blank_indent(collector)
+                    collector.append(DisplayRow(
+                        glyph=ig, weight=1.0, bg_hex=bg_hex,
+                        indent=indent, center=center, raw_text=raw_span,
+                    ))
+                    collector.append(InlineRow())
+                    if raw_end < len(raw) and raw[raw_end] == "\n":
+                        raw_end += 1
+            cursor = raw_end
+            continue
+
+        sp = payload  # type: ignore[assignment]
+        spec = extra  # type: ignore[assignment]
         key = spec_key(spec)
         glyph = glyphs.get(key)
         raw_span = raw[raw_start:raw_end]
@@ -300,12 +562,12 @@ def run_filter(
     scene = DocumentScene()
     had_err = False
 
-    def _emit_chunk(raw_text: str, r_use: RemoteRenderer, label: str = "") -> None:
+    def _emit_chunk(raw_text: str, r_use: RemoteRenderer, label: str = "", base_dir: Path | None = None) -> None:
         nonlocal had_err
         collector = scene.items if copy else None
         rendered, _, errs = render_text_chunk(
             raw_text, r_use, tm, inline_dpi, display_dpi, bg_hex, indent, center, strict,
-            collector=collector,
+            collector=collector, base_dir=base_dir,
         )
         sys.stdout.write(rendered)
         sys.stdout.flush()
@@ -346,7 +608,7 @@ def run_filter(
                 macros, raw = extract_tex_preamble(raw)
                 if macros:
                     r_use = renderer.with_preamble(macros)
-            _emit_chunk(raw, r_use, label=fp)
+            _emit_chunk(raw, r_use, label=fp, base_dir=pth.resolve().parent)
 
     if copy:
         font_path, cell_pct = _term_font_args(renderer)

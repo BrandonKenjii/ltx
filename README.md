@@ -20,6 +20,7 @@ A modular collection of theme-synced LaTeX and TikZ tools built around a standal
 - **Persistent disk cache:** caches compiled PNGs and `.fmt` files in `~/.cache/ltx/`, keyed by expression, foreground color, DPI, preamble, and mode
 - **Smart scanning:** handles `$...$`, `\(...\)`, `$$...$$`, `\[...\]`, and standard math environments while skipping fenced code blocks, inline code spans, escaped `\$`, and currency like `$5`
 - **Theme sync:** reads colors from `~/.config/theme/current` (when present) or falls back to built-in defaults; override with `--fg` and `--bg`
+- **Ask AI mode (`:ai` / `--ai`):** toggle Ask AI mode inside the `ltx` REPL (or pass `--ai`) to send questions to `agy`, `claude`, `gemini`, `codex`, `opencode`, or any custom CLI agent (`--ai-cmd` / `LTX_AI_CMD`) with multi-turn session continuity, instructing the agent to use TikZ (not HTML-to-PNG) for diagrams and rendering Markdown (`glow` or built-in ANSI fallback), LaTeX math (`ltx-render`), and TikZ diagrams (`tikz`) inline in the chat
 - **PNG export & clipboard:** save high-DPI (300 DPI default) transparent or rounded theme-colored card PNGs to a file, or copy rendered output to the clipboard with `-c`/`--copy` across `ltx`, `texcat`, `texmd`, `--overlay`, and `tikz` (composite text + math PNGs for documents and mixed prose; terminal output continues rendering alongside copy)
 - **Safe by default:** runs TeX with `-no-shell-escape`, `openin_any=p`, `openout_any=p`, Ghostscript with `-dSAFER`, and blocks dangerous TeX primitives (such as `\write18`, `\input`, `\include`, `\catcode`, and LuaTeX escapes)
 
@@ -30,7 +31,7 @@ A modular collection of theme-synced LaTeX and TikZ tools built around a standal
 - **TeX Live (core):** `latex`, `dvipng`, and packages `amsmath`, `amssymb`, `amsfonts`, `mathtools`, `bm`, `preview`, `varwidth`
 - **Optional — rich diagrams/color & `tikz`:** `pdflatex`, Ghostscript (`gs`, or `pdftocairo`), and packages `standalone`, `xcolor`, `cancel`, `tikz`, `tikz-cd` (plus optional `pgfplots`, `circuitikz`, `forest`, `tikz-3dplot`, etc., auto-loaded when used)
 - **Optional — SVG export (`tikz -o file.svg`):** `pdftocairo` or `dvisvgm`
-- **Optional — Markdown (`texmd`):** `glow` (falls back to plain `texcat`-style rendering if unavailable)
+- **Optional — Markdown (`texmd` / `--ai`):** `glow` (falls back to built-in theme-synced ANSI Markdown rendering if unavailable)
 - **Optional — clipboard (`-c` / `:copy` / `:card`):** `wl-copy` (Wayland) or `xclip` (X11)
 
 ## Installation
@@ -147,15 +148,20 @@ Exported card (`ltx --card -o sum.png '\sum_{n=1}^\infty \frac{1}{n^2} = \frac{\
 
 ![Rounded theme-colored card PNG exported with ltx --card showing the Basel problem](assets/card.png)
 
-### Interactive REPL (`ltx`)
+### Interactive REPL & Ask AI (`ltx`)
 
 Run `ltx` with no arguments on a TTY (or pass `-r` / `--repl`):
 
 ```sh
 ltx
+ltx --ai                              # start directly with Ask AI toggled on
+ltx --ai 'Derive the Gaussian integral'   # one-shot Ask AI rendered in Kitty
+ltx --ai --ai-cmd claude              # choose a specific CLI agent tool
 ```
 
-REPL commands: `:d` (display mode), `:i` (inline mode), `:autocopy` (auto-copy each render to clipboard), `:scale N` (0.3–4.0), `:fg #hex`, `:copy`, `:card`, `:save FILE`, `:clear`, `:help`, `:q` (also `:quit` / `:exit`).
+REPL commands: `:ai` (toggle Ask AI mode on/off), `:ask QUESTION` (one-off AI question without toggling), `:d` (display mode), `:i` (inline mode), `:autocopy` (auto-copy each render to clipboard), `:scale N` (0.3–4.0), `:fg #hex`, `:copy`, `:card`, `:save FILE`, `:clear`, `:help`, `:q` (also `:quit` / `:exit`).
+
+In Ask AI mode (`:ai`), prompts are forwarded to the active CLI agent (`agy` by default or whichever agent is detected from `LTX_AI_CMD`, active agent environment, or `PATH`: `agy`, `claude`, `gemini`, `codex`, `opencode`, or a custom command with optional `{prompt}` placeholder) with instructions to format prose in Markdown/LaTeX and author diagrams in TikZ (using internal `tikz` / `ltx-render` tools rather than HTML-to-PNG). Responses render Markdown (via `glow` or built-in ANSI fallback), inline/display LaTeX, and TikZ diagrams (compiled inline via the internal `tikz` worker) directly in the chat. AI subcommands: `:ai on|off`, `:ai tool CMD`, `:ai tools`, `:ai new`, `:ai continue`, `:ai resume ID`, `:ai status`, `:ai raw`, `:ai help`.
 
 ![Interactive ltx REPL rendering a Fourier transform, matrix, inline prose, and color-customized cancellation](assets/repl.png)
 
@@ -246,6 +252,10 @@ Commands:
 | `-m`, `--md` | Render Markdown via `glow` with embedded math (`texmd`) |
 | `-t`, `--tikz` | Render TikZ snippets, `.tikz`/`.tex` files, or stdin (`tikz`) |
 | `-r`, `--repl` | Start interactive LaTeX/TikZ REPL |
+| `--ai` | Start REPL with Ask AI mode toggled on, or ask a one-shot question when prompt inputs/stdin are provided |
+| `--ai-cmd CMD` | CLI agent command for Ask AI mode (`agy`, `claude`, `gemini`, `codex`, `opencode`, or custom command with optional `{prompt}`; default: `LTX_AI_CMD` or auto-detect) |
+| `--ai-continue` | With `--ai`, continue the agent's most recent conversation |
+| `--ai-resume ID` | With `--ai`, resume a specific agent conversation/session ID |
 | `--overlay` | Kitty overlay viewer (reads stdin, waits to close) |
 | `--worker` | Run as a persistent stdio NDJSON render worker (`ltx-render --worker`, `tikz --worker`, or legacy `ltx --worker` proxy) |
 | `-d`, `--display` | Force display-style math for a direct expression |
