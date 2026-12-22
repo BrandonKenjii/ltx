@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ltx-cli"
+dynamic = ["version"]
+description = "Theme-synced Kitty terminal LaTeX viewer, stream filter (texcat), and Markdown viewer (texmd)"
+license = "MIT"
+requires-python = ">=3.9"
+dependencies = ["Pillow>=9"]
+
+[project.scripts]
+ltx = "ltx_cli.cli:run"
+texcat = "ltx_cli.cli:run"
+texmd = "ltx_cli.cli:run"
+
+[tool.setuptools.dynamic]
+version = { attr = "ltx_cli.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ltx_cli*"]

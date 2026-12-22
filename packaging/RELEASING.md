@@ -80,9 +80,9 @@ files (`Release.gpg` + `InRelease`), and signs the Arch `.pkg.tar.zst` and
 ## Cutting a release
 
 1. Update the version in:
-   - `src/ltx/__init__.py` (`__version__`)
+   - `tools/ltx-render/ltx_render/__init__.py`, `tools/ltx/ltx_cli/__init__.py`, and `tools/tikz/ltx_tikz/__init__.py` (`__version__`)
    - `debian/changelog` (new top entry `ltx (X.Y.Z-1) unstable; urgency=medium`)
-   - `packaging/aur/ltx/PKGBUILD` (`pkgver`) and `packaging/ltx.1` header
+   - `packaging/aur/ltx/PKGBUILD` (`pkgver`), `packaging/ltx.1`, and `packaging/ltx-render.1` headers
 2. Commit, tag, and push:
 
    ```sh

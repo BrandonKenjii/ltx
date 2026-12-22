@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ltx-render"
+dynamic = ["version"]
+description = "Standalone LaTeX-to-PNG renderer (batched latex+dvipng, rich pdflatex+gs fallback, disk cache, and NDJSON worker)"
+license = "MIT"
+requires-python = ">=3.9"
+dependencies = ["Pillow>=9"]
+
+[project.scripts]
+ltx-render = "ltx_render.cli:run"
+
+[tool.setuptools.dynamic]
+version = { attr = "ltx_render.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ltx_render*"]

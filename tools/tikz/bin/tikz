@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""tikz — standalone TikZ & PGFPlots renderer entrypoint."""
+import os
+import sys
+
+_PKG_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if _PKG_ROOT not in sys.path:
+    sys.path.insert(0, _PKG_ROOT)
+
+from ltx_tikz.cli import run
+
+if __name__ == "__main__":
+    run()

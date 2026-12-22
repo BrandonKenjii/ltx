@@ -37,11 +37,16 @@ jobs:
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
           VERSION="${TAG#v}"
-          PY_VER=$(python3 -c "import re; print(re.search(r'__version__\s*=\s*\"([^\"]+)\"', open('src/ltx/__init__.py').read()).group(1))")
-          if [ "$VERSION" != "$PY_VER" ]; then
-            echo "::error::Tag version ($VERSION) does not match src/ltx/__init__.py ($PY_VER)"
-            exit 1
-          fi
+          for pkg_init in \
+            tools/ltx-render/ltx_render/__init__.py \
+            tools/ltx/ltx_cli/__init__.py \
+            tools/tikz/ltx_tikz/__init__.py; do
+            PY_VER=$(python3 -c "import re, sys; print(re.search(r'__version__\s*=\s*\"([^\"]+)\"', open(sys.argv[1]).read()).group(1))" "$pkg_init")
+            if [ "$VERSION" != "$PY_VER" ]; then
+              echo "::error::Tag version ($VERSION) does not match $pkg_init ($PY_VER)"
+              exit 1
+            fi
+          done
           DEB_VER=$(head -n1 debian/changelog | sed -n 's/^ltx (\([^)]*\)).*/\1/p')
           if [[ "$DEB_VER" != "${VERSION}-"* ]]; then
             echo "::error::debian/changelog top version ($DEB_VER) does not match ${VERSION}-*"

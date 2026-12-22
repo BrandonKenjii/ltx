@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ltx-tikz"
+dynamic = ["version"]
+description = "Dedicated theme-synced TikZ and PGFPlots renderer, live watcher, REPL, and worker for Kitty and Neovim"
+license = "MIT"
+requires-python = ">=3.9"
+dependencies = ["Pillow>=9"]
+
+[project.scripts]
+tikz = "ltx_tikz.cli:run"
+
+[tool.setuptools.dynamic]
+version = { attr = "ltx_tikz.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ltx_tikz*"]

@@ -35,7 +35,7 @@ pkgver() {
     git describe --long --tags --abbrev=7 --match 'v*' | sed 's/^v//;s/\([^-]*-g\)/r\1/;s/-/./g'
   else
     local base
-    base=$(python3 -c "import re; print(re.search(r'__version__\s*=\s*\"([^\"]+)\"', open('src/ltx/__init__.py').read()).group(1))")
+    base=$(python3 -c "import re; print(re.search(r'__version__\s*=\s*\"([^\"]+)\"', open('tools/ltx-render/ltx_render/__init__.py').read()).group(1))")
     printf '%s.r%s.g%s\n' "$base" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
   fi
 }

@@ -39,5 +39,6 @@ Description: inline LaTeX and TikZ renderer for the Kitty graphics protocol
  supporting the Kitty graphics protocol, with optical font and baseline
  matching, persistent disk caching, theme sync, and PNG/SVG/PDF export.
  .
- This package provides four CLI entrypoints (ltx, texcat, texmd, tikz) and
- the bundled ltx.nvim Neovim plugin installed into Neovim's system packpath.
+ This package provides the standalone LaTeX-to-PNG renderer (ltx-render),
+ four terminal CLI tools (ltx, texcat, texmd, tikz), and the bundled
+ ltx.nvim Neovim plugin installed into Neovim's system packpath.

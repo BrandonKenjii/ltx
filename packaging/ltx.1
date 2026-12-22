@@ -23,11 +23,15 @@ renders LaTeX mathematics and TikZ diagrams inline in terminals supporting the
 Kitty graphics protocol, exports high-DPI PNG/SVG/PDF images, runs an
 interactive REPL, and ships a bundled Neovim plugin (\fBltx.nvim\fR).
 .PP
-A single launcher selects its default mode from \fBargv[0]\fR:
+A collection of separated tools built around the standalone \fBltx-render\fR(1)
+LaTeX-to-PNG converter:
+.TP
+.B ltx-render
+Standalone LaTeX-to-PNG CLI and NDJSON worker (\fBman ltx-render\fR).
 .TP
 .B ltx
-Render a direct LaTeX expression (or start the interactive REPL on a TTY /
-filter stdin when piped).
+Render a direct LaTeX expression in Kitty (or start the interactive REPL on a TTY /
+filter stdin when piped), delegating LaTeX-to-PNG conversion to \fBltx-render\fR.
 .TP
 .B texcat
 Stream or file filter (\fBltx \-f\fR) rendering embedded \fB$...$\fR,
@@ -58,7 +62,9 @@ Start interactive LaTeX or TikZ REPL.
 Kitty overlay viewer reading stdin with ANSI formatting preserved.
 .TP
 .B \-\-worker
-Run as a persistent stdio NDJSON render worker (used by \fBltx.nvim\fR).
+Run an NDJSON stdio worker proxy forwarding LaTeX requests to \fBltx-render \-\-worker\fR
+and TikZ requests to \fBtikz \-\-worker\fR (legacy compatibility; \fBltx.nvim\fR invokes
+\fBltx-render\fR and \fBtikz\fR directly by default).
 .TP
 .BR \-d ", " \-\-display ", " \-i ", " \-\-inline
 Force display-style or inline-style math for a direct expression.
@@ -117,6 +123,7 @@ Cached PNGs, precompiled TeX \fB.fmt\fR files, rendered cards, and REPL history.
 .SH AUTHOR
 Brandon (BrandonKenjii) <tangbrandonk@gmail.com>
 .SH SEE ALSO
+.BR ltx-render (1),
 .BR latex (1),
 .BR pdflatex (1),
 .BR dvipng (1),

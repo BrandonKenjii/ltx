@@ -1,6 +1,13 @@
 # ltx
 
-Theme-synced inline LaTeX and TikZ renderer for [Kitty](https://sw.kovidgoyal.net/kitty/) using the Kitty graphics protocol. A thin executable Python entrypoint (`ltx`, backed by the `src/ltx/` package) provides four commands selected by `argv[0]` (or flags): `ltx`, `texcat`, `texmd`, and `tikz`.
+A modular collection of theme-synced LaTeX and TikZ tools built around a standalone LaTeX-to-PNG renderer (`ltx-render`). Each tool lives in its own directory under `tools/` with zero cross-tool Python imports; every tool that needs LaTeX rendering calls `ltx-render` as a separate external tool.
+
+| Tool | Location | Role |
+| --- | --- | --- |
+| `ltx-render` | `tools/ltx-render/` | Standalone LaTeX → PNG converter (one-shot CLI, `--batch`, and persistent NDJSON `--worker`) |
+| `ltx`, `texcat`, `texmd` | `tools/ltx/` | Kitty terminal direct viewer, REPL, overlay, stream/file filter, and `glow` Markdown viewer (calls `ltx-render`) |
+| `tikz` | `tools/tikz/` | Dedicated TikZ/PGFPlots renderer, live watcher, multiline REPL, vector exporter, and `--worker` (calls `ltx-render` for incremental label slots) |
+| `ltx.nvim` | `tools/ltx.nvim/` | Zero-dependency Neovim 0.10+ plugin (calls `ltx-render --worker` and `tikz --worker`) |
 
 ![ltx rendering a Gaussian integral, baseline-aligned inline math, and a tikz-cd commutative diagram in Kitty](assets/direct.png)
 
@@ -28,7 +35,7 @@ Theme-synced inline LaTeX and TikZ renderer for [Kitty](https://sw.kovidgoyal.ne
 
 ## Installation
 
-Packaged installs (`pacman`, `apt`, and `make install`) install `ltx`, `texcat`, `texmd`, and `tikz` into `/usr/bin` (with manual pages under `man ltx`) and automatically install the bundled `ltx.nvim` plugin into Neovim's system `packpath` (`/usr/share/nvim/site/pack/ltx/start/ltx.nvim`).
+Packaged installs (`pacman`, `apt`, and `make install`) install `ltx-render`, `ltx`, `texcat`, `texmd`, and `tikz` into `/usr/bin` (with manual pages under `man ltx-render` and `man ltx`, and isolated private package directories under `/usr/share/ltx/`) and automatically install the bundled `ltx.nvim` plugin into Neovim's system `packpath` (`/usr/share/nvim/site/pack/ltx/start/ltx.nvim`).
 
 ### Arch Linux (`pacman` / AUR)
 
@@ -100,7 +107,7 @@ make install PREFIX="$HOME/.local" # per-user, no root
 # Pass NVIM=0 to skip installing the bundled Neovim plugin
 ```
 
-Or run `install.sh` from a git checkout to symlink `ltx`, `texcat`, `texmd`, and `tikz` into `~/.local/bin` (changes in the repo take effect immediately):
+Or run `install.sh` from a git checkout to symlink `ltx-render`, `ltx`, `texcat`, `texmd`, and `tikz` into `~/.local/bin` (changes in the repo take effect immediately):
 
 ```sh
 ./install.sh
@@ -109,11 +116,23 @@ Or run `install.sh` from a git checkout to symlink `ltx`, `texcat`, `texmd`, and
 Options:
 
 - `./install.sh --bin-dir /path/to/bin` — install into a custom directory (also honors `BIN_DIR`)
-- `./install.sh --uninstall` — remove symlinks that point to this repository's `ltx`
+- `./install.sh --uninstall` — remove symlinks that point to this repository's tools
 
-Existing non-symlink files at the target paths are backed up before replacing. Make sure the target directory is on your `PATH`. You can also install the Python CLI with `pipx install .` (requires TeX Live and `dvipng` from your OS package manager).
+Existing non-symlink files at the target paths are backed up before replacing. Make sure the target directory is on your `PATH`. You can also install the full CLI suite with `pipx install .`, or install only the standalone renderer with `pipx install ./tools/ltx-render` (requires TeX Live and `dvipng` from your OS package manager).
 
 ## Usage
+
+### Standalone LaTeX → PNG renderer (`ltx-render`)
+
+`ltx-render` is a standalone, terminal-agnostic LaTeX-to-PNG tool used directly or called by other tools over CLI/NDJSON stdio:
+
+```sh
+ltx-render '\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}' -o integral.png
+ltx-render --card --dpi 300 '\sum_{n=1}^\infty \frac{1}{n^2} = \frac{\pi^2}{6}' -o sum.png
+ltx-render --json 'E = mc^2'                 # render to cache and print JSON metadata
+echo 'E = mc^2' | ltx-render -o - > eq.png   # raw PNG bytes on stdout
+ltx-render --worker                          # persistent NDJSON stdio worker
+```
 
 ### Direct rendering & export (`ltx`)
 
@@ -188,7 +207,7 @@ Reads stdin (preserving ANSI formatting), renders embedded math, and waits for `
 
 ### Neovim plugin (`ltx.nvim`)
 
-This repository also ships a zero-dependency Neovim 0.10+ plugin (`plugin/ltx.lua`, `lua/ltx/`) that communicates with a persistent `ltx --worker` process and displays PNGs via the Kitty graphics protocol (using Unicode placeholders on Kitty/Ghostty, `tmux` passthrough when applicable, chunked transfer over SSH, and a direct fallback where placeholders are unsupported). Requires `termguicolors`.
+This repository also ships a zero-dependency Neovim 0.10+ plugin (`tools/ltx.nvim/`, with root `plugin/` and `lua/` compatibility symlinks) that communicates directly with persistent `ltx-render --worker` (LaTeX) and `tikz --worker` (TikZ) processes and displays PNGs via the Kitty graphics protocol (using Unicode placeholders on Kitty/Ghostty, `tmux` passthrough when applicable, chunked transfer over SSH, and a direct fallback where placeholders are unsupported). Requires `termguicolors`.
 
 It supports floating previews, inline buffer rendering, and a live side-by-side rendered split pane.
 
@@ -196,12 +215,13 @@ Install with [`lazy.nvim`](https://github.com/folke/lazy.nvim):
 
 ```lua
 {
-  dir = vim.fn.expand("~/Projects/ltx"),
+  dir = vim.fn.expand("~/Projects/ltx/tools/ltx.nvim"), -- or ~/Projects/ltx
   name = "ltx.nvim",
   main = "ltx",
   cmd = { "Ltx", "LtxTikz", "LtxToggle", "LtxSplit", "LtxSplitToggle", "LtxSplitStop", "LtxMode", "LtxClear", "LtxClose", "LtxRestart" },
   opts = {
-    -- cmd = { vim.fn.expand("~/Projects/ltx/ltx"), "--worker" }, -- override if `ltx` on PATH is older
+    -- render_cmd = { "ltx-render", "--worker" },
+    -- tikz_cmd = { "tikz", "--worker" },
     -- inline = { auto = false }, -- opt-in; set `image.math.enabled = false` in snacks.nvim to avoid duplicates
     -- split = { position = "right", width = 0.5, sync_scroll = true },
   },
@@ -227,7 +247,7 @@ Commands:
 | `-t`, `--tikz` | Render TikZ snippets, `.tikz`/`.tex` files, or stdin (`tikz`) |
 | `-r`, `--repl` | Start interactive LaTeX/TikZ REPL |
 | `--overlay` | Kitty overlay viewer (reads stdin, waits to close) |
-| `--worker` | Run as a persistent stdio render worker (used by `ltx.nvim`) |
+| `--worker` | Run as a persistent stdio NDJSON render worker (`ltx-render --worker`, `tikz --worker`, or legacy `ltx --worker` proxy) |
 | `-d`, `--display` | Force display-style math for a direct expression |
 | `-i`, `--inline` | Force inline-style math for a direct expression |
 | `--fg HEX` | Foreground hex color (default: active theme `FG` or built-in default) |

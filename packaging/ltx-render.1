@@ -1,0 +1,79 @@
+.TH LTX-RENDER 1 "December 2026" "ltx-render 0.1.0" "User Commands"
+.SH NAME
+ltx-render \- standalone LaTeX-to-PNG renderer and NDJSON render worker
+.SH SYNOPSIS
+.B ltx-render
+.RI [ OPTIONS ]
+.RI [ EXPR ... ]
+.br
+.B ltx-render
+.B \-\-worker
+.RI [ OPTIONS ]
+.br
+.B ltx-render
+.B \-\-batch
+.RI [ OPTIONS ]
+.SH DESCRIPTION
+.B ltx-render
+is a standalone LaTeX-to-PNG conversion tool with batched \fBlatex\fR +
+\fBdvipng\fR compilation, precompiled \fB.fmt\fR format files, rich
+\fBpdflatex\fR + Ghostscript fallback, content-addressed disk caching, and
+optical font/baseline matching.
+.PP
+Other tools in the \fBltx\fR collection (\fBltx\fR, \fBtexcat\fR, \fBtexmd\fR,
+\fBtikz\fR, and \fBltx.nvim\fR) invoke \fBltx-render\fR as a separate tool via
+its CLI or persistent \fB\-\-worker\fR NDJSON stdio interface.
+.SH OPTIONS
+.TP
+.B \-\-worker
+Run as a persistent NDJSON stdio render worker (supports \fBping\fR,
+\fBlatex\fR, \fBbatch\fR, \fBslots\fR, \fBfont_info\fR, \fBrebuild_fmt\fR, and
+\fBclear_cache\fR operations).
+.TP
+.B \-\-batch
+Read a single JSON batch request from stdin, write JSON results to stdout, and exit.
+.TP
+.BR \-d ", " \-\-display ", " \-i ", " \-\-inline ", " \-\-env
+Force display math, inline math, or full LaTeX environment mode.
+.TP
+.BR \-\-raw\-expr ", " \-\-raw\-glyph
+Keep outer math delimiters intact or return raw cached glyph PNGs without post-processing.
+.TP
+.BI \-\-fg " HEX" "\fR, " \-\-bg " HEX" "\fR, " \-\-light
+Override foreground/background hex colors or use a light palette.
+.TP
+.BR \-\-card ", " \-\-pad " N" ", " \-\-crop ", " \-\-no\-crop
+Wrap output on a rounded theme-colored card or control padding/cropping.
+.TP
+.BI \-\-dpi " N" "\fR, " \-s ", " \-\-scale " N" "\fR, " \-\-cell\-width " N" "\fR, " \-\-cell\-height " N"
+Set explicit DPI or compute optical DPI and baseline-aligned cell canvases from terminal cell dimensions.
+.TP
+.BI \-\-font " NAME" "\fR, " \-\-weight " N" "\fR, " \-\-no\-optical "\fR, " \-\-font\-info
+Control optical math font selection, stroke-weight compensation, and font inspection.
+.TP
+.BI \-p ", " \-\-preamble " FILE" "\fR, " \-\-preamble\-text " TEXT" "\fR, " \-\-no\-user\-preamble
+Configure macro preambles.
+.TP
+.BI \-o ", " \-\-out " FILE" "\fR, " \-\-json
+Write PNG to \fIFILE\fR (\fB\-\fR for raw PNG bytes on stdout) or emit JSON metadata.
+.TP
+.BR \-\-no\-cache ", " \-\-rebuild\-fmt ", " \-\-clear\-cache
+Control the disk cache under \fI~/.cache/ltx/\fR.
+.TP
+.BR \-h ", " \-\-help ", " \-\-version
+Show usage help or version and exit.
+.SH FILES
+.TP
+.I ~/.config/ltx/preamble.tex
+Optional custom LaTeX macro preamble loaded automatically unless \fB\-\-no\-user\-preamble\fR is passed.
+.TP
+.I ~/.cache/ltx/
+Cached PNGs, precompiled TeX \fB.fmt\fR files, and post-processed renders.
+.SH AUTHOR
+Brandon (BrandonKenjii) <tangbrandonk@gmail.com>
+.SH SEE ALSO
+.BR ltx (1),
+.BR latex (1),
+.BR pdflatex (1),
+.BR dvipng (1),
+.BR gs (1)

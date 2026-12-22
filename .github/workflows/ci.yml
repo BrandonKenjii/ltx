@@ -38,12 +38,15 @@ jobs:
         run: |
           DEB=$(ls ../ltx_*_all.deb)
           sudo dpkg --force-depends -i "$DEB"
-          for cmd in ltx texcat texmd tikz; do
+          for cmd in ltx-render ltx texcat texmd tikz; do
             "$cmd" --version
             "$cmd" --help >/dev/null
           done
+          printf '%s\n' '{"id":1,"op":"ping"}' | ltx-render --worker | grep -q '"ok":true'
+          printf '%s\n' '{"id":1,"op":"ping"}' | tikz --worker | grep -q '"ok":true'
           printf '%s\n' '{"id":1,"op":"ping"}' | ltx --worker | grep -q '"ok":true'
           test -f /usr/share/nvim/site/pack/ltx/start/ltx.nvim/plugin/ltx.lua
+          test -f /usr/share/man/man1/ltx-render.1.gz
           test -f /usr/share/man/man1/ltx.1.gz
           sudo dpkg -r ltx
 
@@ -75,15 +78,19 @@ jobs:
           namcap "$BUILD_DIR/PKGBUILD" || true
           namcap "$PKG" || true
 
-          # Extract and smoke-test the packaged launcher + Neovim plugin
+          # Extract and smoke-test the packaged launchers + Neovim plugin
           ROOT=$(mktemp -d)
           tar -xf "$PKG" -C "$ROOT"
+          test -x "$ROOT/usr/bin/ltx-render"
           test -x "$ROOT/usr/bin/ltx"
           test -L "$ROOT/usr/bin/texcat"
           test -L "$ROOT/usr/bin/texmd"
-          test -L "$ROOT/usr/bin/tikz"
+          test -x "$ROOT/usr/bin/tikz"
           test -f "$ROOT/usr/share/nvim/site/pack/ltx/start/ltx.nvim/plugin/ltx.lua"
           test -f "$ROOT/usr/share/licenses/ltx-git/LICENSE"
+          test -f "$ROOT/usr/share/man/man1/ltx-render.1.gz"
           test -f "$ROOT/usr/share/man/man1/ltx.1.gz"
-          PYTHONPATH="$ROOT/usr/share/ltx" python3 -m ltx --version
+          PYTHONPATH="$ROOT/usr/share/ltx/ltx-render" python3 -m ltx_render --version
+          PYTHONPATH="$ROOT/usr/share/ltx/ltx" python3 -m ltx_cli --version
+          PYTHONPATH="$ROOT/usr/share/ltx/tikz" python3 -m ltx_tikz --version
           rm -rf "$BUILD_DIR" "$ROOT"

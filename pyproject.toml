@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ltx"
 dynamic = ["version"]
-description = "Theme-synced inline LaTeX and TikZ renderer for the Kitty graphics protocol (CLI and Neovim plugin)"
+description = "Collection of separated LaTeX & TikZ tools: standalone LaTeX-to-PNG renderer (ltx-render), Kitty terminal tools (ltx, texcat, texmd), TikZ tool (tikz), and Neovim plugin (ltx.nvim)"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -26,15 +26,20 @@ dependencies = ["Pillow>=9"]
 Homepage = "https://github.com/BrandonKenjii/ltx"
 Issues = "https://github.com/BrandonKenjii/ltx/issues"
 
-# One function, four names: the mode is picked from argv[0].
 [project.scripts]
-ltx = "ltx.cli:run"
-texcat = "ltx.cli:run"
-texmd = "ltx.cli:run"
-tikz = "ltx.cli:run"
+ltx-render = "ltx_render.cli:run"
+ltx = "ltx_cli.cli:run"
+texcat = "ltx_cli.cli:run"
+texmd = "ltx_cli.cli:run"
+tikz = "ltx_tikz.cli:run"
 
 [tool.setuptools.dynamic]
-version = { attr = "ltx.__version__" }
+version = { attr = "ltx_render.__version__" }
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.setuptools]
+packages = ["ltx_render", "ltx_cli", "ltx_cli.modes", "ltx_tikz"]
+
+[tool.setuptools.package-dir]
+ltx_render = "tools/ltx-render/ltx_render"
+ltx_cli = "tools/ltx/ltx_cli"
+ltx_tikz = "tools/tikz/ltx_tikz"

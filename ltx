@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""ltx / texcat / texmd / tikz — development entrypoint (runs the package in ./src/ltx)."""
+"""Backwards-compatible repo-root dev shim forwarding to tools/ltx or tools/tikz."""
 import os
 import sys
 
-_SRC = os.path.join(os.path.dirname(os.path.realpath(__file__)), "src")
-if _SRC not in sys.path:
-    sys.path.insert(0, _SRC)
+_ROOT = os.path.dirname(os.path.realpath(__file__))
+_PROG = os.path.basename(sys.argv[0]) if sys.argv else "ltx"
 
-from ltx.cli import run
+if _PROG == "tikz":
+    _TARGET = os.path.join(_ROOT, "tools", "tikz", "bin", "tikz")
+elif _PROG == "ltx-render":
+    _TARGET = os.path.join(_ROOT, "tools", "ltx-render", "bin", "ltx-render")
+else:
+    _TARGET = os.path.join(_ROOT, "tools", "ltx", "bin", "ltx")
 
-if __name__ == "__main__":
-    run()
+os.execv(_TARGET, [sys.argv[0], *sys.argv[1:]])
