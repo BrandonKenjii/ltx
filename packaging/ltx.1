@@ -21,8 +21,7 @@ ltx, texcat, texmd, tikz \- theme-synced inline LaTeX and TikZ renderer for the 
 .B ltx
 renders LaTeX mathematics and TikZ diagrams inline in terminals supporting the
 Kitty graphics protocol, exports high-DPI PNG/SVG/PDF images, runs an
-interactive REPL, serves a stdio Model Context Protocol (MCP) server
-(\fB\-\-mcp\fR), and ships a bundled Neovim plugin (\fBltx.nvim\fR).
+interactive REPL, and ships a bundled Neovim plugin (\fBltx.nvim\fR).
 .PP
 A single launcher selects its default mode from \fBargv[0]\fR:
 .TP
@@ -58,9 +57,8 @@ Start interactive LaTeX or TikZ REPL.
 .B \-\-overlay
 Kitty overlay viewer reading stdin with ANSI formatting preserved.
 .TP
-.B \-\-mcp
-Run as a stdio JSON-RPC 2.0 MCP server exposing \fBrender_latex\fR and
-\fBrender_tikz\fR.
+.B \-\-worker
+Run as a persistent stdio NDJSON render worker (used by \fBltx.nvim\fR).
 .TP
 .BR \-d ", " \-\-display ", " \-i ", " \-\-inline
 Force display-style or inline-style math for a direct expression.
@@ -115,7 +113,7 @@ Optional custom LaTeX macro preamble loaded automatically.
 Optional theme slug synced from \fI~/.config/theme/themes/<slug>.conf\fR.
 .TP
 .I ~/.cache/ltx/
-Cached PNGs, precompiled TeX \fB.fmt\fR files, MCP renders, and REPL history.
+Cached PNGs, precompiled TeX \fB.fmt\fR files, rendered cards, and REPL history.
 .SH AUTHOR
 Brandon (BrandonKenjii) <tangbrandonk@gmail.com>
 .SH SEE ALSO

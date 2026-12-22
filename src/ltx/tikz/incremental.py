@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import re
 import shutil
@@ -49,12 +48,9 @@ _SIZE_CMDS_12PT: tuple[tuple[float, str], ...] = (
 )
 _NORMALSZ_PT = 11.9552
 
-_AXIS_LABEL_KEYS = ("xlabel", "ylabel", "zlabel", "title", "subtitle")
-_AXIS_OPT_KEY_RE = re.compile(r"(?:^|,)\s*(xlabel|ylabel|zlabel|title|subtitle)\s*=\s*")
 _NODE_CMD_RE = re.compile(r"\\node(?![A-Za-z])|\bnode(?![A-Za-z])")
 _ENV_RE = re.compile(r"\\(begin|end)\{([A-Za-z*]+)\}")
 _ANCHOR_RE = re.compile(r"\banchor\s*=\s*([a-z]+(?:\s+[a-z]+)?)\b")
-_AXIS_LINES_RE = re.compile(r"\baxis\s+lines\s*\*?\s*=\s*([a-z]+)")
 _LEGEND_DRAW_NONE_RE = re.compile(r"\bdraw\s*=\s*none\b")
 _STYLE_MIN_W_RE = re.compile(r"\bminimum\s+(?:width|size)\b")
 _STYLE_MIN_H_RE = re.compile(r"\bminimum\s+(?:height|size)\b")
@@ -119,10 +115,6 @@ _SKIP_FAST_PRE_RE = re.compile(
 
 _MEDIABOX_RE = re.compile(rb"/MediaBox\s*\[\s*(-?[0-9.]+)\s+(-?[0-9.]+)\s+(-?[0-9.]+)\s+(-?[0-9.]+)\s*\]")
 _STREAM_RE = re.compile(rb"<<([^>]*?/Length\s+(\d+)[^>]*?)>>\s*stream\r?\n", re.S)
-_SLOT_TAG_RE = re.compile(
-    r"q /LTX <</s \((\d+)\) /w \(([0-9.-]+)pt\) /h \(([0-9.-]+)pt\) /d \(([0-9.-]+)pt\)>> BDC(.*?)EMC Q",
-    re.S,
-)
 _TOKEN_RE = re.compile(
     r"(?:q /LTX <</s \((\d+)\) /w \(([0-9.-]+)pt\) /h \(([0-9.-]+)pt\) /d \(([0-9.-]+)pt\)>> BDC.*?EMC Q)"
     r"|(-?[0-9.]+)\s+(-?[0-9.]+)\s+(-?[0-9.]+)\s+(-?[0-9.]+)\s+(-?[0-9.]+)\s+(-?[0-9.]+)\s+cm"

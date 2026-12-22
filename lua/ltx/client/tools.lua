@@ -13,35 +13,8 @@ local M = {}
 ---@field dpi? integer
 ---@field kind "latex"|"tikz"
 ---@field title string
----@field text string
 
 local inflight = {} ---@type table<string, (fun(err: string?, result: LtxRenderResult?))[]>
-
----@param text string
----@return string[], integer?, integer?, string?
-local function parse_render_text(text)
-  local paths = {} ---@type string[]
-  local first_w, first_h, vector_path = nil, nil, nil
-  for _, line in ipairs(vim.split(text, "\n", { plain = true })) do
-    local w, h, p = line:match("^Saved PNG preview %((%d+)x(%d+)%):%s+(.+)$")
-    if not p then
-      w, h, p = line:match("^Saved PNG %((%d+)x(%d+)%):%s+(.+)$")
-    end
-    if p then
-      paths[#paths + 1] = vim.trim(p)
-      if not first_w then
-        first_w = tonumber(w)
-        first_h = tonumber(h)
-      end
-    else
-      local vp = line:match("^Saved SVG:%s+(.+)$") or line:match("^Saved PDF:%s+(.+)$")
-      if vp and not vector_path then
-        vector_path = vim.trim(vp)
-      end
-    end
-  end
-  return paths, first_w, first_h, vector_path
-end
 
 ---@param args table
 ---@param opts table
@@ -85,12 +58,12 @@ local function apply_common_args(args, opts, cfg, default_dpi)
   end
 end
 
----@param tool "render_latex"|"render_tikz"
+---@param op "latex"|"tikz"
 ---@param arguments table
 ---@param meta { kind: "latex"|"tikz", title: string, dpi?: integer }
 ---@param cb fun(err: string?, result: LtxRenderResult?)
-function M.call_tool(tool, arguments, meta, cb)
-  local key = tool .. "|" .. cache.canonical_key(arguments)
+local function request_render(op, arguments, meta, cb)
+  local key = op .. "|" .. cache.canonical_key(arguments)
   local can_cache = arguments.format == nil or arguments.format == "png"
   if can_cache then
     local cached = cache.get(key)
@@ -118,45 +91,25 @@ function M.call_tool(tool, arguments, meta, cb)
     end
   end
 
-  process.request("tools/call", { name = tool, arguments = arguments }, function(err, result)
+  process.request(op, arguments, function(err, result)
     if err then
       finish(err, nil)
       return
     end
-    if type(result) ~= "table" then
-      finish("ltx MCP returned unexpected response", nil)
+    if type(result) ~= "table" or type(result.path) ~= "string" or result.path == "" then
+      finish("ltx worker returned unexpected response", nil)
       return
     end
-
-    local texts = {} ---@type string[]
-    for _, block in ipairs(result.content or {}) do
-      if type(block) == "table" and block.type == "text" and type(block.text) == "string" then
-        texts[#texts + 1] = block.text
-      end
-    end
-    local combined = table.concat(texts, "\n")
-
-    if result.isError then
-      finish(combined ~= "" and combined or "ltx render failed", nil)
-      return
-    end
-
-    local paths, w, h, vec = parse_render_text(combined)
-    if #paths == 0 then
-      finish("ltx MCP response did not include a saved PNG path", nil)
-      return
-    end
-
+    local paths = type(result.paths) == "table" and result.paths or { result.path }
     finish(nil, {
-      path = paths[1],
+      path = result.path,
       paths = paths,
-      vector_path = vec,
-      width = w,
-      height = h,
-      dpi = meta.dpi,
+      vector_path = type(result.vector_path) == "string" and result.vector_path or nil,
+      width = tonumber(result.width),
+      height = tonumber(result.height),
+      dpi = tonumber(result.dpi) or meta.dpi,
       kind = meta.kind,
       title = meta.title,
-      text = combined,
     })
   end)
 end
@@ -168,7 +121,7 @@ function M.render_latex(latex, opts, cb)
   opts = opts or {}
   local cfg = config.get()
   local title = opts.title or "LaTeX"
-  local args = { latex = latex, title = title }
+  local args = { latex = latex }
   if opts.display ~= nil then
     args.display = opts.display
   end
@@ -183,7 +136,7 @@ function M.render_latex(latex, opts, cb)
   if opts.cell_height ~= nil then
     args.cell_height = opts.cell_height
   end
-  M.call_tool("render_latex", args, { kind = "latex", title = title, dpi = args.dpi }, cb)
+  request_render("latex", args, { kind = "latex", title = title, dpi = args.dpi }, cb)
 end
 
 ---@param code string
@@ -193,7 +146,7 @@ function M.render_tikz(code, opts, cb)
   opts = opts or {}
   local cfg = config.get()
   local title = opts.title or "TikZ"
-  local args = { code = code, title = title }
+  local args = { code = code }
   apply_common_args(args, opts, cfg, cfg.tikz_dpi)
   if opts.raw_colors ~= nil then
     args.raw_colors = opts.raw_colors
@@ -209,7 +162,7 @@ function M.render_tikz(code, opts, cb)
   if opts.format then
     args.format = opts.format
   end
-  M.call_tool("render_tikz", args, { kind = "tikz", title = title, dpi = args.dpi or 220 }, cb)
+  request_render("tikz", args, { kind = "tikz", title = title, dpi = args.dpi or 220 }, cb)
 end
 
 return M

@@ -231,7 +231,7 @@ function M.refresh(buf)
   local wanted, wanted_list = collect_wanted(src_buf, spans, tex_preamble, sz, cfg, win_text_w, vis_from, vis_to, st.max_width)
   local reusable, to_drop = partition_stale(st, wanted)
 
-  -- Group latex first so the MCP server's micro-batcher compiles all fast-path math in one pass.
+  -- Group latex first so the worker's micro-batcher compiles all fast-path math in one pass.
   local cur_row = vim.api.nvim_get_current_buf() == src_buf and vim.fn.line(".") or vis_from
   table.sort(wanted_list, function(a, b)
     if a.span.kind ~= b.span.kind then

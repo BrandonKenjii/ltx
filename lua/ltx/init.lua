@@ -42,12 +42,6 @@ function M.setup(opts)
       end
     end
   end
-
-  if cfg.watch.auto_open then
-    vim.schedule(function()
-      ui.watch_start({ background = true })
-    end)
-  end
 end
 
 ---@param path string
@@ -104,8 +98,6 @@ local function render_and_preview(kind, source, opts)
       height = res.height,
       dpi = res.dpi,
       source = trimmed,
-      timestamp = os.time(),
-      pid = client.pid(),
     }, {
       seq = seq,
       pin = opts.pin,
@@ -194,29 +186,6 @@ function M.preview_range(kind, line1, line2, opts)
   render_and_preview(chosen, text, opts)
 end
 
----@param opts? table
-function M.watch(opts)
-  ui.watch_start(opts)
-end
-
-function M.watch_stop()
-  ui.watch_stop()
-end
-
----@param opts? table
-function M.watch_toggle(opts)
-  ui.watch_toggle(opts)
-end
-
----@param opts? table
-function M.latest(opts)
-  ui.show_latest(opts)
-end
-
-function M.pick()
-  ui.pick()
-end
-
 ---@param buf? integer
 function M.inline_enable(buf)
   split.close(buf)
@@ -297,7 +266,7 @@ end
 
 function M.restart()
   client.restart()
-  vim.notify("ltx MCP server restarted", vim.log.levels.INFO)
+  vim.notify("ltx render worker restarted", vim.log.levels.INFO)
 end
 
 function M.status()
@@ -305,10 +274,8 @@ function M.status()
     client = client.status(),
     env = display.env(),
     term_size = display.term_size(),
-    watching = ui.is_watching(),
     inline_active = inline.is_enabled(0),
     split_active = split.is_enabled(0),
-    render_dir = config.get().render_dir,
   }
 end
 

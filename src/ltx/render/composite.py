@@ -20,7 +20,7 @@ from ltx.optical.profile import apply_stroke_weight
 from ltx.render.layout import _baseline_paste_y, _bg_rgba, _make_card
 from ltx.render.types import RenderedGlyph
 from ltx.terminal import TermMetrics, char_display_width, strip_ansi_with_map
-from ltx.theme import hex_to_rgb, is_dark_hex, load_theme
+from ltx.theme import hex_to_rgb, is_dark_hex
 from ltx.util import get_pil
 
 MAX_COMPOSITE_WIDTH = 6_000

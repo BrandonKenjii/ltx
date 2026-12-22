@@ -10,17 +10,14 @@ local M = {}
 ---@field timer? uv.uv_timer_t
 ---@field cb fun(err: string?, result: table?)
 
-local PROTOCOL_VERSION = "2025-06-18"
-local CLIENT_VERSION = "0.1.0"
 local MAX_STDERR_LINES = 20
 
 local proc = nil ---@type vim.SystemObj?
-local state = "stopped" ---@type "stopped"|"starting"|"ready"
+local state = "stopped" ---@type "stopped"|"ready"
 local next_id = 0
 local stdout_buf = ""
 local stderr_lines = {} ---@type string[]
 local pending = {} ---@type table<integer, LtxPending>
-local queue = {} ---@type { method: string, params: table, cb: fun(err: string?, result: table?) }[]
 local on_stop_cb = nil ---@type fun()?
 local ensure_autocmds_cb = nil ---@type fun()?
 
@@ -46,14 +43,6 @@ local function fail_all(reason)
       item.cb(reason, nil)
     end)
   end
-
-  local q = queue
-  queue = {}
-  for _, item in ipairs(q) do
-    vim.schedule(function()
-      item.cb(reason, nil)
-    end)
-  end
 end
 
 ---@param payload table
@@ -71,10 +60,10 @@ local function write_msg(payload)
   end)
 end
 
----@param method string
----@param params table
+---@param op string
+---@param args table
 ---@param cb fun(err: string?, result: table?)
-local function send_request(method, params, cb)
+local function send_request(op, args, cb)
   next_id = next_id + 1
   local id = next_id
   local timeout = config.get().timeout_ms or 30000
@@ -90,24 +79,19 @@ local function send_request(method, params, cb)
       pending[id] = nil
       util.close_timer(timer)
       vim.schedule(function()
-        item.cb(("ltx MCP request timed out after %dms"):format(timeout), nil)
+        item.cb(("ltx worker request timed out after %dms"):format(timeout), nil)
       end)
     end)
   end
 
-  local ok = write_msg({
-    jsonrpc = "2.0",
-    id = id,
-    method = method,
-    params = params,
-  })
+  local ok = write_msg({ id = id, op = op, args = args })
   if not ok then
     local item = pending[id]
     pending[id] = nil
     util.close_timer(timer)
     if item then
       vim.schedule(function()
-        item.cb("failed to write request to ltx MCP server", nil)
+        item.cb("failed to write request to ltx worker", nil)
       end)
     end
   end
@@ -134,8 +118,8 @@ local function handle_line(line)
   pending[id] = nil
   util.close_timer(item.timer)
 
-  if type(msg.error) == "table" then
-    local emsg = tostring(msg.error.message or "MCP error")
+  if msg.ok == false then
+    local emsg = tostring(msg.error or "ltx worker error")
     vim.schedule(function()
       item.cb(emsg, nil)
     end)
@@ -145,14 +129,6 @@ local function handle_line(line)
   vim.schedule(function()
     item.cb(nil, msg.result)
   end)
-end
-
-local function flush_queue()
-  local q = queue
-  queue = {}
-  for _, item in ipairs(q) do
-    send_request(item.method, item.params, item.cb)
-  end
 end
 
 local function on_stdout(err, data)
@@ -185,9 +161,10 @@ local function on_stderr(_, data)
   end
 end
 
+---@return boolean ok, string? err
 function M.start()
-  if state == "starting" or state == "ready" then
-    return
+  if state == "ready" and proc and not proc:is_closing() then
+    return true, nil
   end
   if ensure_autocmds_cb then
     ensure_autocmds_cb()
@@ -196,31 +173,23 @@ function M.start()
   local cfg = config.get()
   local cmd = cfg.cmd
   if type(cmd) ~= "table" or #cmd == 0 or type(cmd[1]) ~= "string" then
-    fail_all("ltx.nvim: invalid `cmd` configuration")
-    return
+    local err = "ltx.nvim: invalid `cmd` configuration"
+    fail_all(err)
+    return false, err
   end
   if vim.fn.executable(cmd[1]) ~= 1 then
-    fail_all(("ltx.nvim: executable not found: %s"):format(cmd[1]))
-    return
+    local err = ("ltx.nvim: executable not found: %s"):format(cmd[1])
+    fail_all(err)
+    return false, err
   end
 
-  state = "starting"
   stdout_buf = ""
   stderr_lines = {}
-
-  local env = {
-    -- ltx.nvim displays saved PNG paths directly and discards inline base64 blocks
-    LTX_MCP_NO_INLINE_IMAGE = "1",
-  }
-  if cfg.watch.ignore_self then
-    env.LTX_MCP_NO_RECORD = "1"
-  end
 
   local started_proc = nil ---@type vim.SystemObj?
   local ok, obj_or_err = pcall(vim.system, cmd, {
     stdin = true,
     text = false,
-    env = env,
     stdout = on_stdout,
     stderr = on_stderr,
   }, function(res)
@@ -232,7 +201,7 @@ function M.start()
       proc = nil
       state = "stopped"
       stdout_buf = ""
-      local msg = ("ltx MCP server exited (code %s)"):format(tostring(res and res.code or "?"))
+      local msg = ("ltx worker exited (code %s)"):format(tostring(res and res.code or "?"))
       if detail and detail ~= "" then
         msg = msg .. ": " .. detail
       end
@@ -242,45 +211,31 @@ function M.start()
 
   if not ok then
     state = "stopped"
-    fail_all(("ltx.nvim: failed to start %s: %s"):format(cmd[1], tostring(obj_or_err)))
-    return
+    local err = ("ltx.nvim: failed to start %s: %s"):format(cmd[1], tostring(obj_or_err))
+    fail_all(err)
+    return false, err
   end
 
-  local current_proc = obj_or_err
-  started_proc = current_proc
-  proc = current_proc
-
-  send_request("initialize", {
-    protocolVersion = PROTOCOL_VERSION,
-    capabilities = vim.empty_dict(),
-    clientInfo = { name = "ltx.nvim", version = CLIENT_VERSION },
-  }, function(err)
-    if proc ~= current_proc then
-      return
-    end
-    if err then
-      M.stop()
-      fail_all("ltx MCP initialize failed: " .. err)
-      return
-    end
-    write_msg({ jsonrpc = "2.0", method = "notifications/initialized" })
-    state = "ready"
-    flush_queue()
-  end)
+  started_proc = obj_or_err
+  proc = obj_or_err
+  state = "ready"
+  return true, nil
 end
 
----@param method string
----@param params table
+---@param op string
+---@param args table
 ---@param cb fun(err: string?, result: table?)
-function M.request(method, params, cb)
-  if state == "ready" and proc and not proc:is_closing() then
-    send_request(method, params, cb)
-    return
+function M.request(op, args, cb)
+  if state ~= "ready" or not proc or proc:is_closing() then
+    local ok, err = M.start()
+    if not ok then
+      vim.schedule(function()
+        cb(err or "ltx worker failed to start", nil)
+      end)
+      return
+    end
   end
-  queue[#queue + 1] = { method = method, params = params, cb = cb }
-  if state == "stopped" then
-    M.start()
-  end
+  send_request(op, args, cb)
 end
 
 ---@return integer?
@@ -304,7 +259,7 @@ function M.stop()
       old:kill("sigterm")
     end)
   end
-  fail_all("ltx MCP server stopped")
+  fail_all("ltx worker stopped")
 end
 
 function M.restart()
@@ -319,7 +274,6 @@ function M.status()
     pid = M.pid(),
     cmd = config.get().cmd,
     pending = vim.tbl_count(pending),
-    queued = #queue,
   }
 end
 

@@ -42,8 +42,7 @@ jobs:
             "$cmd" --version
             "$cmd" --help >/dev/null
           done
-          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' \
-            | ltx --mcp | grep -q '"serverInfo"'
+          printf '%s\n' '{"id":1,"op":"ping"}' | ltx --worker | grep -q '"ok":true'
           test -f /usr/share/nvim/site/pack/ltx/start/ltx.nvim/plugin/ltx.lua
           test -f /usr/share/man/man1/ltx.1.gz
           sudo dpkg -r ltx

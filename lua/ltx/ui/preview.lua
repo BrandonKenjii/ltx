@@ -1,6 +1,5 @@
 local config = require("ltx.config")
 local common = require("ltx.ui.common")
-local history = require("ltx.ui.history")
 local util = require("ltx.util")
 
 local uv = vim.uv or vim.loop
@@ -202,7 +201,6 @@ function M.show_preview(entry, opts)
     return
   end
   M.close_preview()
-  history.record_session(entry)
 
   local cfg = config.get()
   local usable_cols = math.max(20, vim.o.columns - 4)

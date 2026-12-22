@@ -35,7 +35,6 @@ def build_parser(prog: str) -> argparse.ArgumentParser:
             "  tikz '\\draw[-Stealth] (0,0) -- (2,1);'\n"
             "  tikz --watch diagram.tikz # live-reload preview on save\n"
             "  tikz -o fig.svg diagram.tikz\n"
-            "  ltx --mcp                 # stdio MCP server for CLI agents\n"
             "\n"
             "Optional custom macros: ~/.config/ltx/preamble.tex\n"
         ),
@@ -47,7 +46,7 @@ def build_parser(prog: str) -> argparse.ArgumentParser:
     mode.add_argument("-t", "--tikz", action="store_true", help="Render TikZ snippets, .tikz/.tex files, or stdin (tikz)")
     mode.add_argument("-r", "--repl", action="store_true", help="Start interactive LaTeX/TikZ REPL")
     mode.add_argument("--overlay", action="store_true", help="Kitty overlay mode (read stdin, render, wait for q/Esc)")
-    mode.add_argument("--mcp", action="store_true", help="Run as a stdio MCP server exposing render_latex and render_tikz")
+    mode.add_argument("--worker", action="store_true", help="Run as a persistent stdio render worker (used by ltx.nvim)")
 
     style = p.add_mutually_exclusive_group()
     style.add_argument("-d", "--display", action="store_true", help="Force display-style math for direct expression")
@@ -187,8 +186,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if CACHE_DIR.exists():
             shutil.rmtree(CACHE_DIR, ignore_errors=True)
-        print(f"Cleared {CACHE_DIR}", file=sys.stderr if args.mcp else sys.stdout)
-        if not args.inputs and not args.rebuild_fmt and not args.mcp:
+        print(f"Cleared {CACHE_DIR}", file=sys.stderr if args.worker else sys.stdout)
+        if not args.inputs and not args.rebuild_fmt and not args.worker:
             return 0
 
     from ltx.theme import is_dark_hex, load_theme, normalize_hex
@@ -216,13 +215,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(format_font_info(opt, available_math_fonts()))
         return 0
 
-    if args.mcp:
+    if args.worker:
         if args.preamble and not args.preamble.is_file():
             sys.stderr.write(f"{prog}: preamble not found: {args.preamble}\n")
             return 2
-        from ltx.mcp.server import run_mcp_server
+        from ltx.worker.server import run_worker
 
-        return run_mcp_server(
+        return run_worker(
             args.preamble,
             no_cache=args.no_cache,
             rebuild_fmt=args.rebuild_fmt,

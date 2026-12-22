@@ -1,6 +1,5 @@
 local config = require("ltx.config")
 local display = require("ltx.display")
-local ui = require("ltx.ui")
 
 local M = {}
 
@@ -53,28 +52,15 @@ function M.check()
     local resolved = vim.fn.resolve(vim.fn.exepath(bin))
     health.ok(("Found ltx executable: %s"):format(resolved))
     local out = vim.fn.system({ bin, "--help" })
-    if vim.v.shell_error == 0 and out:find("--mcp", 1, true) then
-      health.ok("ltx supports --mcp")
+    if vim.v.shell_error == 0 and out:find("--worker", 1, true) then
+      health.ok("ltx supports --worker")
     else
-      health.error("ltx does not appear to support --mcp (run ./install.sh or set `cmd` to the updated ltx binary)")
+      health.error("ltx does not appear to support --worker (run ./install.sh or set `cmd` to the updated ltx binary)")
     end
     local finfo = vim.fn.system({ bin, "--font-info" })
     if vim.v.shell_error == 0 and finfo:find("terminal_font=", 1, true) then
       health.info("Optical font profile:\n" .. vim.trim(finfo))
     end
-  end
-
-  local dir = cfg.render_dir
-  if vim.fn.isdirectory(dir) == 1 then
-    local entries = ui.list_history(dir)
-    health.ok(("Render directory exists: %s (%d PNG(s))"):format(dir, #entries))
-    if vim.fn.filereadable(dir .. "/latest.json") == 1 then
-      health.ok("latest.json metadata is present")
-    else
-      health.info("latest.json not yet written (restart any running ltx --mcp server after updating ltx)")
-    end
-  else
-    health.info(("Render directory not created yet: %s (will be created on first render or :LtxWatch)"):format(dir))
   end
 
   if _G.Snacks and _G.Snacks.image and _G.Snacks.image.config and _G.Snacks.image.config.enabled then

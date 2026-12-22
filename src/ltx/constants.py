@@ -23,11 +23,6 @@ RICH_VERSION = 3
 TIKZ_CACHE_VERSION = 1
 FONT_CACHE_VERSION = 1
 
-MCP_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
-MCP_SERVER_VERSION = "1.0.0"
-MCP_MAX_SOURCE_LEN = 50_000
-MCP_HISTORY_LIMIT = 50
-
 DEFAULT_FG = "#e3dcc8"
 DEFAULT_BG = "#1a1e1c"
 DEFAULT_ACCENT = "#8ec07c"
@@ -40,7 +35,6 @@ DEFAULT_LIGHT_BG = "#ffffff"
 BASELINE_RATIO = 0.77
 MAX_INLINE_MATH_LEN = 2000
 MAX_INLINE_HEIGHT_RATIO = 1.65  # taller inline spans (e.g. matrices) auto-promote
-MAX_INLINE_ROWS = 1
 
 BASE_PACKAGES = "amsmath,amssymb,amsfonts,mathtools,bm"
 BASE_PACKAGES_NO_AMSSYMB = "amsmath,amsfonts,mathtools,bm"

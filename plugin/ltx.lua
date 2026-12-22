@@ -55,35 +55,6 @@ end, {
   desc = "Preview TikZ (arg, selection, span under cursor, or buffer); add ! to pin",
 })
 
-vim.api.nvim_create_user_command("LtxWatch", function(opts)
-  local arg = vim.trim(opts.args or ""):lower()
-  local layout = opts.bang and "float" or (arg == "float" or arg == "split") and arg or nil
-  ltx().watch({ layout = layout })
-end, {
-  nargs = "?",
-  bang = true,
-  complete = function()
-    return { "split", "float" }
-  end,
-  desc = "Open live viewer watching ltx MCP renders (split or float; ! for float)",
-})
-
-vim.api.nvim_create_user_command("LtxWatchToggle", function()
-  ltx().watch_toggle()
-end, { desc = "Toggle live ltx MCP render viewer" })
-
-vim.api.nvim_create_user_command("LtxWatchStop", function()
-  ltx().watch_stop()
-end, { desc = "Stop watching ltx MCP renders and close viewer" })
-
-vim.api.nvim_create_user_command("LtxLatest", function(opts)
-  ltx().latest({ pin = opts.bang })
-end, { bang = true, desc = "Preview the most recent ltx MCP render; add ! to pin" })
-
-vim.api.nvim_create_user_command("LtxPick", function()
-  ltx().pick()
-end, { desc = "Pick a recent ltx MCP render to preview" })
-
 vim.api.nvim_create_user_command("LtxToggle", function()
   ltx().inline_toggle(0)
 end, { desc = "Toggle inline ltx rendering in the current buffer (closes side-by-side split)" })
@@ -139,4 +110,4 @@ end, { desc = "Close the ltx preview window" })
 
 vim.api.nvim_create_user_command("LtxRestart", function()
   ltx().restart()
-end, { desc = "Restart the background ltx --mcp server" })
+end, { desc = "Restart the background ltx render worker" })

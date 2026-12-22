@@ -21,7 +21,7 @@ function M.get()
     return cached_env
   end
 
-  local override = (vim.env.LTX_GRAPHICS or vim.env.AGY_CLI_GRAPHICS or ""):lower()
+  local override = (vim.env.LTX_GRAPHICS or ""):lower()
   local term = (vim.env.TERM or ""):lower()
   local term_program = (vim.env.TERM_PROGRAM or ""):lower()
   local in_tmux = (vim.env.TMUX ~= nil and vim.env.TMUX ~= "")

@@ -10,8 +10,6 @@ local M = {}
 ---@field height? integer
 ---@field dpi? integer
 ---@field source? string
----@field timestamp? number
----@field pid? integer
 
 ---@param win integer
 ---@param is_float boolean
@@ -89,7 +87,7 @@ end
 ---@param entry LtxRenderEntry
 ---@param max_cols integer
 ---@param max_rows integer
----@param opts? { center_in_win?: boolean, win_cols?: integer, win_rows?: integer, pixel_scale?: number }
+---@param opts? { pixel_scale?: number }
 ---@return integer cols, integer rows
 function M.render_entry_in_buf(buf, placement_ref, entry, max_cols, max_rows, opts)
   opts = opts or {}
@@ -124,18 +122,10 @@ function M.render_entry_in_buf(buf, placement_ref, entry, max_cols, max_rows, op
   end
 
   local cols, rows = display.fit_cells(px_w, px_h, max_cols, max_rows, opts.pixel_scale or 1.0)
-  local pad_left, pad_top = 0, 0
-  if opts.center_in_win then
-    pad_left = math.max(0, math.floor(((opts.win_cols or max_cols) - cols) / 2))
-    pad_top = math.max(0, math.floor(((opts.win_rows or max_rows) - rows) / 2))
-  end
-
   local p, err = display.place(buf, entry.path, {
     mode = "buffer",
     cols = cols,
     rows = rows,
-    pad_left = pad_left,
-    pad_top = pad_top,
   })
   if not p then
     local lines = { " Failed to display image: " .. tostring(err), " File: " .. entry.path }

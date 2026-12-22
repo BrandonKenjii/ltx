@@ -1,4 +1,4 @@
-"""Concurrent NDJSON stdio loop for the ltx MCP server (`ltx --mcp`)."""
+"""Concurrent NDJSON stdio loop for the persistent ltx render worker (`ltx --worker`)."""
 
 from __future__ import annotations
 
@@ -10,17 +10,15 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 
-from ltx.mcp.handlers import (
-    dispatch_one,
-    extract_tool_call,
+from ltx.util import compile_workers, new_pool
+from ltx.worker.handlers import (
     handle_render_latex_batch,
     handle_render_tikz,
+    parse_request,
 )
-from ltx.util import compile_workers, new_pool
 
 if TYPE_CHECKING:
     from concurrent.futures import ThreadPoolExecutor
@@ -82,7 +80,7 @@ class _LineReader:
 
 
 def _try_parse_latex_line(raw: bytes) -> tuple[tuple[object, dict[str, object]] | None, bool]:
-    """Return ((req_id, args), False) for render_latex, (None, True) on invalid JSON, else (None, False)."""
+    """Return ((req_id, args), False) for op='latex', (None, True) on invalid JSON, else (None, False)."""
     text = raw.decode("utf-8", errors="replace").strip()
     if not text:
         return None, False
@@ -90,16 +88,16 @@ def _try_parse_latex_line(raw: bytes) -> tuple[tuple[object, dict[str, object]] 
         msg = json.loads(text)
     except json.JSONDecodeError:
         return None, True
-    ok, rid, name, targs, imm = extract_tool_call(msg)
-    if ok and imm is None and name == "render_latex" and targs is not None:
-        return (rid, targs), False
+    rid, op, args, err = parse_request(msg)
+    if err is None and op == "latex" and args is not None:
+        return (rid, args), False
     return None, False
 
 
 def _collect_latex_batch(
     reader: _LineReader, first_id: object, first_args: dict[str, object]
 ) -> list[tuple[object, dict[str, object]]]:
-    """Micro-batch back-to-back render_latex requests into one latex+dvipng run."""
+    """Micro-batch back-to-back latex requests into one latex+dvipng run."""
     batch: list[tuple[object, dict[str, object]]] = [(first_id, first_args)]
     for _ in range(len(reader.deferred)):
         if len(batch) >= 64:
@@ -131,38 +129,7 @@ def _collect_latex_batch(
     return batch
 
 
-def _submit_rpc_batch(
-    pool: ThreadPoolExecutor,
-    msg: list[object],
-    extra_preamble_path: Path | None,
-    no_cache: bool,
-    state: dict[str, object],
-    send: Callable[[object], None],
-) -> None:
-    slots: list[dict[str, object] | None] = [None] * len(msg)
-    rem = [len(msg)]
-    block = threading.Lock()
-
-    def _batch_item(idx: int, item: object) -> None:
-        try:
-            rep = dispatch_one(item, extra_preamble_path, no_cache, state)
-        except Exception as exc:
-            rid = item.get("id") if isinstance(item, dict) else None
-            rep = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": str(exc)}}
-        with block:
-            slots[idx] = rep
-            rem[0] -= 1
-            done = rem[0] == 0
-        if done:
-            replies = [r for r in slots if r is not None]
-            if replies:
-                send(replies)
-
-    for idx, item in enumerate(msg):
-        pool.submit(_batch_item, idx, item)
-
-
-def run_mcp_server(
+def run_worker(
     extra_preamble_path: Path | None,
     *,
     no_cache: bool,
@@ -171,7 +138,7 @@ def run_mcp_server(
     default_weight: float | None = None,
     default_optical: bool = True,
 ) -> int:
-    """Serve render_latex and render_tikz concurrently over stdio using MCP (JSON-RPC 2.0, NDJSON)."""
+    """Serve latex and tikz render requests concurrently over NDJSON stdio."""
     reader = _LineReader(sys.stdin.buffer)
     out_stream = sys.stdout.buffer
     orig_stdout = sys.stdout
@@ -190,7 +157,7 @@ def run_mcp_server(
     def get_pool() -> ThreadPoolExecutor:
         nonlocal pool
         if pool is None:
-            pool = new_pool(compile_workers(8), prefix="ltx-mcp")
+            pool = new_pool(compile_workers(8), prefix="ltx-worker")
         return pool
 
     def send(payload: object) -> None:
@@ -206,8 +173,8 @@ def run_mcp_server(
             except BrokenPipeError:
                 closed.set()
 
-    def emit_result(req_id: object, result: dict[str, object]) -> None:
-        send({"jsonrpc": "2.0", "id": req_id, "result": result})
+    def emit_reply(req_id: object, reply: dict[str, object]) -> None:
+        send({"id": req_id, **reply})
 
     def run_latex_batch(batch: list[tuple[object, dict[str, object]]]) -> None:
         sent_ids: set[int] = set()
@@ -215,7 +182,7 @@ def run_mcp_server(
         def _emit(idx: object, res: dict[str, object]) -> None:
             i = int(idx)  # type: ignore[arg-type]
             sent_ids.add(i)
-            emit_result(batch[i][0], res)
+            emit_reply(batch[i][0], res)
 
         try:
             indexed_items = [(i, args) for i, (_, args) in enumerate(batch)]
@@ -223,15 +190,15 @@ def run_mcp_server(
         except Exception as exc:
             for i, (rid, _) in enumerate(batch):
                 if i not in sent_ids:
-                    send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": str(exc)}})
+                    send({"id": rid, "ok": False, "error": str(exc)})
 
-    def run_tikz_one(req_id: object, targs: dict[str, object]) -> None:
+    def run_tikz_one(req_id: object, args: dict[str, object]) -> None:
         try:
-            emit_result(req_id, handle_render_tikz(targs, extra_preamble_path, no_cache, state))
+            emit_reply(req_id, handle_render_tikz(args, extra_preamble_path, no_cache, state))
         except Exception as exc:
-            send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": str(exc)}})
+            send({"id": req_id, "ok": False, "error": str(exc)})
 
-    # Keep stdout strictly reserved for JSON-RPC messages while tool code runs
+    # Keep stdout strictly reserved for NDJSON responses while renderers run
     sys.stdout = sys.stderr
     try:
         while not closed.is_set():
@@ -244,39 +211,20 @@ def run_mcp_server(
             try:
                 msg = json.loads(text)
             except json.JSONDecodeError:
-                send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
+                send({"id": None, "ok": False, "error": "parse error"})
                 continue
 
-            if isinstance(msg, list):
-                if not msg:
-                    send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
-                    continue
-                _submit_rpc_batch(get_pool(), msg, extra_preamble_path, no_cache, state, send)
+            req_id, op, args, err = parse_request(msg)
+            if err is not None:
+                send(err)
                 continue
-
-            ok_tc, req_id, name, targs, imm = extract_tool_call(msg)
-            if imm is not None:
-                send(imm)
-                continue
-            if ok_tc and targs is not None:
-                if name == "render_tikz":
-                    get_pool().submit(run_tikz_one, req_id, targs)
-                else:
-                    batch = _collect_latex_batch(reader, req_id, targs)
-                    get_pool().submit(run_latex_batch, batch)
-                continue
-
-            try:
-                rep = dispatch_one(msg, extra_preamble_path, no_cache, state)
-            except Exception as exc:
-                rid = msg.get("id") if isinstance(msg, dict) else None
-                rep = (
-                    {"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": str(exc)}}
-                    if (isinstance(msg, dict) and "id" in msg)
-                    else None
-                )
-            if rep is not None:
-                send(rep)
+            if op == "ping":
+                send({"id": req_id, "ok": True})
+            elif op == "tikz" and args is not None:
+                get_pool().submit(run_tikz_one, req_id, args)
+            elif op == "latex" and args is not None:
+                batch = _collect_latex_batch(reader, req_id, args)
+                get_pool().submit(run_latex_batch, batch)
     except (KeyboardInterrupt, BrokenPipeError):
         closed.set()
         return 0

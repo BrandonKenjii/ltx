@@ -37,11 +37,6 @@ M.stop = process.stop
 M.restart = process.restart
 M.status = process.status
 
-function M.call_tool(tool, arguments, meta, cb)
-  ensure_cleanup_autocmd()
-  return tools.call_tool(tool, arguments, meta, cb)
-end
-
 function M.render_latex(latex, opts, cb)
   ensure_cleanup_autocmd()
   return tools.render_latex(latex, opts, cb)
