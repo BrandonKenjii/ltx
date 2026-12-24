@@ -47,6 +47,10 @@ class _TokenRep:
     glyph: RenderedGlyph | None
     weight: float
     raw_text: str
+    spec: RenderSpec | None = None
+    tikz_code: str | None = None
+    tikz_dpi: int | None = None
+    tikz_page: int = 0
 
 
 def _pick_token_prefix(text: str) -> str:
@@ -164,6 +168,11 @@ def _make_display_token_rep(
     center: bool,
     weight: float,
     raw_text: str,
+    *,
+    spec: RenderSpec | None = None,
+    tikz_code: str | None = None,
+    tikz_dpi: int | None = None,
+    tikz_page: int = 0,
 ) -> _TokenRep:
     if tm.is_kitty:
         png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=weight)
@@ -171,7 +180,10 @@ def _make_display_token_rep(
     else:
         ic, ir, _ = measure_glyph_cells(glyph, tm, display=True, indent=indent, center=center)
         seq = raw_text
-    return _TokenRep(seq, True, ic, ir, glyph, weight, raw_text)
+    return _TokenRep(
+        seq, True, ic, ir, glyph, weight, raw_text,
+        spec=spec, tikz_code=tikz_code, tikz_dpi=tikz_dpi, tikz_page=tikz_page,
+    )
 
 
 def _expand_emphasis_for_display(text: str, start: int, end: int) -> tuple[int, int]:
@@ -275,7 +287,7 @@ def _mask_spans(
         eff_w = renderer.weight
         if sp.display:
             token = f"{pfx}DP{idx}Z"
-            replacements[token] = _make_display_token_rep(glyph, tm, bg_hex, indent, center, eff_w, raw_span)
+            replacements[token] = _make_display_token_rep(glyph, tm, bg_hex, indent, center, eff_w, raw_span, spec=spec)
             es, ee = _expand_emphasis_for_display(text, sp.start, sp.end)
             edits.append((es, ee, order, f"\n\n{token}\n\n"))
         else:
@@ -297,12 +309,12 @@ def _mask_spans(
                 seq = raw_span
             if promoted:
                 token = f"{pfx}DP{idx}Z"
-                replacements[token] = _TokenRep(seq, True, ic, ir, glyph, eff_w, raw_span)
+                replacements[token] = _TokenRep(seq, True, ic, ir, glyph, eff_w, raw_span, spec=spec)
                 es, ee = _expand_emphasis_for_display(text, sp.start, sp.end)
                 edits.append((es, ee, order, f"\n\n{token}\n\n"))
             else:
                 token = _make_inline_token(idx, ic)
-                replacements[token] = _TokenRep(seq, False, ic, ir, glyph, eff_w, raw_span)
+                replacements[token] = _TokenRep(seq, False, ic, ir, glyph, eff_w, raw_span, spec=spec)
                 edits.append((sp.start, sp.end, order, token))
         order += 1
 
@@ -323,7 +335,10 @@ def _mask_spans(
         tokens: list[str] = []
         for gi, glyph in enumerate(d_glyphs):
             tok = f"{pfx}DP{idx}P{gi}Z" if len(d_glyphs) > 1 else f"{pfx}DP{idx}Z"
-            replacements[tok] = _make_display_token_rep(glyph, tm, bg_hex, indent, center, 1.0, raw_span)
+            replacements[tok] = _make_display_token_rep(
+                glyph, tm, bg_hex, indent, center, 1.0, raw_span,
+                tikz_code=sp.expr, tikz_dpi=display_dpi, tikz_page=gi,
+            )
             tokens.append(tok)
         es, ee = _expand_emphasis_for_display(text, sp.start, sp.end)
         edits.append((es, ee, order, "\n\n" + "\n\n".join(tokens) + "\n\n"))
@@ -342,7 +357,10 @@ def _mask_spans(
             tokens = []
             for gi, glyph in enumerate(d_glyphs):
                 tok = f"{pfx}DG{idx}P{gi}Z" if len(d_glyphs) > 1 else f"{pfx}DG{idx}Z"
-                replacements[tok] = _make_display_token_rep(glyph, tm, bg_hex, indent, center, 1.0, diag.code)
+                replacements[tok] = _make_display_token_rep(
+                    glyph, tm, bg_hex, indent, center, 1.0, diag.code,
+                    tikz_code=diag.code, tikz_dpi=display_dpi, tikz_page=gi,
+                )
                 tokens.append(tok)
             block_rep = "\n\n" + "\n\n".join(tokens) + "\n\n"
             if diag.replace:
@@ -410,6 +428,7 @@ def _styled_to_rows(
                 rows.append(DisplayRow(
                     glyph=rep.glyph, weight=rep.weight, bg_hex=bg_hex,
                     indent=indent, center=center, cols=rep.cols, rows=rep.rows, raw_text=rep.raw_text,
+                    spec=rep.spec, tikz_code=rep.tikz_code, tikz_dpi=rep.tikz_dpi, tikz_page=rep.tikz_page,
                 ))
             else:
                 for raw_ln in rep.raw_text.splitlines() or [rep.raw_text]:
@@ -432,6 +451,7 @@ def _styled_to_rows(
                     rows.append(DisplayRow(
                         glyph=rep.glyph, weight=rep.weight, bg_hex=bg_hex,
                         indent=indent, center=center, cols=rep.cols, rows=rep.rows, raw_text=rep.raw_text,
+                        spec=rep.spec, tikz_code=rep.tikz_code, tikz_dpi=rep.tikz_dpi, tikz_page=rep.tikz_page,
                     ))
                 else:
                     for raw_ln in rep.raw_text.splitlines() or [rep.raw_text]:
@@ -439,7 +459,8 @@ def _styled_to_rows(
             else:
                 if rep.glyph is not None:
                     row.items.append(InlineGlyph(
-                        glyph=rep.glyph, weight=rep.weight, bg_hex=bg_hex, cols=rep.cols, raw_text=rep.raw_text,
+                        glyph=rep.glyph, weight=rep.weight, bg_hex=bg_hex, cols=rep.cols,
+                        raw_text=rep.raw_text, spec=rep.spec,
                     ))
                 else:
                     row.items.append(rep.raw_text)
@@ -520,7 +541,7 @@ def render_markdown(
     display_dpi: int,
     bg_hex: str | None = None,
     indent: int = 2,
-    center: bool = False,
+    center: bool = True,
     width: int | None = None,
     collector: list[VisualRow] | None = None,
     *,
@@ -640,6 +661,7 @@ def run_markdown(
             scene, tm, pal, fg=renderer.fg, bg_hex=bg_hex, card=card,
             baseline_ratio=renderer.baseline_ratio,
             term_font_path=font_path, cell_height_pct=cell_pct,
+            renderer=renderer,
         )
         if ok:
             sys.stderr.write(f"{msg}\n")

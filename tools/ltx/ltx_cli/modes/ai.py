@@ -23,7 +23,7 @@ def render_ai_response(
     display_dpi: int,
     bg_hex: str | None = None,
     indent: int = 2,
-    center: bool = False,
+    center: bool = True,
     width: int | None = None,
     *,
     collect_scene: bool = False,
@@ -63,8 +63,8 @@ def run_ai_oneshot(
     display_dpi: int,
     bg_hex: str | None,
     indent: int,
-    center: bool,
-    width: int | None,
+    center: bool = True,
+    width: int | None = None,
     *,
     ai_cmd: str | None = None,
     ai_continue: bool = False,
@@ -140,6 +140,7 @@ def run_ai_oneshot(
                     scene, tm, pal, fg=renderer.fg, bg_hex=bg_hex, card=card,
                     baseline_ratio=renderer.baseline_ratio,
                     term_font_path=font_path, cell_height_pct=cell_pct,
+                    renderer=renderer,
                 )
             except ValueError as exc:
                 sys.stderr.write(f"{prog}: {exc}\n")
@@ -156,6 +157,7 @@ def run_ai_oneshot(
                 scene, tm, pal, fg=renderer.fg, bg_hex=bg_hex, card=card,
                 baseline_ratio=renderer.baseline_ratio,
                 term_font_path=font_path, cell_height_pct=cell_pct,
+                renderer=renderer,
             )
             if ok:
                 sys.stderr.write(f"{msg}\n")

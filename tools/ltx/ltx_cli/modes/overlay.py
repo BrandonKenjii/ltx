@@ -80,6 +80,7 @@ def run_overlay(
             scene, tm, theme, fg=renderer.fg, bg_hex=bg_hex, card=card,
             baseline_ratio=renderer.baseline_ratio,
             term_font_path=font_path, cell_height_pct=cell_pct,
+            renderer=renderer,
         )
         copy_tag = " · copied" if ok else " · copy failed"
 

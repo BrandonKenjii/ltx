@@ -6,6 +6,7 @@ import argparse
 import sys
 
 from ltx_cli.composite import DocumentScene, copy_scene_to_clipboard
+from ltx_cli.constants import EXPORT_DPI
 from ltx_cli.layout import layout_display_glyph, layout_inline_glyph
 from ltx_cli.modes.filter import _term_font_args, render_text_chunk
 from ltx_cli.render_client import RemoteRenderer, RenderSpec, spec_key
@@ -48,6 +49,7 @@ def run_direct(
                     scene, tm, theme, fg=fg, bg_hex=bg, card=args.card,
                     baseline_ratio=renderer.baseline_ratio,
                     term_font_path=font_path, cell_height_pct=cell_pct,
+                    renderer=renderer,
                 )
                 if ok:
                     sys.stderr.write(f"{msg}\n")
@@ -70,7 +72,7 @@ def run_direct(
 
     is_disp_like = disp or is_env
     export_mode = bool(args.out or args.copy)
-    export_dpi = args.dpi if args.dpi else 300
+    export_dpi = args.dpi if args.dpi else EXPORT_DPI
     term_dpi = args.dpi if args.dpi else (display_dpi if is_disp_like else inline_dpi)
     eff_w = 1.0 if (is_diagram_expr(inner, is_env) and args.weight is None) else renderer.weight
     had_err = False
@@ -124,6 +126,7 @@ def run_direct(
         png, ic, ir, _ = layout_inline_glyph(
             term_glyph, tm, bg_hex=bg, baseline_ratio=renderer.baseline_ratio, weight=eff_w,
         )
-        sys.stdout.write(f"{kitty_image_seq(png, ic, ir)}\n")
+        pad = " " * (max(0, (tm.cols - ic) // 2) if args.center else 0)
+        sys.stdout.write(f"{pad}{kitty_image_seq(png, ic, ir)}\n")
     sys.stdout.flush()
     return 1 if had_err else 0

@@ -120,7 +120,7 @@ def measure_glyph_cells(
     *,
     display: bool,
     indent: int = 2,
-    center: bool = False,
+    center: bool = True,
     pad: tuple[int, int] = (6, 6),
     reserve_rows: int = 3,
 ) -> tuple[int, int, bool]:
@@ -130,7 +130,7 @@ def measure_glyph_cells(
         max_w = max(cw * 2, (tm.cols - 2) * cw)
         if glyph.h > ch * MAX_INLINE_HEIGHT_RATIO or glyph.w + 4 > max_w:
             c, r, _ = measure_glyph_cells(
-                glyph, tm, display=True, indent=2, center=False, pad=pad, reserve_rows=reserve_rows,
+                glyph, tm, display=True, indent=indent, center=center, pad=pad, reserve_rows=reserve_rows,
             )
             return c, r, True
         avail_h = max(8, ch - 2)
@@ -183,19 +183,31 @@ def layout_display_glyph(
     return _encode_png(canvas), cols, rows
 
 
-def _make_card(img_mod: Any, draw_mod: Any, im: Any, bg_hex: str | None, theme: dict[str, str] | None) -> Any:
+def _make_card(
+    img_mod: Any,
+    draw_mod: Any,
+    im: Any,
+    bg_hex: str | None,
+    theme: dict[str, str] | None,
+    *,
+    scale: float = 1.0,
+) -> Any:
     pal = theme or load_theme()
     bg = bg_hex or pal["BG"]
     border = pal.get("BG_SELECTED", DEFAULT_BORDER) if is_dark_hex(bg) else "#d0d4dc"
-    pad_x, pad_y = 32, 24
+    s = max(1.0, float(scale))
+    pad_x, pad_y = round(32 * s), round(24 * s)
+    radius = round(18 * s)
+    border_w = max(2, round(2 * s))
+    half = border_w // 2
     cw, ch = im.width + pad_x * 2, im.height + pad_y * 2
     canvas = img_mod.new("RGBA", (cw, ch), (0, 0, 0, 0))
     draw_mod.Draw(canvas).rounded_rectangle(
-        (1, 1, cw - 2, ch - 2),
-        radius=18,
+        (half, half, cw - 1 - half, ch - 1 - half),
+        radius=radius,
         fill=(*hex_to_rgb(bg), 255),
         outline=(*hex_to_rgb(border), 255),
-        width=2,
+        width=border_w,
     )
     canvas.alpha_composite(im, (pad_x, pad_y))
     return canvas

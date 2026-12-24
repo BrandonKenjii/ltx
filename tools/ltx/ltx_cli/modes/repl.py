@@ -8,7 +8,7 @@ from pathlib import Path
 
 from ltx_cli.ai import KNOWN_AI_TOOLS, AiSession, detect_available_tools, parse_ai_tool
 from ltx_cli.composite import DisplayRow, DocumentScene, copy_scene_to_clipboard, render_scene_png
-from ltx_cli.constants import HISTORY_FILE
+from ltx_cli.constants import EXPORT_DPI, HISTORY_FILE
 from ltx_cli.images import load_image_glyph, resolve_image_path, scan_images
 from ltx_cli.layout import layout_display_glyph, layout_inline_glyph
 from ltx_cli.modes.ai import render_ai_response
@@ -74,6 +74,7 @@ def _export_last(
                     st.last_scene, tm, theme, fg=renderer.fg, bg_hex=bg_hex, card=st.card,
                     baseline_ratio=renderer.baseline_ratio,
                     term_font_path=font_path, cell_height_pct=cell_pct,
+                    renderer=renderer,
                 )
             except ValueError as exc:
                 print(f"{red}{exc}{rst}")
@@ -90,6 +91,7 @@ def _export_last(
             st.last_scene, tm, theme, fg=renderer.fg, bg_hex=bg_hex, card=is_card or st.card,
             baseline_ratio=renderer.baseline_ratio,
             term_font_path=font_path, cell_height_pct=cell_pct,
+            renderer=renderer,
         )
         print(f"{grn if ok else red}{msg.lower()}{rst}")
         return
@@ -102,7 +104,7 @@ def _export_last(
         st.last_spec.expr,
         display=st.last_spec.display,
         is_env=st.last_spec.is_env,
-        dpi=300,
+        dpi=EXPORT_DPI,
         fg=st.last_spec.fg,
         bg=bg_hex,
         card=is_card,
@@ -379,6 +381,7 @@ def _run_ai_turn(
             scene, tm, theme, fg=renderer.fg, bg_hex=bg_hex, card=st.card,
             baseline_ratio=renderer.baseline_ratio,
             term_font_path=font_path, cell_height_pct=cell_pct,
+            renderer=renderer,
         )
         print(f"{grn if ok else red}{msg.lower()}{rst}")
 
@@ -521,6 +524,7 @@ def run_repl(
                             scene, tm, theme, fg=renderer.fg, bg_hex=bg_hex, card=st.card,
                             baseline_ratio=renderer.baseline_ratio,
                             term_font_path=font_path, cell_height_pct=cell_pct,
+                            renderer=renderer,
                         )
                         print(f"{grn if ok else red}{msg.lower()}{rst}")
                     continue
@@ -532,8 +536,11 @@ def run_repl(
                         print(f"{red}{derr or 'render failed'}{rst}")
                         continue
                     scene = DocumentScene(items=[
-                        DisplayRow(glyph=gl, weight=1.0, bg_hex=bg_hex, indent=indent, center=center, raw_text=inner)
-                        for gl in d_glyphs
+                        DisplayRow(
+                            glyph=gl, weight=1.0, bg_hex=bg_hex, indent=indent, center=center,
+                            raw_text=inner, tikz_code=inner, tikz_dpi=display_dpi, tikz_page=pg_idx,
+                        )
+                        for pg_idx, gl in enumerate(d_glyphs)
                     ])
                     st.last_spec = None
                     st.last_scene = scene
@@ -571,7 +578,8 @@ def run_repl(
                         png, ic, ir, _ = layout_inline_glyph(
                             glyph, tm, bg_hex=bg_hex, baseline_ratio=renderer.baseline_ratio, weight=eff_w,
                         )
-                        sys.stdout.write(f"{' ' * indent}{kitty_image_seq(png, ic, ir)}\n")
+                        pad = " " * (max(0, (tm.cols - ic) // 2) if center else indent)
+                        sys.stdout.write(f"{pad}{kitty_image_seq(png, ic, ir)}\n")
                     sys.stdout.flush()
 
                 if st.auto_copy:

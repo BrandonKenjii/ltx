@@ -65,7 +65,7 @@ def render_text_chunk(
     display_dpi: int,
     bg_hex: str | None = None,
     indent: int = 2,
-    center: bool = False,
+    center: bool = True,
     strict: bool = False,
     col: int = 0,
     stats: dict[str, int] | None = None,
@@ -217,7 +217,7 @@ def render_text_chunk(
                     cursor = raw_start + 1
                 else:
                     cursor = raw_start
-            for gl in d_glyphs:
+            for pg_idx, gl in enumerate(d_glyphs):
                 if stats is not None:
                     stats["rendered"] = stats.get("rendered", 0) + 1
                 if tm.is_kitty:
@@ -227,12 +227,14 @@ def render_text_chunk(
                         collector.append(DisplayRow(
                             glyph=gl, weight=1.0, bg_hex=bg_hex,
                             indent=indent, center=center, cols=ic, rows=ir, raw_text=diag.code,
+                            tikz_code=diag.code, tikz_dpi=display_dpi, tikz_page=pg_idx,
                         ))
                         collector.append(InlineRow())
                 elif collector is not None:
                     collector.append(DisplayRow(
                         glyph=gl, weight=1.0, bg_hex=bg_hex,
                         indent=indent, center=center, raw_text=diag.code,
+                        tikz_code=diag.code, tikz_dpi=display_dpi, tikz_page=pg_idx,
                     ))
                     collector.append(InlineRow())
             continue
@@ -282,7 +284,7 @@ def render_text_chunk(
                         col = 0
                 if collector is not None and whole_line:
                     drop_trailing_blank_indent(collector)
-                for gl in d_glyphs:
+                for pg_idx, gl in enumerate(d_glyphs):
                     if stats is not None:
                         stats["rendered"] = stats.get("rendered", 0) + 1
                     png, ic, ir = layout_display_glyph(gl, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=1.0)
@@ -291,6 +293,7 @@ def render_text_chunk(
                         collector.append(DisplayRow(
                             glyph=gl, weight=1.0, bg_hex=bg_hex,
                             indent=indent, center=center, cols=ic, rows=ir, raw_text=raw_span,
+                            tikz_code=raw_label, tikz_dpi=display_dpi, tikz_page=pg_idx,
                         ))
                         collector.append(InlineRow())
                 if raw_end < len(raw) and raw[raw_end] == "\n":
@@ -301,10 +304,11 @@ def render_text_chunk(
                 if collector is not None:
                     if whole_line:
                         drop_trailing_blank_indent(collector)
-                    for gl in d_glyphs:
+                    for pg_idx, gl in enumerate(d_glyphs):
                         collector.append(DisplayRow(
                             glyph=gl, weight=1.0, bg_hex=bg_hex,
                             indent=indent, center=center, raw_text=raw_span,
+                            tikz_code=raw_label, tikz_dpi=display_dpi, tikz_page=pg_idx,
                         ))
                         collector.append(InlineRow())
                     if raw_end < len(raw) and raw[raw_end] == "\n":
@@ -400,6 +404,7 @@ def render_text_chunk(
                     collector.append(DisplayRow(
                         glyph=glyph, weight=eff_weight, bg_hex=bg_hex,
                         indent=indent, center=center, cols=ic, rows=ir, raw_text=raw_span,
+                        spec=spec,
                     ))
                     collector.append(InlineRow())
                 if raw_end < len(raw) and raw[raw_end] == "\n":
@@ -413,6 +418,7 @@ def render_text_chunk(
                     collector.append(DisplayRow(
                         glyph=glyph, weight=eff_weight, bg_hex=bg_hex,
                         indent=indent, center=center, raw_text=raw_span,
+                        spec=spec,
                     ))
                     collector.append(InlineRow())
                     if raw_end < len(raw) and raw[raw_end] == "\n":
@@ -428,6 +434,7 @@ def render_text_chunk(
                         collector.append(DisplayRow(
                             glyph=glyph, weight=eff_weight, bg_hex=bg_hex,
                             indent=indent, center=center, cols=ic, rows=ir, raw_text=raw_span,
+                            spec=spec,
                         ))
                         collector.append(InlineRow())
                 else:
@@ -443,7 +450,8 @@ def render_text_chunk(
                         if not collector or not isinstance(collector[-1], InlineRow):
                             collector.append(InlineRow())
                         collector[-1].items.append(InlineGlyph(
-                            glyph=glyph, weight=eff_weight, bg_hex=bg_hex, cols=ic, raw_text=raw_span,
+                            glyph=glyph, weight=eff_weight, bg_hex=bg_hex, cols=ic,
+                            raw_text=raw_span, spec=spec,
                         ))
                     col = min(tm.cols, col + ic)
             else:
@@ -457,13 +465,15 @@ def render_text_chunk(
                         collector.append(DisplayRow(
                             glyph=glyph, weight=eff_weight, bg_hex=bg_hex,
                             indent=indent, center=center, cols=ic, rows=ir, raw_text=raw_span,
+                            spec=spec,
                         ))
                         collector.append(InlineRow())
                     else:
                         if not collector or not isinstance(collector[-1], InlineRow):
                             collector.append(InlineRow())
                         collector[-1].items.append(InlineGlyph(
-                            glyph=glyph, weight=eff_weight, bg_hex=bg_hex, cols=ic, raw_text=raw_span,
+                            glyph=glyph, weight=eff_weight, bg_hex=bg_hex, cols=ic,
+                            raw_text=raw_span, spec=spec,
                         ))
 
         cursor = raw_end
@@ -560,6 +570,7 @@ def run_filter(
 ) -> int:
     pal = theme if theme is not None else load_theme()
     scene = DocumentScene()
+    scene_renderer = renderer
     had_err = False
 
     def _emit_chunk(raw_text: str, r_use: RemoteRenderer, label: str = "", base_dir: Path | None = None) -> None:
@@ -581,6 +592,7 @@ def run_filter(
             raw = sys.stdin.read()
             macros, body = extract_tex_preamble(raw)
             r_use = renderer.with_preamble(macros) if macros else renderer
+            scene_renderer = r_use
             _emit_chunk(body, r_use)
         else:
             if stream_stdin(
@@ -608,14 +620,17 @@ def run_filter(
                 macros, raw = extract_tex_preamble(raw)
                 if macros:
                     r_use = renderer.with_preamble(macros)
+                    if len(inputs) == 1:
+                        scene_renderer = r_use
             _emit_chunk(raw, r_use, label=fp, base_dir=pth.resolve().parent)
 
     if copy:
-        font_path, cell_pct = _term_font_args(renderer)
+        font_path, cell_pct = _term_font_args(scene_renderer)
         ok, msg = copy_scene_to_clipboard(
             scene, tm, pal, fg=fg, bg_hex=bg_hex, card=card,
-            baseline_ratio=renderer.baseline_ratio,
+            baseline_ratio=scene_renderer.baseline_ratio,
             term_font_path=font_path, cell_height_pct=cell_pct,
+            renderer=scene_renderer,
         )
         if ok:
             sys.stderr.write(f"{msg}\n")

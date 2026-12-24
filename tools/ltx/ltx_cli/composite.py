@@ -8,21 +8,25 @@ import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Union
+from typing import TYPE_CHECKING, Any, Union
 
 from ltx_cli.constants import (
     ANSI_RE,
     BASELINE_RATIO,
     DEFAULT_LIGHT_BG,
     SGR_RE,
+    TARGET_COMPOSITE_CELL_PX,
 )
 from ltx_cli.layout import _baseline_paste_y, _bg_rgba, _make_card, apply_stroke_weight, get_pil
-from ltx_cli.render_client import RenderedGlyph
+from ltx_cli.render_client import RenderedGlyph, RenderSpec, spec_key
 from ltx_cli.terminal import TermMetrics, char_display_width, copy_png_to_clipboard, strip_ansi_with_map
 from ltx_cli.theme import hex_to_rgb, is_dark_hex
 
-MAX_COMPOSITE_WIDTH = 6_000
-MAX_COMPOSITE_HEIGHT = 20_000
+if TYPE_CHECKING:
+    from ltx_cli.render_client import RemoteRenderer
+
+MAX_COMPOSITE_WIDTH = 10_000
+MAX_COMPOSITE_HEIGHT = 30_000
 
 _ANSI_16_DARK: tuple[str, ...] = (
     "#282c34", "#e06c75", "#98c379", "#e5c07b",
@@ -45,6 +49,7 @@ class InlineGlyph:
     bg_hex: str | None = None
     cols: int = 1
     raw_text: str = ""
+    spec: RenderSpec | None = None
 
 
 InlineItem = Union[str, InlineGlyph]
@@ -61,12 +66,16 @@ class DisplayRow:
     weight: float = 1.0
     bg_hex: str | None = None
     indent: int = 2
-    center: bool = False
+    center: bool = True
     cols: int = 1
     rows: int = 1
     pad: tuple[int, int] = (6, 6)
     reserve_rows: int = 3
     raw_text: str = ""
+    spec: RenderSpec | None = None
+    tikz_code: str | None = None
+    tikz_dpi: int | None = None
+    tikz_page: int = 0
 
 
 VisualRow = Union[InlineRow, DisplayRow]
@@ -329,12 +338,24 @@ def _prepare_inline_glyph(
     ch: int,
     cw: int,
     img_mod: Any,
+    *,
+    glyph: RenderedGlyph | None = None,
+    ratio_hint: float = 1.0,
+    hi_scale: float = 1.0,
 ) -> tuple[Any, int, int]:
-    with img_mod.open(item.glyph.png_path) as raw_im:
+    gl = item.glyph if glyph is None else glyph
+    with img_mod.open(gl.png_path) as raw_im:
         im = raw_im.convert("RGBA")
     im = apply_stroke_weight(im, item.weight)
-    height = item.glyph.height
-    avail_h = max(8, ch - 2)
+    height = gl.height
+    if abs(ratio_hint - 1.0) > 0.01:
+        im = im.resize(
+            (max(1, round(im.width * ratio_hint)), max(1, round(im.height * ratio_hint))),
+            img_mod.Resampling.LANCZOS,
+        )
+        height = round(height * ratio_hint)
+    pad_px = max(2, round(2 * hi_scale))
+    avail_h = max(8, ch - pad_px)
     if im.height > avail_h:
         ratio = avail_h / im.height
         im = im.resize(
@@ -342,7 +363,7 @@ def _prepare_inline_glyph(
             img_mod.Resampling.LANCZOS,
         )
         height = round(height * ratio)
-    cols = max(1, math.ceil((im.width + 4) / cw))
+    cols = max(1, math.ceil((im.width + pad_px * 2) / cw))
     return im, cols, height
 
 
@@ -351,12 +372,22 @@ def _prepare_display_glyph(
     tm: TermMetrics,
     max_cols: int,
     img_mod: Any,
+    *,
+    glyph: RenderedGlyph | None = None,
+    ratio_hint: float = 1.0,
+    hi_scale: float = 1.0,
 ) -> tuple[Any, int, int]:
-    with img_mod.open(item.glyph.png_path) as raw_im:
+    gl = item.glyph if glyph is None else glyph
+    with img_mod.open(gl.png_path) as raw_im:
         im = raw_im.convert("RGBA")
     im = apply_stroke_weight(im, item.weight)
+    if abs(ratio_hint - 1.0) > 0.01:
+        im = im.resize(
+            (max(1, round(im.width * ratio_hint)), max(1, round(im.height * ratio_hint))),
+            img_mod.Resampling.LANCZOS,
+        )
     cw, ch = tm.cw, tm.ch
-    pad_x, pad_y = item.pad
+    pad_x, pad_y = round(item.pad[0] * hi_scale), round(item.pad[1] * hi_scale)
     eff_indent = 0 if item.center else item.indent
     max_w = max(cw * 8, (max_cols - eff_indent - 1) * cw - pad_x * 2)
     max_h = max(ch * 4, (tm.rows - item.reserve_rows) * ch - pad_y * 2)
@@ -369,6 +400,100 @@ def _prepare_display_glyph(
     cols = max(1, math.ceil((im.width + pad_x * 2) / cw))
     rows = max(1, math.ceil((im.height + pad_y * 2) / ch))
     return im, cols, rows
+
+
+def _estimate_scene_cells(items: list[VisualRow]) -> tuple[int, int]:
+    est_cols = 1
+    est_rows = 0
+    for item in items:
+        if isinstance(item, DisplayRow):
+            eff_indent = 0 if item.center else item.indent
+            est_cols = max(est_cols, max(1, item.cols) + eff_indent)
+            est_rows += max(1, item.rows)
+        else:
+            col = 0
+            for it in item.items:
+                if isinstance(it, str):
+                    for part_ch in strip_ansi_with_map(it)[0]:
+                        col = ((col // 8) + 1) * 8 if part_ch == "\t" else col + char_display_width(part_ch)
+                else:
+                    col += max(1, it.cols)
+            est_cols = max(est_cols, col)
+            est_rows += 1
+    return est_cols, max(1, est_rows)
+
+
+def _upgrade_scene_glyphs(
+    items: list[VisualRow],
+    renderer: RemoteRenderer,
+    hi_scale: float,
+    bg_hex: str | None,
+) -> tuple[dict[int, RenderedGlyph], dict[int, float]]:
+    """Re-render LaTeX/TikZ glyphs at export DPI so composite PNGs stay crisp."""
+    upgraded: dict[int, RenderedGlyph] = {}
+    ratios: dict[int, float] = {}
+    if hi_scale <= 1.01:
+        return upgraded, ratios
+
+    latex_specs: list[RenderSpec] = []
+    latex_seen: set[str] = set()
+    latex_targets: list[tuple[int, str, float]] = []
+
+    tikz_items: list[tuple[str, int]] = []
+    tikz_seen: dict[tuple[str, int], int] = {}
+    tikz_targets: list[tuple[int, int, int, float]] = []
+
+    for item in items:
+        entries: list[InlineGlyph | DisplayRow]
+        if isinstance(item, DisplayRow):
+            entries = [item]
+        else:
+            entries = [it for it in item.items if not isinstance(it, str)]
+        for ent in entries:
+            if ent.spec is not None and ent.spec.preamble_hash == renderer.preamble_hash:
+                target_dpi = max(1, round(ent.spec.dpi * hi_scale))
+                render_dpi = min(600, max(72, target_dpi))
+                if render_dpi > ent.spec.dpi:
+                    hi_spec = RenderSpec(
+                        expr=ent.spec.expr,
+                        display=ent.spec.display,
+                        is_env=ent.spec.is_env,
+                        dpi=render_dpi,
+                        fg=ent.spec.fg,
+                        preamble_hash=ent.spec.preamble_hash,
+                    )
+                    hk = spec_key(hi_spec)
+                    if hk not in latex_seen:
+                        latex_seen.add(hk)
+                        latex_specs.append(hi_spec)
+                    latex_targets.append((id(ent), hk, target_dpi / render_dpi))
+            elif isinstance(ent, DisplayRow) and ent.tikz_code is not None and ent.tikz_dpi is not None:
+                target_dpi = max(1, round(ent.tikz_dpi * hi_scale))
+                render_dpi = min(600, max(72, target_dpi))
+                if render_dpi > ent.tikz_dpi:
+                    tkey = (ent.tikz_code, render_dpi)
+                    if tkey not in tikz_seen:
+                        tikz_seen[tkey] = len(tikz_items)
+                        tikz_items.append(tkey)
+                    tikz_targets.append((id(ent), tikz_seen[tkey], ent.tikz_page, target_dpi / render_dpi))
+
+    if latex_specs:
+        glyphs, _ = renderer.render_batch(latex_specs)
+        for oid, hk, ratio in latex_targets:
+            gl = glyphs.get(hk)
+            if gl is not None:
+                upgraded[oid] = gl
+                ratios[oid] = ratio
+
+    if tikz_items:
+        t_glyphs, _ = renderer.render_tikz_batch(tikz_items, bg=bg_hex, card=False)
+        for oid, ti, page, ratio in tikz_targets:
+            pages = t_glyphs.get(ti)
+            if pages and 0 <= page < len(pages):
+                upgraded[oid] = pages[page]
+                ratios[oid] = ratio
+
+    return upgraded, ratios
 
 
 def _scene_has_bold(scene: DocumentScene) -> bool:
@@ -386,6 +511,10 @@ def _inline_row_cols(
     cw: int,
     img_mod: Any,
     cache: dict[int, tuple[Any, int, int]],
+    *,
+    upgraded_glyphs: dict[int, RenderedGlyph] | None = None,
+    ratio_hints: dict[int, float] | None = None,
+    hi_scale: float = 1.0,
 ) -> int:
     col = 0
     for it in row.items:
@@ -398,7 +527,11 @@ def _inline_row_cols(
         else:
             key = id(it)
             if key not in cache:
-                cache[key] = _prepare_inline_glyph(it, ch, cw, img_mod)
+                ug = upgraded_glyphs.get(key) if upgraded_glyphs else None
+                rh = ratio_hints[key] if (ratio_hints and key in ratio_hints) else hi_scale
+                cache[key] = _prepare_inline_glyph(
+                    it, ch, cw, img_mod, glyph=ug, ratio_hint=rh, hi_scale=hi_scale,
+                )
             col += cache[key][1]
     return col
 
@@ -463,6 +596,7 @@ def _draw_inline_row(
     reg_font: Any,
     bold_font: Any,
     inline_cache: dict[int, tuple[Any, int, int]],
+    upgraded_glyphs: dict[int, RenderedGlyph] | None = None,
 ) -> None:
     x = x_start
     for it in row.items:
@@ -472,12 +606,14 @@ def _draw_inline_row(
                 default_fg, base_bg, dark_bg, reg_font, bold_font,
             )
         else:
-            im, gcols, gheight = inline_cache[id(it)]
+            key = id(it)
+            im, gcols, gheight = inline_cache[key]
+            gl = upgraded_glyphs.get(key, it.glyph) if upgraded_glyphs else it.glyph
             cell_w = gcols * cw
             if it.bg_hex:
                 draw.rectangle((x, y_top, x + cell_w, y_top + ch), fill=_bg_rgba(it.bg_hex))
             px = x + max(0, (cell_w - im.width) // 2)
-            py = y_top + _baseline_paste_y(ch, im.height, it.glyph, gheight, glyph_br, ch)
+            py = y_top + _baseline_paste_y(ch, im.height, gl, gheight, glyph_br, ch)
             canvas.alpha_composite(im, (px, py))
             x += cell_w
 
@@ -516,8 +652,10 @@ def render_scene_png(
     baseline_ratio: float | None = None,
     term_font_path: str | None = None,
     cell_height_pct: float = 100.0,
+    renderer: RemoteRenderer | None = None,
+    scale: float | None = None,
 ) -> bytes | None:
-    """Render a `DocumentScene` to PNG bytes, returning None if the scene is empty."""
+    """Render a `DocumentScene` to a high-DPI composite PNG, returning None if empty."""
     items = list(scene.items)
     while items and isinstance(items[-1], InlineRow) and not items[-1].items:
         items.pop()
@@ -525,17 +663,32 @@ def render_scene_png(
         return None
 
     img_mod, draw_mod = get_pil()
-    ch = max(14, tm.ch)
+    base_ch = max(14, tm.ch)
+    base_cw = max(tm.cw, 6)
+    est_cols, est_rows = _estimate_scene_cells(items)
+    hi_scale = max(2.0, min(3.0, TARGET_COMPOSITE_CELL_PX / base_ch)) if scale is None else max(1.0, float(scale))
+    base_pad_x, base_pad_y = (0, 0) if card else (24, 20)
+    card_margin_x, card_margin_y = (64, 48) if card else (0, 0)
+    max_scale_w = (MAX_COMPOSITE_WIDTH - card_margin_x) / max(1, est_cols * base_cw + base_pad_x * 2)
+    max_scale_h = (MAX_COMPOSITE_HEIGHT - card_margin_y) / max(1, est_rows * base_ch + base_pad_y * 2)
+    hi_scale = max(1.0, min(hi_scale, max_scale_w, max_scale_h))
+
+    ch = max(14, round(base_ch * hi_scale))
     reg_font, bold_font, text_baseline_y = _load_mono_fonts(
         ch, cell_height_pct, term_font_path, _scene_has_bold(scene),
     )
     try:
         m_adv = round(reg_font.getlength("M"))
     except Exception:
-        m_adv = tm.cw
-    cw = max(tm.cw, m_adv, 6)
+        m_adv = round(base_cw * hi_scale)
+    cw = max(round(base_cw * hi_scale), m_adv, 6)
     eff_tm = TermMetrics(rows=tm.rows, cols=tm.cols, cw=cw, ch=ch, is_kitty=tm.is_kitty)
     glyph_br = BASELINE_RATIO if baseline_ratio is None else baseline_ratio
+
+    upgraded_glyphs: dict[int, RenderedGlyph] = {}
+    ratio_hints: dict[int, float] = {}
+    if renderer is not None and hi_scale > 1.01:
+        upgraded_glyphs, ratio_hints = _upgrade_scene_glyphs(items, renderer, hi_scale, bg_hex)
 
     inline_cache: dict[int, tuple[Any, int, int]] = {}
     disp_cache: dict[int, tuple[Any, int, int]] = {}
@@ -544,13 +697,22 @@ def render_scene_png(
     total_rows = 0
     for item in items:
         if isinstance(item, DisplayRow):
-            prepared = _prepare_display_glyph(item, eff_tm, eff_tm.cols, img_mod)
-            disp_cache[id(item)] = prepared
+            key = id(item)
+            ug = upgraded_glyphs.get(key)
+            is_local_img = item.spec is None and item.tikz_code is None
+            rh = ratio_hints[key] if key in ratio_hints else (1.0 if is_local_img else hi_scale)
+            prepared = _prepare_display_glyph(
+                item, eff_tm, eff_tm.cols, img_mod, glyph=ug, ratio_hint=rh, hi_scale=hi_scale,
+            )
+            disp_cache[key] = prepared
             eff_indent = 0 if item.center else item.indent
             max_cols = max(max_cols, prepared[1] + eff_indent)
             total_rows += prepared[2]
         else:
-            rcols = _inline_row_cols(item, ch, cw, img_mod, inline_cache)
+            rcols = _inline_row_cols(
+                item, ch, cw, img_mod, inline_cache,
+                upgraded_glyphs=upgraded_glyphs, ratio_hints=ratio_hints, hi_scale=hi_scale,
+            )
             max_cols = max(max_cols, rcols)
             total_rows += 1
     content_cols = max(1, max_cols)
@@ -558,7 +720,7 @@ def render_scene_png(
     if total_rows <= 0:
         return None
 
-    pad_x, pad_y = (0, 0) if card else (24, 20)
+    pad_x, pad_y = round(base_pad_x * hi_scale), round(base_pad_y * hi_scale)
     content_w = content_cols * cw
     content_h = total_rows * ch
     canvas_w = content_w + pad_x * 2
@@ -586,10 +748,11 @@ def render_scene_png(
             _draw_inline_row(
                 canvas, draw, item, pad_x, y, cw, ch, text_baseline_y, glyph_br,
                 default_fg_rgb, base_bg_rgb, dark_bg, reg_font, bold_font, inline_cache,
+                upgraded_glyphs=upgraded_glyphs,
             )
             y += ch
 
-    out_im = _make_card(img_mod, draw_mod, canvas, eff_bg_hex, theme) if card else canvas
+    out_im = _make_card(img_mod, draw_mod, canvas, eff_bg_hex, theme, scale=hi_scale) if card else canvas
     buf = io.BytesIO()
     out_im.save(buf, format="PNG", compress_level=1, optimize=False)
     return buf.getvalue()
@@ -606,14 +769,18 @@ def copy_scene_to_clipboard(
     baseline_ratio: float | None = None,
     term_font_path: str | None = None,
     cell_height_pct: float = 100.0,
+    renderer: RemoteRenderer | None = None,
+    scale: float | None = None,
 ) -> tuple[bool, str]:
-    """Render `scene` to a composite PNG and copy it to the clipboard."""
+    """Render `scene` to a high-DPI composite PNG and copy it to the clipboard."""
     try:
         png = render_scene_png(
             scene, tm, theme, fg=fg, bg_hex=bg_hex, card=card,
             baseline_ratio=baseline_ratio,
             term_font_path=term_font_path,
             cell_height_pct=cell_height_pct,
+            renderer=renderer,
+            scale=scale,
         )
     except ValueError as exc:
         return False, str(exc)
