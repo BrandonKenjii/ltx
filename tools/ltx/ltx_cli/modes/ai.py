@@ -92,6 +92,10 @@ def run_ai_oneshot(
         return 2
 
     session = AiSession(spec)
+    if renderer.typst_mode:
+        from ltx_cli.ai import LTX_TYPST_AI_SYSTEM_INSTRUCTIONS
+
+        session.system_instructions = LTX_TYPST_AI_SYSTEM_INSTRUCTIONS
     if ai_resume:
         session.set_session_id(ai_resume)
     elif ai_continue:

@@ -30,7 +30,7 @@ from ltx_cli.scanner import (
     scan_fenced_diagrams,
     scan_math,
 )
-from ltx_cli.terminal import TermMetrics, advance_col, extract_sgr, kitty_image_seq, strip_ansi_with_map
+from ltx_cli.terminal import TermMetrics, active_fg_sgr, advance_col, extract_sgr, kitty_image_seq, strip_ansi_with_map
 from ltx_cli.theme import load_theme
 
 
@@ -44,13 +44,15 @@ def _emit_display_block(
     indent: int,
     center: bool,
     col: int,
+    sent_ids: set[int] | None = None,
+    use_placeholders: bool | None = None,
 ) -> int:
     if col > 0:
         out.append("\n")
     pad_cols = max(0, (tm.cols - ic) // 2) if center else indent
-    if pad_cols > 0:
-        out.append(" " * pad_cols)
-    out.append(kitty_image_seq(png, ic, ir))
+    out.append(kitty_image_seq(
+        png, ic, ir, pad_cols=pad_cols, sent_ids=sent_ids, use_placeholders=use_placeholders,
+    ))
     if inner_sgr:
         out.append(inner_sgr)
     out.append("\n")
@@ -74,19 +76,34 @@ def render_text_chunk(
     base_dir: Path | None = None,
     render_images: bool = True,
     include_fenced_math: bool = False,
+    use_placeholders: bool | None = None,
+    typst_comments: bool = False,
 ) -> tuple[str, int, list[str]]:
-    """Render all LaTeX spans and local PNG references inside `raw` into Kitty graphics sequences."""
+    """Render all LaTeX/Typst spans and local PNG references inside `raw` into Kitty graphics sequences."""
     if not tm.is_kitty and collector is None:
         return raw, advance_col(raw, col, tm.cols), []
 
     plain, idx_map = strip_ansi_with_map(raw)
-    spans = scan_math(plain, include_fenced_math=include_fenced_math)
-    fenced_diagrams: list[FencedDiagramSpan] = scan_fenced_diagrams(plain) if include_fenced_math else []
+    fenced_typst: list[FencedDiagramSpan] = []
+    if renderer.typst_mode:
+        from ltx_cli.typst import scan_fenced_typst, scan_typst_math
+
+        spans = scan_typst_math(plain, skip_comments=typst_comments)
+        fenced_diagrams: list[FencedDiagramSpan] = []
+        if include_fenced_math:
+            fenced_typst = scan_fenced_typst(plain)
+    else:
+        spans = scan_math(plain, include_fenced_math=include_fenced_math)
+        fenced_diagrams = scan_fenced_diagrams(plain) if include_fenced_math else []
+        if include_fenced_math:
+            from ltx_cli.typst import scan_fenced_typst
+
+            fenced_typst = scan_fenced_typst(plain)
     math_ranges = [(sp.start, sp.end) for sp in spans]
     img_spans: list[ImageSpan] = (
         scan_images(plain, base_dir=base_dir, exclude_ranges=math_ranges) if render_images else []
     )
-    if not spans and not img_spans and not fenced_diagrams:
+    if not spans and not img_spans and not fenced_diagrams and not fenced_typst:
         if collector is not None:
             append_text_to_rows(collector, raw)
         return raw, advance_col(raw, col, tm.cols), []
@@ -95,36 +112,83 @@ def render_text_chunk(
     regular_idx: dict[int, RenderSpec] = {}
     tikz_items: list[tuple[str, int]] = []
     math_tikz_idx: dict[int, int] = {}
-    for s_idx, sp in enumerate(spans):
-        if is_diagram_expr(sp.expr, sp.is_env):
-            math_tikz_idx[s_idx] = len(tikz_items)
-            tikz_items.append((sp.expr, display_dpi))
-        else:
-            spec = RenderSpec(
+    typst_specs: list[object] = []
+    typst_math_idx: dict[int, object] = {}
+    typst_fenced_idx: dict[int, object] = {}
+    typst_glyphs: dict[str, list[object]] = {}
+    typst_errors: dict[str, str] = {}
+
+    if renderer.typst_mode:
+        from ltx_cli.typst import TypstSpec, render_typst_batch, typst_spec_key
+
+        for s_idx, sp in enumerate(spans):
+            ts = TypstSpec(
                 expr=sp.expr,
                 display=sp.display,
-                is_env=sp.is_env,
                 dpi=display_dpi if sp.display else inline_dpi,
                 fg=renderer.fg,
-                preamble_hash=renderer.preamble_hash,
+                is_snippet=False,
             )
-            regular_specs.append(spec)
-            regular_idx[s_idx] = spec
+            typst_specs.append(ts)
+            typst_math_idx[s_idx] = ts
+    else:
+        for s_idx, sp in enumerate(spans):
+            if is_diagram_expr(sp.expr, sp.is_env):
+                math_tikz_idx[s_idx] = len(tikz_items)
+                tikz_items.append((sp.expr, display_dpi))
+            else:
+                spec = RenderSpec(
+                    expr=sp.expr,
+                    display=sp.display,
+                    is_env=sp.is_env,
+                    dpi=display_dpi if sp.display else inline_dpi,
+                    fg=renderer.fg,
+                    preamble_hash=renderer.preamble_hash,
+                )
+                regular_specs.append(spec)
+                regular_idx[s_idx] = spec
 
     fenced_tikz_base = len(tikz_items)
     for diag in fenced_diagrams:
         tikz_items.append((diag.code, display_dpi))
 
+    if fenced_typst:
+        from ltx_cli.typst import TypstSpec, render_typst_batch, typst_spec_key
+
+        for t_idx, diag in enumerate(fenced_typst):
+            ts = TypstSpec(
+                expr=diag.code,
+                display=True,
+                dpi=display_dpi,
+                fg=renderer.fg,
+                is_snippet=True,
+            )
+            typst_specs.append(ts)
+            typst_fenced_idx[t_idx] = ts
+
     glyphs, errors = renderer.render_batch(regular_specs) if regular_specs else ({}, {})
     tikz_glyphs, tikz_errors = (
         renderer.render_tikz_batch(tikz_items, bg=bg_hex, card=False) if tikz_items else ({}, {})
     )
+    if typst_specs:
+        typst_glyphs, typst_errors = render_typst_batch(  # type: ignore[assignment]
+            typst_specs,  # type: ignore[arg-type]
+            no_cache=renderer.no_cache,
+            base_dir=base_dir,
+        )
 
-    # Merge math, TikZ diagram, and image events in plain-text order
+    # Merge math, TikZ diagram, Typst snippet, and image events in plain-text order
     events: list[tuple[int, int, int, str, object, object]] = []
     ev_order = 0
     for s_idx, sp in enumerate(spans):
-        if s_idx in math_tikz_idx:
+        if renderer.typst_mode:
+            ts = typst_math_idx[s_idx]
+            tk = typst_spec_key(ts)  # type: ignore[arg-type]
+            tg_list = typst_glyphs.get(tk)
+            gl = tg_list[0] if tg_list else None
+            # Reuse "math" path using a sentinel RenderSpec and glyph dict below.
+            events.append((sp.start, sp.end, ev_order, "typst_math", sp, (gl, typst_errors.get(tk))))
+        elif s_idx in math_tikz_idx:
             ti = math_tikz_idx[s_idx]
             events.append((sp.start, sp.end, ev_order, "tikz_math", sp, (tikz_glyphs.get(ti), tikz_errors.get(ti))))
         else:
@@ -139,6 +203,13 @@ def render_text_chunk(
             events.append((diag.start, diag.end, ev_order, "tikz_replace", diag, d_glyphs))
         else:
             events.append((diag.end, diag.end, ev_order, "tikz_append", diag, d_glyphs))
+        ev_order += 1
+    for t_idx, diag in enumerate(fenced_typst):
+        tk = typst_spec_key(typst_fenced_idx[t_idx])  # type: ignore[arg-type]
+        t_glyphs = typst_glyphs.get(tk)
+        if not t_glyphs:
+            continue
+        events.append((diag.start, diag.end, ev_order, "typst_replace", diag, t_glyphs))
         ev_order += 1
     for img in img_spans:
         ig = load_image_glyph(img.path)
@@ -155,6 +226,7 @@ def render_text_chunk(
 
     out: list[str] = []
     err_list: list[str] = []
+    sent_ids: set[int] = set()
     cursor = 0
 
     for ev_start, ev_end, _, kind, payload, extra in events:
@@ -184,7 +256,7 @@ def render_text_chunk(
             raw_img_ref = str(img.path)
             if tm.is_kitty:
                 png, ic, ir = layout_display_glyph(ig, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=1.0)
-                col = _emit_display_block(out, png, ic, ir, "", tm, indent, center, col)
+                col = _emit_display_block(out, png, ic, ir, "", tm, indent, center, col, sent_ids=sent_ids, use_placeholders=use_placeholders)
                 if collector is not None:
                     collector.append(DisplayRow(
                         glyph=ig, weight=1.0, bg_hex=bg_hex,
@@ -222,7 +294,7 @@ def render_text_chunk(
                     stats["rendered"] = stats.get("rendered", 0) + 1
                 if tm.is_kitty:
                     png, ic, ir = layout_display_glyph(gl, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=1.0)
-                    col = _emit_display_block(out, png, ic, ir, "", tm, indent, center, col)
+                    col = _emit_display_block(out, png, ic, ir, "", tm, indent, center, col, sent_ids=sent_ids, use_placeholders=use_placeholders)
                     if collector is not None:
                         collector.append(DisplayRow(
                             glyph=gl, weight=1.0, bg_hex=bg_hex,
@@ -248,9 +320,10 @@ def render_text_chunk(
                 append_text_to_rows(collector, before)
             col = advance_col(before, col, tm.cols)
 
-        if kind in ("tikz_replace", "tikz_math"):
+        if kind in ("tikz_replace", "tikz_math", "typst_replace"):
             raw_span = raw[raw_start:raw_end]
             inner_sgr = extract_sgr(raw_span)
+            is_typst_snip = kind == "typst_replace"
             if kind == "tikz_math":
                 sp_t = payload  # type: ignore[assignment]
                 d_glyphs, t_err = extra  # type: ignore[misc]
@@ -288,12 +361,14 @@ def render_text_chunk(
                     if stats is not None:
                         stats["rendered"] = stats.get("rendered", 0) + 1
                     png, ic, ir = layout_display_glyph(gl, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=1.0)
-                    col = _emit_display_block(out, png, ic, ir, inner_sgr, tm, indent, center, col)
+                    col = _emit_display_block(out, png, ic, ir, inner_sgr, tm, indent, center, col, sent_ids=sent_ids, use_placeholders=use_placeholders)
                     if collector is not None:
                         collector.append(DisplayRow(
                             glyph=gl, weight=1.0, bg_hex=bg_hex,
                             indent=indent, center=center, cols=ic, rows=ir, raw_text=raw_span,
-                            tikz_code=raw_label, tikz_dpi=display_dpi, tikz_page=pg_idx,
+                            tikz_code=None if is_typst_snip else raw_label,
+                            tikz_dpi=None if is_typst_snip else display_dpi,
+                            tikz_page=pg_idx,
                         ))
                         collector.append(InlineRow())
                 if raw_end < len(raw) and raw[raw_end] == "\n":
@@ -308,7 +383,9 @@ def render_text_chunk(
                         collector.append(DisplayRow(
                             glyph=gl, weight=1.0, bg_hex=bg_hex,
                             indent=indent, center=center, raw_text=raw_span,
-                            tikz_code=raw_label, tikz_dpi=display_dpi, tikz_page=pg_idx,
+                            tikz_code=None if is_typst_snip else raw_label,
+                            tikz_dpi=None if is_typst_snip else display_dpi,
+                            tikz_page=pg_idx,
                         ))
                         collector.append(InlineRow())
                     if raw_end < len(raw) and raw[raw_end] == "\n":
@@ -338,7 +415,7 @@ def render_text_chunk(
                     if strip_ansi_with_map(suffix)[0].strip() == "":
                         out[-1] = prefix + extract_sgr(suffix)
                         col = 0
-                col = _emit_display_block(out, png, ic, ir, inner_sgr, tm, indent, center, col)
+                col = _emit_display_block(out, png, ic, ir, inner_sgr, tm, indent, center, col, sent_ids=sent_ids, use_placeholders=use_placeholders)
                 if collector is not None:
                     if whole_line:
                         drop_trailing_blank_indent(collector)
@@ -366,19 +443,33 @@ def render_text_chunk(
             continue
 
         sp = payload  # type: ignore[assignment]
-        spec = extra  # type: ignore[assignment]
-        key = spec_key(spec)
-        glyph = glyphs.get(key)
-        raw_span = raw[raw_start:raw_end]
-        if glyph is None:
-            if strict and key in errors:
-                err_list.append(f"{sp.expr!r}: {errors[key]}")
-            out.append(raw_span)
-            if collector is not None:
-                append_text_to_rows(collector, raw_span)
-            col = advance_col(raw_span, col, tm.cols)
-            cursor = raw_end
-            continue
+        if kind == "typst_math":
+            spec = None
+            glyph, t_err = extra  # type: ignore[misc]
+            raw_span = raw[raw_start:raw_end]
+            if glyph is None:
+                if strict and t_err:
+                    err_list.append(f"{sp.expr!r}: {t_err}")
+                out.append(raw_span)
+                if collector is not None:
+                    append_text_to_rows(collector, raw_span)
+                col = advance_col(raw_span, col, tm.cols)
+                cursor = raw_end
+                continue
+        else:
+            spec = extra  # type: ignore[assignment]
+            key = spec_key(spec)
+            glyph = glyphs.get(key)
+            raw_span = raw[raw_start:raw_end]
+            if glyph is None:
+                if strict and key in errors:
+                    err_list.append(f"{sp.expr!r}: {errors[key]}")
+                out.append(raw_span)
+                if collector is not None:
+                    append_text_to_rows(collector, raw_span)
+                col = advance_col(raw_span, col, tm.cols)
+                cursor = raw_end
+                continue
 
         if stats is not None:
             stats["rendered"] = stats.get("rendered", 0) + 1
@@ -397,7 +488,7 @@ def render_text_chunk(
                     if strip_ansi_with_map(suffix)[0].strip() == "":
                         out[-1] = prefix + extract_sgr(suffix)
                         col = 0
-                col = _emit_display_block(out, png, ic, ir, inner_sgr, tm, indent, center, col)
+                col = _emit_display_block(out, png, ic, ir, inner_sgr, tm, indent, center, col, sent_ids=sent_ids, use_placeholders=use_placeholders)
                 if collector is not None:
                     if sp.is_whole_line:
                         drop_trailing_blank_indent(collector)
@@ -429,7 +520,7 @@ def render_text_chunk(
                     glyph, tm, bg_hex=bg_hex, baseline_ratio=renderer.baseline_ratio, weight=eff_weight,
                 )
                 if promoted:
-                    col = _emit_display_block(out, png, ic, ir, inner_sgr, tm, indent, center, col)
+                    col = _emit_display_block(out, png, ic, ir, inner_sgr, tm, indent, center, col, sent_ids=sent_ids, use_placeholders=use_placeholders)
                     if collector is not None:
                         collector.append(DisplayRow(
                             glyph=glyph, weight=eff_weight, bg_hex=bg_hex,
@@ -443,7 +534,10 @@ def render_text_chunk(
                         if collector is not None:
                             collector.append(InlineRow())
                         col = 0
-                    out.append(kitty_image_seq(png, ic, ir))
+                    restore_fg = active_fg_sgr(raw[:raw_start])
+                    out.append(kitty_image_seq(
+                        png, ic, ir, restore_fg=restore_fg, sent_ids=sent_ids, use_placeholders=use_placeholders,
+                    ))
                     if inner_sgr:
                         out.append(inner_sgr)
                     if collector is not None:
@@ -573,12 +667,19 @@ def run_filter(
     scene_renderer = renderer
     had_err = False
 
-    def _emit_chunk(raw_text: str, r_use: RemoteRenderer, label: str = "", base_dir: Path | None = None) -> None:
+    def _emit_chunk(
+        raw_text: str,
+        r_use: RemoteRenderer,
+        label: str = "",
+        base_dir: Path | None = None,
+        *,
+        typst_comments: bool = False,
+    ) -> None:
         nonlocal had_err
         collector = scene.items if copy else None
         rendered, _, errs = render_text_chunk(
             raw_text, r_use, tm, inline_dpi, display_dpi, bg_hex, indent, center, strict,
-            collector=collector, base_dir=base_dir,
+            collector=collector, base_dir=base_dir, typst_comments=typst_comments,
         )
         sys.stdout.write(rendered)
         sys.stdout.flush()
@@ -616,13 +717,16 @@ def run_filter(
                 continue
             raw = pth.read_text(encoding="utf-8", errors="replace")
             r_use = renderer
-            if tex_mode or pth.suffix.lower() == ".tex":
+            is_typ = pth.suffix.lower() == ".typ"
+            if is_typ:
+                r_use = renderer.with_typst(True)
+            elif tex_mode or pth.suffix.lower() == ".tex":
                 macros, raw = extract_tex_preamble(raw)
                 if macros:
                     r_use = renderer.with_preamble(macros)
                     if len(inputs) == 1:
                         scene_renderer = r_use
-            _emit_chunk(raw, r_use, label=fp, base_dir=pth.resolve().parent)
+            _emit_chunk(raw, r_use, label=fp, base_dir=pth.resolve().parent, typst_comments=is_typ or r_use.typst_mode)
 
     if copy:
         font_path, cell_pct = _term_font_args(scene_renderer)

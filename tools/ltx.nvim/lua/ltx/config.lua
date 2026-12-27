@@ -26,11 +26,13 @@
 ---@class LtxConfig
 ---@field render_cmd string[] Command to launch the standalone `ltx-render` stdio worker
 ---@field tikz_cmd string[] Command to launch the standalone `tikz` stdio worker
----@field cmd? string[] Optional legacy single-worker override (used for both LaTeX and TikZ when set)
+---@field typst_cmd string[] Command to launch the `ltx --typst --worker` stdio worker
+---@field cmd? string[] Optional legacy single-worker override (used for LaTeX, TikZ, and Typst when set)
 ---@field timeout_ms number Per-request timeout in milliseconds
 ---@field scale number Display scale multiplier (also scales auto DPI)
 ---@field dpi number? Explicit DPI for render_latex (nil = optical/auto from cell height)
 ---@field tikz_dpi number? Explicit DPI for render_tikz (nil = auto from cell height)
+---@field typst_dpi number? Explicit DPI for render_typst (nil = auto from cell height)
 ---@field font string Math font preset ("auto", "cm", "mlmodern", "stix2", "newpx", "mathpazo", "newtx", "mathptmx", "euler", "sfmath", "sansmath")
 ---@field weight number? Explicit optical stroke-weight compensation (0.7–2.0; nil = auto from terminal font)
 ---@field optical boolean Enable optical font/size/weight matching and measured sub-cell baseline alignment
@@ -51,11 +53,13 @@ local M = {}
 M.defaults = {
   render_cmd = { "ltx-render", "--worker" },
   tikz_cmd = { "tikz", "--worker" },
+  typst_cmd = { "ltx", "--typst", "--worker" },
   cmd = nil,
   timeout_ms = 30000,
   scale = 1.0,
   dpi = nil,
   tikz_dpi = nil,
+  typst_dpi = nil,
   font = "auto",
   weight = nil,
   optical = true,
@@ -74,7 +78,7 @@ M.defaults = {
   },
   inline = {
     auto = false,
-    filetypes = { "markdown", "tex", "plaintex", "latex", "tikz" },
+    filetypes = { "markdown", "tex", "plaintex", "latex", "tikz", "typst" },
     card = false,
     conceal = true,
     max_width = 80,
@@ -105,6 +109,9 @@ function M.setup(opts)
   end
   if opts and opts.tikz_cmd then
     current.tikz_cmd = vim.deepcopy(opts.tikz_cmd)
+  end
+  if opts and opts.typst_cmd then
+    current.typst_cmd = vim.deepcopy(opts.typst_cmd)
   end
   if opts and opts.cmd then
     current.cmd = vim.deepcopy(opts.cmd)

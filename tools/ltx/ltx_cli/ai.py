@@ -50,6 +50,16 @@ LTX_AI_SYSTEM_INSTRUCTIONS: str = (
     "exported PNG of the same diagram so it is not shown twice."
 )
 
+LTX_TYPST_AI_SYSTEM_INSTRUCTIONS: str = (
+    "You are responding inside `ltx --typst` Ask AI mode, a Kitty terminal chat renderer that "
+    "natively renders Markdown, Typst math, and Typst snippets/diagrams inline in the chat.\n"
+    "- Format prose using clean Markdown.\n"
+    "- Format math using Typst math syntax (`$...$` without outer spaces for inline math, "
+    "`$ ... $` with spaces inside both delimiters for display math).\n"
+    "- Embed Typst figures/diagrams inside fenced ```typst blocks (theme colors `ltxfg`, "
+    "`ltxbg`, `ltxaccent`, `ltxdim`, `ltxborder` are predefined)."
+)
+
 _CLAUDE_SYS_PROMPT_FLAGS: tuple[str, ...] = (
     "--system-prompt",
     "--system-prompt-file",
@@ -354,6 +364,7 @@ class AiSession:
         self.continue_last = False
         self.turns = 0
         self._instructions_sent = False
+        self.system_instructions: str = LTX_AI_SYSTEM_INSTRUCTIONS
 
     def reset(self) -> None:
         """Start a fresh conversation."""
@@ -362,6 +373,7 @@ class AiSession:
         self.continue_last = False
         self.turns = 0
         self._instructions_sent = False
+        self.system_instructions: str = LTX_AI_SYSTEM_INSTRUCTIONS
 
     def set_continue(self) -> None:
         """Continue the agent's most recent conversation on the next turn."""
@@ -369,6 +381,7 @@ class AiSession:
         self.session_id = None
         self.continue_last = True
         self._instructions_sent = False
+        self.system_instructions: str = LTX_AI_SYSTEM_INSTRUCTIONS
 
     def set_session_id(self, session_id: str) -> None:
         """Resume a specific conversation/session ID on the next turn."""
@@ -376,6 +389,7 @@ class AiSession:
         self.session_id = session_id.strip() or None
         self.continue_last = False
         self._instructions_sent = False
+        self.system_instructions: str = LTX_AI_SYSTEM_INSTRUCTIONS
 
     def _prepare_prompt(self, prompt: str) -> tuple[str, bool]:
         """Inject `ltx` AI mode instructions when needed. Returns (effective_prompt, injected)."""
@@ -390,7 +404,7 @@ class AiSession:
         if self.spec.kind != "custom" and self._instructions_sent:
             return prompt, False
         wrapped = (
-            f"<ltx_ai_instructions>\n{LTX_AI_SYSTEM_INSTRUCTIONS}\n</ltx_ai_instructions>\n\n"
+            f"<ltx_ai_instructions>\n{self.system_instructions}\n</ltx_ai_instructions>\n\n"
             f"{prompt}"
         )
         return wrapped, True
@@ -667,7 +681,7 @@ class AiSession:
             if not _has_flag(self.spec.extra_args, "--verbose"):
                 cmd.append("--verbose")
         if self.include_instructions and not _has_flag(self.spec.extra_args, *_CLAUDE_SYS_PROMPT_FLAGS):
-            cmd.extend(["--append-system-prompt", LTX_AI_SYSTEM_INSTRUCTIONS])
+            cmd.extend(["--append-system-prompt", self.system_instructions])
         if self.session_id:
             cmd.extend(["--resume", self.session_id])
         elif self.continue_last:

@@ -77,6 +77,7 @@ function M.check()
   else
     check_worker_tool(health, "ltx-render", process.resolve_cmd("latex"), true)
     check_worker_tool(health, "tikz", process.resolve_cmd("tikz"), false)
+    check_worker_tool(health, "typst (via ltx)", process.resolve_cmd("typst"), false)
   end
 
   if _G.Snacks and _G.Snacks.image and _G.Snacks.image.config and _G.Snacks.image.config.enabled then

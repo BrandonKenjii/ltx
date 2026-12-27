@@ -24,8 +24,16 @@ from ltx_cli.layout import layout_display_glyph, layout_inline_glyph, measure_gl
 from ltx_cli.md_ansi import render_markdown_ansi
 from ltx_cli.modes.filter import _term_font_args, render_text_chunk
 from ltx_cli.render_client import RemoteRenderer, RenderedGlyph, RenderSpec, spec_key
-from ltx_cli.scanner import FencedDiagramSpan, MathSpan, is_diagram_expr, scan_fenced_diagrams, scan_math
-from ltx_cli.terminal import TermMetrics, kitty_image_seq, strip_ansi_with_map
+from ltx_cli.scanner import (
+    FencedDiagramSpan,
+    MathSpan,
+    _find_fence_close,
+    _find_fence_open,
+    is_diagram_expr,
+    scan_fenced_diagrams,
+    scan_math,
+)
+from ltx_cli.terminal import TermMetrics, active_fg_sgr, kitty_image_seq, strip_ansi_with_map
 from ltx_cli.theme import ansi_fg, load_theme
 
 _SGR_NOBG_CODE = r"(?:0|1|2|3|4|9|22|23|24|29|3[0-9]|9[0-7]|38;5;\d+|38;2;\d+;\d+;\d+)"
@@ -35,7 +43,12 @@ _TRAILING_ANSI_SPACE_RE = re.compile(
 _ANSI_BG_SET_RE = re.compile(r"(?:^|;)(?:4[0-7]|48;|10[0-7])")
 _ANSI_BG_CLR_RE = re.compile(r"(?:^|;)(?:0|49)(?:;|$)")
 _LEADING_HR_RE = re.compile(r"^([ \t]*)---+[ \t]*(\r?\n|$)")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{1,}:?(?:\s*\|\s*:?-{1,}:?)*\s*\|?\s*$")
 _TOKEN_PREFIX_CANDIDATES: tuple[str, ...] = ("LTX", "QTX", "ZTX", "XTX", "VTX", "KTX")
+_PUA_TOK_BASE = 0xF0000
+_PUA_TOK_FILL = "\U000FFFFD"
+_PUA_TOK_END = 0xFFFFD
+_PUA_TOK_MAX_IDX = _PUA_TOK_END - _PUA_TOK_BASE - 1
 
 
 @dataclass(frozen=True)
@@ -47,6 +60,7 @@ class _TokenRep:
     glyph: RenderedGlyph | None
     weight: float
     raw_text: str
+    png: bytes | None = None
     spec: RenderSpec | None = None
     tikz_code: str | None = None
     tikz_dpi: int | None = None
@@ -160,6 +174,56 @@ def _style_markdown_text(
     return render_markdown_ansi(text, width=w, theme=theme, is_light=is_light)
 
 
+def _find_table_ranges(text: str) -> list[tuple[int, int, int]]:
+    """Return `(start, end, ncols)` ranges for GFM tables outside fenced code blocks."""
+    ranges: list[tuple[int, int, int]] = []
+    n = len(text)
+    pos = 0
+    lines: list[tuple[int, int, str]] = []
+    while pos < n:
+        fence = _find_fence_open(text, pos)
+        if fence is not None:
+            fc, count, body_start = fence
+            pos = _find_fence_close(text, body_start, fc, count)
+            lines.append((-1, -1, ""))
+            continue
+        nl = text.find("\n", pos)
+        end = n if nl == -1 else nl
+        lines.append((pos, end, text[pos:end]))
+        pos = n if nl == -1 else nl + 1
+
+    i = 0
+    total = len(lines)
+    while i < total:
+        s, e, ln = lines[i]
+        if s >= 0 and "|" in ln and i + 1 < total and lines[i + 1][0] >= 0 and _TABLE_SEP_RE.match(lines[i + 1][2]):
+            sep = lines[i + 1][2].strip()
+            if sep.startswith("|"):
+                sep = sep[1:]
+            if sep.endswith("|"):
+                sep = sep[:-1]
+            ncols = max(1, len(sep.split("|")))
+            j = i + 2
+            t_end = lines[i + 1][1]
+            while j < total and lines[j][0] >= 0 and lines[j][2].strip() and "|" in lines[j][2]:
+                t_end = lines[j][1]
+                j += 1
+            ranges.append((s, t_end, ncols))
+            i = j
+            continue
+        i += 1
+    return ranges
+
+
+def _table_inline_cap(pos: int, table_ranges: Sequence[tuple[int, int, int]], wrap_w: int) -> int | None:
+    """If `pos` lies inside a table, return a safe max inline width in cells for that table."""
+    for s, e, ncols in table_ranges:
+        if s <= pos <= e:
+            inner = wrap_w - 4 - 3 * max(0, ncols - 1)
+            return max(4, inner // max(1, ncols) - 1)
+    return None
+
+
 def _make_display_token_rep(
     glyph: RenderedGlyph,
     tm: TermMetrics,
@@ -174,15 +238,16 @@ def _make_display_token_rep(
     tikz_dpi: int | None = None,
     tikz_page: int = 0,
 ) -> _TokenRep:
+    png: bytes | None = None
     if tm.is_kitty:
         png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=weight)
-        seq = kitty_image_seq(png, ic, ir)
+        seq = raw_text
     else:
         ic, ir, _ = measure_glyph_cells(glyph, tm, display=True, indent=indent, center=center)
         seq = raw_text
     return _TokenRep(
         seq, True, ic, ir, glyph, weight, raw_text,
-        spec=spec, tikz_code=tikz_code, tikz_dpi=tikz_dpi, tikz_page=tikz_page,
+        png=png, spec=spec, tikz_code=tikz_code, tikz_dpi=tikz_dpi, tikz_page=tikz_page,
     )
 
 
@@ -218,33 +283,74 @@ def _mask_spans(
     *,
     need_render: bool,
     diag_errors: list[str] | None = None,
+    fenced_typst: list[FencedDiagramSpan] = (),  # type: ignore[assignment]
+    base_dir: Path | None = None,
 ) -> tuple[str, dict[str, _TokenRep]]:
     pfx = _pick_token_prefix(text)
+    use_pua = not any(_PUA_TOK_BASE <= ord(ch) <= _PUA_TOK_END for ch in text)
+    table_ranges = _find_table_ranges(text)
     max_inline_cols = max(12, wrap_w - 8)
 
-    # Partition math spans: regular LaTeX goes to `ltx-render`; diagram envs go to internal `tikz`.
+    # Partition math spans: regular LaTeX goes to `ltx-render`; diagram envs go to internal `tikz`;
+    # Typst math and fenced ```typst blocks go to `typst`.
     regular_math: list[tuple[int, MathSpan, RenderSpec]] = []
     raw_diag_math: list[tuple[int, MathSpan]] = []
-    for idx, sp in enumerate(math_spans):
-        if is_diagram_expr(sp.expr, sp.is_env):
-            raw_diag_math.append((idx, sp))
-        else:
-            regular_math.append((
+    typst_math: list[tuple[int, MathSpan, object]] = []
+    typst_fenced: list[tuple[int, FencedDiagramSpan, object]] = []
+    if renderer.typst_mode:
+        from ltx_cli.typst import TypstSpec, render_typst_batch, typst_spec_key
+
+        for idx, sp in enumerate(math_spans):
+            typst_math.append((
                 idx,
                 sp,
-                RenderSpec(
+                TypstSpec(
                     expr=sp.expr,
                     display=sp.display,
-                    is_env=sp.is_env,
                     dpi=display_dpi if sp.display else inline_dpi,
                     fg=renderer.fg,
-                    preamble_hash=renderer.preamble_hash,
+                    is_snippet=False,
+                ),
+            ))
+    else:
+        for idx, sp in enumerate(math_spans):
+            if is_diagram_expr(sp.expr, sp.is_env):
+                raw_diag_math.append((idx, sp))
+            else:
+                regular_math.append((
+                    idx,
+                    sp,
+                    RenderSpec(
+                        expr=sp.expr,
+                        display=sp.display,
+                        is_env=sp.is_env,
+                        dpi=display_dpi if sp.display else inline_dpi,
+                        fg=renderer.fg,
+                        preamble_hash=renderer.preamble_hash,
+                    ),
+                ))
+
+    if fenced_typst:
+        from ltx_cli.typst import TypstSpec, render_typst_batch, typst_spec_key
+
+        for t_idx, diag in enumerate(fenced_typst):
+            typst_fenced.append((
+                t_idx,
+                diag,
+                TypstSpec(
+                    expr=diag.code,
+                    display=True,
+                    dpi=display_dpi,
+                    fg=renderer.fg,
+                    is_snippet=True,
                 ),
             ))
 
     glyphs: dict[str, RenderedGlyph] = {}
     tikz_glyphs: dict[int, list[RenderedGlyph]] = {}
     tikz_errs: dict[int, str] = {}
+    typst_glyphs: dict[str, list[RenderedGlyph]] = {}
+    typst_errs: dict[str, str] = {}
 
     if need_render:
         if regular_math:
@@ -256,26 +362,38 @@ def _mask_spans(
             tikz_items.append((diag.code, display_dpi))
         if tikz_items:
             tikz_glyphs, tikz_errs = renderer.render_tikz_batch(tikz_items, bg=bg_hex, card=False)
+        all_typst = [ts for _, _, ts in typst_math] + [ts for _, _, ts in typst_fenced]
+        if all_typst:
+            typst_glyphs, typst_errs = render_typst_batch(
+                all_typst,  # type: ignore[arg-type]
+                no_cache=renderer.no_cache,
+                base_dir=base_dir,
+            )
 
     replacements: dict[str, _TokenRep] = {}
     edits: list[tuple[int, int, int, str]] = []  # (start, end, seq_order, replacement_text)
     order = 0
 
-    def _make_inline_token(idx: int, ic: int) -> str:
+    def _make_inline_token(idx: int, ic: int, *, width_cap: int = max_inline_cols) -> str:
+        eff_ic = max(1, min(ic, width_cap))
+        if use_pua and idx <= _PUA_TOK_MAX_IDX:
+            return chr(_PUA_TOK_BASE + idx) + (_PUA_TOK_FILL * (eff_ic - 1))
         base = f"{pfx}I{idx}"
-        pad = max(0, min(ic, max_inline_cols) - len(base) - 1)
+        pad = max(0, eff_ic - len(base) - 1)
         return f"{base}{'Q' * pad}Z"
 
     # 1. Regular LaTeX math spans
     for idx, sp, spec in regular_math:
         raw_span = text[sp.start : sp.end]
+        tbl_cap = _table_inline_cap(sp.start, table_ranges, wrap_w)
         if not need_render:
-            if sp.display:
+            if sp.display and tbl_cap is None:
                 token = f"{pfx}DP{idx}Z"
                 replacements[token] = _TokenRep(raw_span, True, len(raw_span), 1, None, 1.0, raw_span)
                 edits.append((sp.start, sp.end, order, f"\n\n{token}\n\n"))
             else:
-                token = _make_inline_token(idx, max(1, len(raw_span)))
+                cap = tbl_cap if tbl_cap is not None else max_inline_cols
+                token = _make_inline_token(idx, max(1, len(raw_span)), width_cap=cap)
                 replacements[token] = _TokenRep(raw_span, False, max(1, len(raw_span)), 1, None, 1.0, raw_span)
                 edits.append((sp.start, sp.end, order, token))
             order += 1
@@ -285,36 +403,112 @@ def _mask_spans(
         if glyph is None:
             continue
         eff_w = renderer.weight
-        if sp.display:
+        if sp.display and tbl_cap is None:
             token = f"{pfx}DP{idx}Z"
             replacements[token] = _make_display_token_rep(glyph, tm, bg_hex, indent, center, eff_w, raw_span, spec=spec)
             es, ee = _expand_emphasis_for_display(text, sp.start, sp.end)
             edits.append((es, ee, order, f"\n\n{token}\n\n"))
         else:
+            in_table = tbl_cap is not None
+            eff_cap = tbl_cap if tbl_cap is not None else max_inline_cols
+            png: bytes | None = None
             if tm.is_kitty:
                 png, ic, ir, promoted = layout_inline_glyph(
                     glyph, tm, bg_hex=bg_hex, baseline_ratio=renderer.baseline_ratio, weight=eff_w,
+                    allow_promote=not in_table,
+                    max_cols=eff_cap if in_table else None,
                 )
-                if not promoted and ic > max_inline_cols:
+                if not promoted and not in_table and ic > eff_cap:
                     png, ic, ir = layout_display_glyph(
                         glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=eff_w,
                     )
                     promoted = True
-                seq = kitty_image_seq(png, ic, ir)
+                seq = raw_span
             else:
-                ic, ir, promoted = measure_glyph_cells(glyph, tm, display=False, indent=indent, center=center)
-                if not promoted and ic > max_inline_cols:
+                ic, ir, promoted = measure_glyph_cells(
+                    glyph, tm, display=False, indent=indent, center=center,
+                    allow_promote=not in_table,
+                    max_cols=eff_cap if in_table else None,
+                )
+                if not promoted and not in_table and ic > eff_cap:
                     ic, ir, _ = measure_glyph_cells(glyph, tm, display=True, indent=indent, center=center)
                     promoted = True
                 seq = raw_span
             if promoted:
                 token = f"{pfx}DP{idx}Z"
-                replacements[token] = _TokenRep(seq, True, ic, ir, glyph, eff_w, raw_span, spec=spec)
+                replacements[token] = _TokenRep(seq, True, ic, ir, glyph, eff_w, raw_span, png=png, spec=spec)
                 es, ee = _expand_emphasis_for_display(text, sp.start, sp.end)
                 edits.append((es, ee, order, f"\n\n{token}\n\n"))
             else:
-                token = _make_inline_token(idx, ic)
-                replacements[token] = _TokenRep(seq, False, ic, ir, glyph, eff_w, raw_span, spec=spec)
+                token = _make_inline_token(idx, ic, width_cap=eff_cap)
+                replacements[token] = _TokenRep(seq, False, ic, ir, glyph, eff_w, raw_span, png=png, spec=spec)
+                edits.append((sp.start, sp.end, order, token))
+        order += 1
+
+    # 1b. Typst math spans (when renderer.typst_mode is enabled)
+    for idx, sp, tspec in typst_math:
+        raw_span = text[sp.start : sp.end]
+        tbl_cap = _table_inline_cap(sp.start, table_ranges, wrap_w)
+        if not need_render:
+            if sp.display and tbl_cap is None:
+                token = f"{pfx}DP{idx}Z"
+                replacements[token] = _TokenRep(raw_span, True, len(raw_span), 1, None, 1.0, raw_span)
+                edits.append((sp.start, sp.end, order, f"\n\n{token}\n\n"))
+            else:
+                cap = tbl_cap if tbl_cap is not None else max_inline_cols
+                token = _make_inline_token(idx, max(1, len(raw_span)), width_cap=cap)
+                replacements[token] = _TokenRep(raw_span, False, max(1, len(raw_span)), 1, None, 1.0, raw_span)
+                edits.append((sp.start, sp.end, order, token))
+            order += 1
+            continue
+
+        tkey = typst_spec_key(tspec)  # type: ignore[arg-type]
+        t_list = typst_glyphs.get(tkey)
+        if not t_list:
+            if diag_errors is not None and tkey in typst_errs:
+                diag_errors.append(typst_errs[tkey])
+            continue
+        glyph = t_list[0]
+        eff_w = renderer.weight
+        if sp.display and tbl_cap is None:
+            token = f"{pfx}DP{idx}Z"
+            replacements[token] = _make_display_token_rep(glyph, tm, bg_hex, indent, center, eff_w, raw_span)
+            es, ee = _expand_emphasis_for_display(text, sp.start, sp.end)
+            edits.append((es, ee, order, f"\n\n{token}\n\n"))
+        else:
+            in_table = tbl_cap is not None
+            eff_cap = tbl_cap if tbl_cap is not None else max_inline_cols
+            png: bytes | None = None
+            if tm.is_kitty:
+                png, ic, ir, promoted = layout_inline_glyph(
+                    glyph, tm, bg_hex=bg_hex, baseline_ratio=renderer.baseline_ratio, weight=eff_w,
+                    allow_promote=not in_table,
+                    max_cols=eff_cap if in_table else None,
+                )
+                if not promoted and not in_table and ic > eff_cap:
+                    png, ic, ir = layout_display_glyph(
+                        glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=eff_w,
+                    )
+                    promoted = True
+                seq = raw_span
+            else:
+                ic, ir, promoted = measure_glyph_cells(
+                    glyph, tm, display=False, indent=indent, center=center,
+                    allow_promote=not in_table,
+                    max_cols=eff_cap if in_table else None,
+                )
+                if not promoted and not in_table and ic > eff_cap:
+                    ic, ir, _ = measure_glyph_cells(glyph, tm, display=True, indent=indent, center=center)
+                    promoted = True
+                seq = raw_span
+            if promoted:
+                token = f"{pfx}DP{idx}Z"
+                replacements[token] = _TokenRep(seq, True, ic, ir, glyph, eff_w, raw_span, png=png)
+                es, ee = _expand_emphasis_for_display(text, sp.start, sp.end)
+                edits.append((es, ee, order, f"\n\n{token}\n\n"))
+            else:
+                token = _make_inline_token(idx, ic, width_cap=eff_cap)
+                replacements[token] = _TokenRep(seq, False, ic, ir, glyph, eff_w, raw_span, png=png)
                 edits.append((sp.start, sp.end, order, token))
         order += 1
 
@@ -369,6 +563,24 @@ def _mask_spans(
                 edits.append((diag.end, diag.end, order, block_rep))
             order += 1
 
+    # 3b. Fenced Typst blocks (```typst / ```typ)
+    if need_render:
+        for idx, diag, tspec in typst_fenced:
+            tkey = typst_spec_key(tspec)  # type: ignore[arg-type]
+            t_glyphs = typst_glyphs.get(tkey)
+            if not t_glyphs:
+                if diag_errors is not None and tkey in typst_errs:
+                    diag_errors.append(typst_errs[tkey])
+                continue
+            tokens = []
+            for gi, glyph in enumerate(t_glyphs):
+                tok = f"{pfx}TY{idx}P{gi}Z" if len(t_glyphs) > 1 else f"{pfx}TY{idx}Z"
+                replacements[tok] = _make_display_token_rep(glyph, tm, bg_hex, indent, center, 1.0, diag.code)
+                tokens.append(tok)
+            block_rep = "\n\n" + "\n\n".join(tokens) + "\n\n"
+            edits.append((diag.start, diag.end, order, block_rep))
+            order += 1
+
     # 4. Local image references (e.g., PNGs created by internal `tikz -o` / `ltx-render -o`)
     if need_render:
         for idx, img in enumerate(img_spans):
@@ -409,6 +621,40 @@ def _is_trivial_display_prefix(seg: str) -> bool:
     return plain in ("", "│", "|", ">")
 
 
+def _build_token_regex(replacements: dict[str, _TokenRep]) -> re.Pattern[str]:
+    """Compile a regex matching all tokens (including PUA tokens split across wrapped lines)."""
+    parts: list[str] = []
+    has_pua_fill = False
+    for key, rep in replacements.items():
+        if not rep.is_display and key and _PUA_TOK_BASE <= ord(key[0]) <= _PUA_TOK_END:
+            if len(key) > 1 and _PUA_TOK_FILL in key:
+                parts.append(re.escape(key[0]) + f"{re.escape(_PUA_TOK_FILL)}*")
+                has_pua_fill = True
+                continue
+        parts.append(re.escape(key))
+    if has_pua_fill:
+        parts.append(f"{re.escape(_PUA_TOK_FILL)}+")
+    parts.sort(key=len, reverse=True)
+    return re.compile("|".join(parts))
+
+
+def _lookup_token(matched: str, replacements: dict[str, _TokenRep], pua_heads: dict[str, _TokenRep]) -> _TokenRep | None:
+    rep = replacements.get(matched)
+    if rep is not None:
+        return rep
+    if matched and matched[0] in pua_heads:
+        return pua_heads[matched[0]]
+    return None
+
+
+def _pua_head_map(replacements: dict[str, _TokenRep]) -> dict[str, _TokenRep]:
+    return {
+        k[0]: v
+        for k, v in replacements.items()
+        if not v.is_display and k and _PUA_TOK_BASE <= ord(k[0]) <= _PUA_TOK_END
+    }
+
+
 def _styled_to_rows(
     clean_lines: list[str],
     replacements: dict[str, _TokenRep],
@@ -418,7 +664,8 @@ def _styled_to_rows(
 ) -> list[VisualRow]:
     if not replacements:
         return [InlineRow([ln]) for ln in clean_lines]
-    tok_re = re.compile("|".join(re.escape(k) for k in replacements))
+    tok_re = _build_token_regex(replacements)
+    pua_heads = _pua_head_map(replacements)
     rows: list[VisualRow] = []
     for clean_line in clean_lines:
         stripped_plain = strip_ansi_with_map(clean_line)[0].strip()
@@ -439,7 +686,13 @@ def _styled_to_rows(
         for m in tok_re.finditer(clean_line):
             if m.start() > pos:
                 row.items.append(clean_line[pos : m.start()])
-            rep = replacements[m.group(0)]
+            tok_txt = m.group(0)
+            rep = _lookup_token(tok_txt, replacements, pua_heads)
+            if rep is None:
+                # Orphaned PUA filler chars from a hard-wrapped narrow table cell: preserve column width.
+                row.items.append(" " * len(tok_txt))
+                pos = m.end()
+                continue
             if rep.is_display:
                 if row.items:
                     joined = "".join(x for x in row.items if isinstance(x, str))
@@ -462,6 +715,8 @@ def _styled_to_rows(
                         glyph=rep.glyph, weight=rep.weight, bg_hex=bg_hex, cols=rep.cols,
                         raw_text=rep.raw_text, spec=rep.spec,
                     ))
+                    if len(tok_txt) > rep.cols:
+                        row.items.append(" " * (len(tok_txt) - rep.cols))
                 else:
                     row.items.append(rep.raw_text)
             pos = m.end()
@@ -478,17 +733,29 @@ def _emit_styled_lines(
     tm: TermMetrics,
     indent: int,
     center: bool,
+    wrap_w: int | None = None,
 ) -> str:
     if not replacements:
         return "\n".join(clean_lines) + "\n"
 
-    tok_re = re.compile("|".join(re.escape(k) for k in replacements))
+    tok_re = _build_token_regex(replacements)
+    pua_heads = _pua_head_map(replacements)
+    sent_ids: set[int] = set()
     out_lines: list[str] = []
+    box_w = min(tm.cols, wrap_w) if wrap_w is not None else tm.cols
 
     def _format_display(rep: _TokenRep) -> str:
-        if tm.is_kitty and rep.glyph is not None:
-            pad_cols = max(0, (tm.cols - rep.cols) // 2) if center else indent
-            return f"{' ' * pad_cols}{rep.seq}"
+        if tm.is_kitty and rep.glyph is not None and rep.png is not None:
+            pad_cols = max(0, (box_w - rep.cols) // 2) if center else indent
+            return kitty_image_seq(rep.png, rep.cols, rep.rows, pad_cols=pad_cols, sent_ids=sent_ids)
+        return rep.seq
+
+    def _format_inline(rep: _TokenRep, tok_txt: str, restore_fg: str) -> str:
+        if tm.is_kitty and rep.glyph is not None and rep.png is not None:
+            seq = kitty_image_seq(rep.png, rep.cols, rep.rows, restore_fg=restore_fg, sent_ids=sent_ids)
+            if len(tok_txt) > rep.cols:
+                seq += " " * (len(tok_txt) - rep.cols)
+            return seq
         return rep.seq
 
     for clean_line in clean_lines:
@@ -502,27 +769,47 @@ def _emit_styled_lines(
             out_lines.append(clean_line)
             continue
 
-        has_display = any(replacements[m.group(0)].is_display for m in matches)
+        has_display = any(
+            (rep := _lookup_token(m.group(0), replacements, pua_heads)) is not None and rep.is_display
+            for m in matches
+        )
         if not has_display:
-            out_lines.append(tok_re.sub(lambda m: replacements[m.group(0)].seq, clean_line))
+            buf: list[str] = []
+            pos = 0
+            for m in matches:
+                if m.start() > pos:
+                    buf.append(clean_line[pos : m.start()])
+                tok_txt = m.group(0)
+                rep = _lookup_token(tok_txt, replacements, pua_heads)
+                if rep is None:
+                    buf.append(" " * len(tok_txt))
+                else:
+                    buf.append(_format_inline(rep, tok_txt, active_fg_sgr(clean_line[: m.start()])))
+                pos = m.end()
+            if pos < len(clean_line):
+                buf.append(clean_line[pos:])
+            out_lines.append("".join(buf))
             continue
 
         # Line contains one or more display tokens (e.g. inside a blockquote `│ LTXDP0Z`):
         # split cleanly so multi-row Kitty graphics never collide with text prefixes.
-        buf: list[str] = []
+        buf = []
         pos = 0
         for m in matches:
             if m.start() > pos:
                 buf.append(clean_line[pos : m.start()])
-            rep = replacements[m.group(0)]
-            if rep.is_display:
+            tok_txt = m.group(0)
+            rep = _lookup_token(tok_txt, replacements, pua_heads)
+            if rep is None:
+                buf.append(" " * len(tok_txt))
+            elif rep.is_display:
                 prefix = "".join(buf)
                 buf.clear()
                 if prefix and not _is_trivial_display_prefix(prefix):
                     out_lines.append(prefix)
                 out_lines.append(_format_display(rep))
             else:
-                buf.append(rep.seq)
+                buf.append(_format_inline(rep, tok_txt, active_fg_sgr(clean_line[: m.start()])))
             pos = m.end()
         if pos < len(clean_line):
             buf.append(clean_line[pos:])
@@ -563,12 +850,25 @@ def render_markdown(
 
     need_render = tm.is_kitty or collector is not None
     wrap_w = _resolve_wrap_width(tm, width)
-    math_spans = scan_math(text, include_fenced_math=render_fenced_math)
-    fenced_diagrams = scan_fenced_diagrams(text) if render_fenced_math else []
+    fenced_typst: list[FencedDiagramSpan] = []
+    if renderer.typst_mode:
+        from ltx_cli.typst import scan_fenced_typst, scan_typst_math
+
+        math_spans = scan_typst_math(text)
+        fenced_diagrams: list[FencedDiagramSpan] = []
+        if render_fenced_math:
+            fenced_typst = scan_fenced_typst(text)
+    else:
+        math_spans = scan_math(text, include_fenced_math=render_fenced_math)
+        fenced_diagrams = scan_fenced_diagrams(text) if render_fenced_math else []
+        if render_fenced_math:
+            from ltx_cli.typst import scan_fenced_typst
+
+            fenced_typst = scan_fenced_typst(text)
     math_ranges = [(sp.start, sp.end) for sp in math_spans]
     img_spans = scan_images(text, base_dir=base_dir, exclude_ranges=math_ranges) if (render_images and need_render) else []
 
-    if not math_spans and not img_spans and not fenced_diagrams:
+    if not math_spans and not img_spans and not fenced_diagrams and not fenced_typst:
         styled = _style_markdown_text(text, tm, width, theme=theme, is_light=renderer.is_light)
         clean_lines = _clean_styled_lines(styled)
         if collector is not None:
@@ -591,6 +891,8 @@ def render_markdown(
         wrap_w,
         need_render=need_render,
         diag_errors=diag_errors if report_diagram_errors else None,
+        fenced_typst=fenced_typst,
+        base_dir=base_dir,
     )
 
     if report_diagram_errors and diag_errors:
@@ -610,7 +912,7 @@ def render_markdown(
     if collector is not None:
         collector.extend(_styled_to_rows(clean_lines, replacements, bg_hex, indent, center))
 
-    return _emit_styled_lines(clean_lines, replacements, tm, indent, center)
+    return _emit_styled_lines(clean_lines, replacements, tm, indent, center, wrap_w=wrap_w)
 
 
 def run_markdown(

@@ -336,6 +336,10 @@ def _run_ai_turn(
     if err or session is None:
         print(f"{red}{err}{rst}")
         return
+    if renderer.typst_mode:
+        from ltx_cli.ai import LTX_TYPST_AI_SYSTEM_INSTRUCTIONS
+
+        session.system_instructions = LTX_TYPST_AI_SYSTEM_INSTRUCTIONS
 
     reply = session.ask(question, persistent=True, theme=theme)
     if reply.canceled:
@@ -497,14 +501,19 @@ def run_repl(
                             png, ic, ir = layout_display_glyph(
                                 ig, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=1.0,
                             )
-                            pad = " " * (max(0, (tm.cols - ic) // 2) if center else indent)
-                            sys.stdout.write(f"{pad}{kitty_image_seq(png, ic, ir)}\n")
+                            pad_cols = max(0, (tm.cols - ic) // 2) if center else indent
+                            sys.stdout.write(f"{kitty_image_seq(png, ic, ir, pad_cols=pad_cols)}\n")
                             sys.stdout.flush()
                         if st.auto_copy:
                             _export_last(":card" if st.card else ":copy", st, renderer, theme, bg_hex, force_kitty, dim, red, grn, rst)
                         continue
 
-                spans = scan_math(line)
+                if renderer.typst_mode:
+                    from ltx_cli.typst import scan_typst_math
+
+                    spans = scan_typst_math(line)
+                else:
+                    spans = scan_math(line)
                 img_spans = scan_images(line, exclude_ranges=[(s.start, s.end) for s in spans])
                 if img_spans or (spans and not (len(spans) == 1 and spans[0].start == 0 and spans[0].end == len(line))):
                     scene = DocumentScene()
@@ -529,6 +538,52 @@ def run_repl(
                         print(f"{grn if ok else red}{msg.lower()}{rst}")
                     continue
 
+                if renderer.typst_mode:
+                    from ltx_cli.typst import (
+                        TypstSpec,
+                        render_typst_batch,
+                        strip_outer_typst_delims,
+                        typst_spec_key,
+                    )
+
+                    inner, forced_disp = strip_outer_typst_delims(line)
+                    disp = st.display_mode if forced_disp is None else forced_disp
+                    tspec = TypstSpec(
+                        expr=inner,
+                        display=disp,
+                        dpi=display_dpi if disp else inline_dpi,
+                        fg=renderer.fg,
+                        is_snippet=False,
+                    )
+                    tkey = typst_spec_key(tspec)
+                    tg, te = render_typst_batch([tspec], no_cache=renderer.no_cache, theme=theme)
+                    tlist = tg.get(tkey)
+                    if not tlist:
+                        print(f"{red}{te.get(tkey, 'typst render failed')}{rst}")
+                        continue
+                    glyph = tlist[0]
+                    st.last_spec = None
+                    st.last_scene = DocumentScene(items=[
+                        DisplayRow(glyph=glyph, weight=renderer.weight, bg_hex=bg_hex, indent=indent, center=center, raw_text=inner)
+                    ])
+                    if not tm.is_kitty:
+                        print(inner)
+                    elif disp:
+                        png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=renderer.weight)
+                        pad_cols = max(0, (tm.cols - ic) // 2) if center else indent
+                        sys.stdout.write(f"{kitty_image_seq(png, ic, ir, pad_cols=pad_cols)}\n")
+                        sys.stdout.flush()
+                    else:
+                        png, ic, ir, _ = layout_inline_glyph(
+                            glyph, tm, bg_hex=bg_hex, baseline_ratio=renderer.baseline_ratio, weight=renderer.weight,
+                        )
+                        pad_cols = max(0, (tm.cols - ic) // 2) if center else 0
+                        sys.stdout.write(f"{kitty_image_seq(png, ic, ir, pad_cols=pad_cols)}\n")
+                        sys.stdout.flush()
+                    if st.auto_copy:
+                        _export_last(":card" if st.card else ":copy", st, renderer, theme, bg_hex, force_kitty, dim, red, grn, rst)
+                    continue
+
                 inner, forced_disp, is_env = strip_outer_delims(line)
                 if is_diagram_expr(inner, is_env):
                     d_glyphs, derr = renderer.render_tikz(inner, dpi=display_dpi, bg=bg_hex, card=False)
@@ -549,8 +604,8 @@ def run_repl(
                     else:
                         for gl in d_glyphs:
                             png, ic, ir = layout_display_glyph(gl, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=1.0)
-                            pad = " " * (max(0, (tm.cols - ic) // 2) if center else indent)
-                            sys.stdout.write(f"{pad}{kitty_image_seq(png, ic, ir)}\n")
+                            pad_cols = max(0, (tm.cols - ic) // 2) if center else indent
+                            sys.stdout.write(f"{kitty_image_seq(png, ic, ir, pad_cols=pad_cols)}\n")
                         sys.stdout.flush()
                     if st.auto_copy:
                         _export_last(":card" if st.card else ":copy", st, renderer, theme, bg_hex, force_kitty, dim, red, grn, rst)
@@ -572,14 +627,14 @@ def run_repl(
                     eff_w = 1.0 if is_diagram_expr(inner, is_env) else renderer.weight
                     if disp or is_env:
                         png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=eff_w)
-                        pad = " " * (max(0, (tm.cols - ic) // 2) if center else indent)
-                        sys.stdout.write(f"{pad}{kitty_image_seq(png, ic, ir)}\n")
+                        pad_cols = max(0, (tm.cols - ic) // 2) if center else indent
+                        sys.stdout.write(f"{kitty_image_seq(png, ic, ir, pad_cols=pad_cols)}\n")
                     else:
                         png, ic, ir, _ = layout_inline_glyph(
                             glyph, tm, bg_hex=bg_hex, baseline_ratio=renderer.baseline_ratio, weight=eff_w,
                         )
-                        pad = " " * (max(0, (tm.cols - ic) // 2) if center else indent)
-                        sys.stdout.write(f"{pad}{kitty_image_seq(png, ic, ir)}\n")
+                        pad_cols = max(0, (tm.cols - ic) // 2) if center else 0
+                        sys.stdout.write(f"{kitty_image_seq(png, ic, ir, pad_cols=pad_cols)}\n")
                     sys.stdout.flush()
 
                 if st.auto_copy:

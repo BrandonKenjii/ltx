@@ -12,7 +12,7 @@ local M = {}
 
 ---@class LtxWorker
 ---@field name string
----@field kind "latex"|"tikz"|"shared"
+---@field kind "latex"|"tikz"|"typst"|"shared"
 ---@field proc? vim.SystemObj
 ---@field state "stopped"|"ready"
 ---@field next_id integer
@@ -28,6 +28,7 @@ local ensure_autocmds_cb = nil ---@type fun()?
 local REPO_FALLBACKS = {
   ["ltx-render"] = "tools/ltx-render/bin/ltx-render",
   ["tikz"] = "tools/tikz/bin/tikz",
+  ["ltx"] = "tools/ltx/bin/ltx",
 }
 
 ---@return string?
@@ -58,7 +59,7 @@ end
 
 local cached_repo_root = nil ---@type string|false|nil
 
----@param kind "latex"|"tikz"|"shared"
+---@param kind "latex"|"tikz"|"typst"|"shared"
 ---@return string[]?
 function M.resolve_cmd(kind)
   local cfg = config.get()
@@ -67,6 +68,8 @@ function M.resolve_cmd(kind)
     raw = cfg.cmd
   elseif kind == "tikz" then
     raw = cfg.tikz_cmd
+  elseif kind == "typst" then
+    raw = cfg.typst_cmd
   else
     raw = cfg.render_cmd
   end
@@ -109,6 +112,7 @@ end
 local workers = {
   latex = new_worker("ltx-render", "latex"),
   tikz = new_worker("tikz", "tikz"),
+  typst = new_worker("typst", "typst"),
   shared = new_worker("ltx", "shared"),
 }
 
@@ -340,6 +344,9 @@ local function select_worker(op)
   if op == "tikz" then
     return workers.tikz
   end
+  if op == "typst" then
+    return workers.typst
+  end
   return workers.latex
 end
 
@@ -362,7 +369,7 @@ end
 
 ---@return integer?
 function M.pid()
-  for _, w in ipairs({ workers.latex, workers.tikz, workers.shared }) do
+  for _, w in ipairs({ workers.latex, workers.tikz, workers.typst, workers.shared }) do
     if w.proc and not w.proc:is_closing() then
       return w.proc.pid
     end
@@ -376,6 +383,7 @@ function M.stop()
   end
   stop_worker(workers.latex)
   stop_worker(workers.tikz)
+  stop_worker(workers.typst)
   stop_worker(workers.shared)
 end
 
@@ -409,12 +417,14 @@ function M.status()
   end
   local l = worker_status(workers.latex)
   local t = worker_status(workers.tikz)
+  local y = worker_status(workers.typst)
   return {
-    state = (l.state == "ready" or t.state == "ready") and "ready" or "stopped",
-    pid = l.pid or t.pid,
-    pending = l.pending + t.pending,
+    state = (l.state == "ready" or t.state == "ready" or y.state == "ready") and "ready" or "stopped",
+    pid = l.pid or t.pid or y.pid,
+    pending = l.pending + t.pending + y.pending,
     latex = l,
     tikz = t,
+    typst = y,
   }
 end
 

@@ -6,6 +6,7 @@ vim.g.loaded_ltx = 1
 vim.filetype.add({
   extension = {
     tikz = "tikz",
+    typ = "typst",
   },
 })
 
@@ -53,6 +54,31 @@ end, {
   range = true,
   bang = true,
   desc = "Preview TikZ (arg, selection, span under cursor, or buffer); add ! to pin",
+})
+
+vim.api.nvim_create_user_command("LtxTypst", function(opts)
+  local pin = opts.bang
+  local args = vim.trim(opts.args or "")
+  if args ~= "" then
+    ltx().render_typst(args, { pin = pin })
+  elseif opts.range > 0 then
+    ltx().preview_range("typst", opts.line1, opts.line2, { pin = pin })
+  else
+    local buf = vim.api.nvim_get_current_buf()
+    local pos = vim.api.nvim_win_get_cursor(0)
+    local span = require("ltx.scan").at_cursor(buf, pos[1], pos[2])
+    if span and span.kind == "typst" then
+      ltx().render_typst(span.text, { pin = pin, display = span.display, snippet = span.snippet, title = span.title or "Typst" })
+    else
+      local all = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+      ltx().render_typst(table.concat(all, "\n"), { pin = pin, snippet = true })
+    end
+  end
+end, {
+  nargs = "*",
+  range = true,
+  bang = true,
+  desc = "Preview Typst (arg, selection, span under cursor, or buffer); add ! to pin",
 })
 
 vim.api.nvim_create_user_command("LtxToggle", function()

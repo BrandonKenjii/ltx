@@ -12,10 +12,11 @@ from ltx_cli.render_client import find_tool_bin
 
 
 class _ChildWorker:
-    def __init__(self, name: str, cmd: list[str], on_reply: object) -> None:
+    def __init__(self, name: str, cmd: list[str], on_reply: object, env: dict[str, str] | None = None) -> None:
         self.name = name
         self._cmd = cmd
         self._on_reply = on_reply
+        self._env = env
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._reader: threading.Thread | None = None
@@ -28,6 +29,7 @@ class _ChildWorker:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=sys.stderr,
+            env=self._env,
         )
         self._proc = proc
         self._reader = threading.Thread(target=self._pump_stdout, args=(proc,), name=f"ltx-proxy-{self.name}", daemon=True)
@@ -124,6 +126,13 @@ def run_worker_proxy(
 
     latex_worker = _ChildWorker("ltx-render", [render_bin, *common_flags], write_raw) if render_bin else None
     tikz_worker = _ChildWorker("tikz", [tikz_bin, *common_flags], write_raw) if tikz_bin else None
+    import os
+
+    typst_env = os.environ.copy()
+    pkg_root = str(Path(__file__).resolve().parents[1])
+    typst_env["PYTHONPATH"] = f"{pkg_root}{os.pathsep}{typst_env['PYTHONPATH']}" if typst_env.get("PYTHONPATH") else pkg_root
+    typst_flags = ["--typst", "--worker"] + (["--no-cache"] if no_cache else []) + (["--weight", str(default_weight)] if default_weight is not None else [])
+    typst_worker = _ChildWorker("typst", [sys.executable, "-m", "ltx_cli", *typst_flags], write_raw, env=typst_env)
 
     try:
         for raw_line in sys.stdin.buffer:
@@ -156,6 +165,14 @@ def run_worker_proxy(
                 if err:
                     send_json({"id": req_id, "ok": False, "error": err})
                 continue
+            if op == "typst":
+                if typst_worker is None:
+                    send_json({"id": req_id, "ok": False, "error": "ltx executable not found"})
+                    continue
+                err = typst_worker.forward(raw_line)
+                if err:
+                    send_json({"id": req_id, "ok": False, "error": err})
+                continue
             if op in ("latex", "batch", "slots", "font_info", "rebuild_fmt", "clear_cache"):
                 if latex_worker is None:
                     send_json({"id": req_id, "ok": False, "error": "ltx-render executable not found"})
@@ -173,4 +190,6 @@ def run_worker_proxy(
             latex_worker.close()
         if tikz_worker is not None:
             tikz_worker.close()
+        if typst_worker is not None:
+            typst_worker.close()
     return 0

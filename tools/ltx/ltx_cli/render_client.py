@@ -881,6 +881,7 @@ class RemoteRenderer:
         is_light: bool = False,
         preamble: str = "",
         no_cache: bool = False,
+        typst_mode: bool = False,
     ) -> None:
         self.client = client
         self.fg = fg
@@ -890,6 +891,7 @@ class RemoteRenderer:
         self.is_light = is_light
         self.preamble = preamble.strip()
         self.no_cache = no_cache
+        self.typst_mode = typst_mode
         self.baseline_ratio = optical.baseline_ratio
         self.weight = optical.weight
         self.inline_dpi_factor = optical.inline_dpi_factor
@@ -911,6 +913,20 @@ class RemoteRenderer:
             is_light=self.is_light,
             preamble=combined,
             no_cache=self.no_cache,
+            typst_mode=self.typst_mode,
+        )
+
+    def with_typst(self, enabled: bool = True) -> RemoteRenderer:
+        return RemoteRenderer(
+            self.client,
+            fg=self.fg,
+            optical=self.optical,
+            font_arg=self.font_arg,
+            weight_arg=self.weight_arg,
+            is_light=self.is_light,
+            preamble=self.preamble,
+            no_cache=self.no_cache,
+            typst_mode=enabled,
         )
 
     def render_batch(self, specs: Sequence[RenderSpec]) -> tuple[dict[str, RenderedGlyph], dict[str, str]]:

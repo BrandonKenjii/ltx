@@ -47,4 +47,9 @@ function M.render_tikz(code, opts, cb)
   return tools.render_tikz(code, opts, cb)
 end
 
+function M.render_typst(code, opts, cb)
+  ensure_cleanup_autocmd()
+  return tools.render_typst(code, opts, cb)
+end
+
 return M

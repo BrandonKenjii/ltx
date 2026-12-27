@@ -37,7 +37,7 @@ local function collect_wanted(src_buf, spans, tex_preamble, sz, cfg, win_text_w,
   local wanted = {} ---@type table<string, LtxWantedSpan>
   local wanted_list = {} ---@type LtxWantedSpan[]
   for _, span in ipairs(spans) do
-    if span.kind == "latex" or span.kind == "tikz" then
+    if span.kind == "latex" or span.kind == "tikz" or span.kind == "typst" then
       local src = span.text
       if
         span.kind == "tikz"
@@ -170,6 +170,21 @@ local function request_span(buf, src_buf, st, w, tick, max_rows, sz, cfg)
   if w.span.kind == "tikz" then
     local dpi = cfg.tikz_dpi or display.auto_dpi("tikz", true)
     client.render_tikz(w.src, { card = use_card, dpi = dpi, title = w.span.title or "TikZ" }, on_done)
+  elseif w.span.kind == "typst" then
+    local req_opts = {
+      display = w.span.display,
+      snippet = w.span.snippet == true,
+      card = use_card,
+      title = w.span.title or "Typst",
+      scale = cfg.scale,
+      cell_height = sz.cell_height,
+    }
+    if cfg.typst_dpi then
+      req_opts.dpi = cfg.typst_dpi
+    elseif cfg.optical == false then
+      req_opts.dpi = display.auto_dpi("latex", w.span.display)
+    end
+    client.render_typst(w.src, req_opts, on_done)
   else
     local req_opts = {
       display = w.span.display,
@@ -235,7 +250,7 @@ function M.refresh(buf)
   local cur_row = vim.api.nvim_get_current_buf() == src_buf and vim.fn.line(".") or vis_from
   table.sort(wanted_list, function(a, b)
     if a.span.kind ~= b.span.kind then
-      return a.span.kind == "latex"
+      return (a.span.kind ~= "tikz") and (b.span.kind == "tikz")
     end
     if a.visible ~= b.visible then
       return a.visible

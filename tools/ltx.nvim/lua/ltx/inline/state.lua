@@ -72,7 +72,7 @@ end
 function M.content_key(span, src, sz, cfg)
   return ("%s:%s:%.1fx%.1f:%s:%s:%s:%.2f:%s"):format(
     span.kind,
-    span.display and "d" or "i",
+    span.snippet and "s" or (span.display and "d" or "i"),
     sz.cell_width,
     sz.cell_height,
     tostring(cfg.font or "auto"),

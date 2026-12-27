@@ -1,3 +1,20 @@
+ltx (0.2.0-1) unstable; urgency=medium
+
+  * Add Typst math and snippet support across ltx CLI, filter, markdown,
+    AI mode, REPL, NDJSON worker, and ltx.nvim (`.typ` files, `--typst`,
+    fenced `typst` blocks, and `:LtxTypst`).
+  * Add Ask AI mode (`--ai` / `:ai`) and high-res centered rendering.
+  * Fix inline math scanner currency heuristic so numeric-start math such as
+    `$1 = -1$`, `$2 + 2 = 4$`, `$1, 2$`, and `$1:2$` renders while keeping
+    currency values rejected (in both ltx and ltx.nvim).
+  * Fix multi-row Kitty TikZ/display PNG tearing on terminal resize by using
+    classic direct placement (`a=T`) in normal scrollback while keeping `U=1`
+    placeholders for single-row inline math, overlays, and tmux.
+  * Center markdown display blocks within the wrapped text column width.
+  * Improve markdown table handling and overlay resize redraws.
+
+ -- Brandon <tangbrandonk@gmail.com>  Sun, 27 Dec 2026 12:34:00 -0700
+
 ltx (0.1.0-1) unstable; urgency=medium
 
   * Initial Debian/Ubuntu package release.

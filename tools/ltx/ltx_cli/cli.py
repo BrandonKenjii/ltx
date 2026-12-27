@@ -72,6 +72,7 @@ def build_parser(prog: str) -> argparse.ArgumentParser:
     p.add_argument("-w", "--width", type=int, help="Wrap width for texmd (default: terminal width up to 110)")
     p.add_argument("-p", "--preamble", type=Path, help="Extra LaTeX macro preamble file")
     p.add_argument("--tex", action="store_true", help="Extract macros/body from \\begin{document}..\\end{document}")
+    p.add_argument("--typst", action="store_true", help="Use Typst syntax/compiler instead of LaTeX for math and snippets (auto-enabled for .typ files)")
     p.add_argument("-o", "--out", type=Path, help="Save rendered output to file (.png)")
     p.add_argument("-c", "--copy", action="store_true", help="Copy rendered PNG to clipboard (also renders to terminal; REPL enables auto-copy)")
     p.add_argument("--force", action="store_true", help="Emit Kitty graphics sequences even if stdout is not a TTY")
@@ -170,6 +171,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     eff_light = bool(args.light) or (bg is not None and not is_dark_hex(bg)) or (fg_arg is not None and is_dark_hex(fg))
 
     if args.worker:
+        if args.typst:
+            from ltx_cli.typst import run_typst_worker
+
+            return run_typst_worker(no_cache=args.no_cache, default_weight=args.weight)
+
         from ltx_cli.worker_proxy import run_worker_proxy
 
         return run_worker_proxy(
@@ -222,6 +228,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             weight_arg=args.weight,
             is_light=eff_light,
             no_cache=args.no_cache,
+            typst_mode=args.typst,
         )
 
         tm = get_term_metrics(force_kitty=args.force or args.overlay)
@@ -234,7 +241,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             return run_overlay(
                 renderer, tm, theme, inline_dpi, display_dpi, bg, args.indent, args.center,
-                copy=args.copy, card=args.card,
+                copy=args.copy, card=args.card, scale=scale, explicit_dpi=args.dpi,
             )
 
         if args.ai and not args.repl and (args.inputs or not sys.stdin.isatty()):

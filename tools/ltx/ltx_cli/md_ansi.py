@@ -13,7 +13,7 @@ _FENCE_RE = re.compile(r"^([ \t]{0,3})(`{3,}|~{3,})(.*)$")
 _UL_RE = re.compile(r"^([ \t]*)([-*+])\s+(.*)$")
 _OL_RE = re.compile(r"^([ \t]*)(\d+[.)])\s+(.*)$")
 _BQ_RE = re.compile(r"^[ \t]{0,3}>\s?(.*)$")
-_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)*\s*\|?\s*$")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{1,}:?(?:\s*\|\s*:?-{1,}:?)*\s*\|?\s*$")
 
 _CODE_SPAN_RE = re.compile(r"(`+)([^`\n]+?)\1")
 _LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)\s]+)(?:\s+[\"'][^\"']*[\"'])?\)")

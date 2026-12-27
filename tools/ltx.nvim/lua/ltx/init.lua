@@ -65,7 +65,7 @@ function M.preview_file(path, opts)
   })
 end
 
----@param kind "latex"|"tikz"
+---@param kind "latex"|"tikz"|"typst"
 ---@param source string
 ---@param opts? table
 local function render_and_preview(kind, source, opts)
@@ -77,7 +77,8 @@ local function render_and_preview(kind, source, opts)
   end
 
   local cfg = config.get()
-  local title = opts.title or (kind == "tikz" and "TikZ" or "LaTeX")
+  local default_title = kind == "tikz" and "TikZ" or (kind == "typst" and "Typst" or "LaTeX")
+  local title = opts.title or default_title
   local is_display = opts.display ~= false
   local seq = ui.begin_loading(title)
 
@@ -110,6 +111,18 @@ local function render_and_preview(kind, source, opts)
   if kind == "tikz" then
     local dpi = opts.dpi or cfg.tikz_dpi or display.auto_dpi("tikz", true)
     client.render_tikz(trimmed, vim.tbl_extend("force", opts, { dpi = dpi, title = title }), on_done)
+  elseif kind == "typst" then
+    local req_opts = vim.tbl_extend("force", opts, { display = is_display, title = title })
+    if not opts.dpi and not cfg.typst_dpi then
+      local sz = display.term_size()
+      if cfg.optical ~= false and sz.detected then
+        req_opts.cell_height = sz.cell_height
+        req_opts.scale = cfg.scale
+      else
+        req_opts.dpi = display.auto_dpi("latex", is_display)
+      end
+    end
+    client.render_typst(trimmed, req_opts, on_done)
   else
     local req_opts = vim.tbl_extend("force", opts, { display = is_display, title = title })
     if not opts.dpi and not cfg.dpi then
@@ -141,6 +154,13 @@ end
 
 ---@param source string
 ---@param opts? table
+function M.render_typst(source, opts)
+  opts = opts or {}
+  render_and_preview("typst", source, opts)
+end
+
+---@param source string
+---@param opts? table
 function M.render(source, opts)
   local kind = scan.is_diagram(source) and "tikz" or "latex"
   render_and_preview(kind, source, opts)
@@ -164,11 +184,11 @@ function M.preview_cursor(opts)
   render_and_preview(
     span.kind,
     src,
-    vim.tbl_extend("force", opts, { display = span.display, title = span.title })
+    vim.tbl_extend("force", opts, { display = span.display, snippet = span.snippet, title = span.title })
   )
 end
 
----@param kind? "latex"|"tikz"
+---@param kind? "latex"|"tikz"|"typst"
 ---@param line1? integer
 ---@param line2? integer
 ---@param opts? table
@@ -179,7 +199,14 @@ function M.preview_range(kind, line1, line2, opts)
     vim.notify("ltx.nvim: selection is empty", vim.log.levels.WARN)
     return
   end
-  local chosen = kind or (scan.is_diagram(text) and "tikz" or "latex")
+  local chosen = kind
+  if not chosen then
+    if vim.bo[buf].filetype == "typst" then
+      chosen = "typst"
+    else
+      chosen = scan.is_diagram(text) and "tikz" or "latex"
+    end
+  end
   if chosen == "tikz" then
     text = scan.with_tex_preamble(text, buf)
   end

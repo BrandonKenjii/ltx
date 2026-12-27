@@ -9,6 +9,11 @@ from ltx_cli.constants import ALL_DIAGRAM_ENVS, ENV_BEGIN_RE, MATH_ENVS, MAX_INL
 from ltx_cli.terminal import strip_ansi_with_map
 
 _CURRENCY_RE = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?(?:[\s,.;:!?)}\]]|$)")
+_CURRENCY_NUM_ONLY_RE = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?$")
+_CURRENCY_PREFIX_RE = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?")
+_MATH_AFTER_NUM_RE = re.compile(
+    r"(?:\s*[+\-*/=<>\\^_~|&]|[,:;]\s*(?:\d|\\|\.\.\.|[a-zA-Z](?:\s*[,;:=<>+\-*/^_$]|$)))"
+)
 _BLANK_LINE_RE = re.compile(r"\n[ \t]*\n")
 _MACRO_LINE_RE = re.compile(
     r"^\\(?:newcommand|renewcommand|providecommand|DeclareMathOperator|DeclarePairedDelimiter)\b"
@@ -197,8 +202,7 @@ def _scan_dollar_math(plain: str, i: int) -> tuple[MathSpan | None, int]:
     if dlen != 1 or j >= n or plain[j].isspace():
         return None, j
 
-    if _CURRENCY_RE.match(plain, j):
-        return None, j
+    is_currency_like = bool(_CURRENCY_RE.match(plain, j))
 
     limit = min(n, j + MAX_INLINE_MATH_LEN)
     blank = _BLANK_LINE_RE.search(plain, j, limit)
@@ -219,7 +223,11 @@ def _scan_dollar_math(plain: str, i: int) -> tuple[MathSpan | None, int]:
 
     if found != -1:
         inner = plain[j:found].strip()
-        if inner and not inner.isdigit():
+        if inner and not inner.isdigit() and not _CURRENCY_NUM_ONLY_RE.fullmatch(inner):
+            if is_currency_like:
+                pm = _CURRENCY_PREFIX_RE.match(plain, j)
+                if not pm or not _MATH_AFTER_NUM_RE.match(plain, pm.end()):
+                    return None, j
             return MathSpan(i, found + 1, inner, display=False), found + 1
     return None, j
 

@@ -11,7 +11,7 @@ local M = {}
 ---@field width? integer
 ---@field height? integer
 ---@field dpi? integer
----@field kind "latex"|"tikz"
+---@field kind "latex"|"tikz"|"typst"
 ---@field title string
 
 local inflight = {} ---@type table<string, (fun(err: string?, result: LtxRenderResult?))[]>
@@ -58,9 +58,9 @@ local function apply_common_args(args, opts, cfg, default_dpi)
   end
 end
 
----@param op "latex"|"tikz"
+---@param op "latex"|"tikz"|"typst"
 ---@param arguments table
----@param meta { kind: "latex"|"tikz", title: string, dpi?: integer }
+---@param meta { kind: "latex"|"tikz"|"typst", title: string, dpi?: integer }
 ---@param cb fun(err: string?, result: LtxRenderResult?)
 local function request_render(op, arguments, meta, cb)
   local key = op .. "|" .. cache.canonical_key(arguments)
@@ -163,6 +163,31 @@ function M.render_tikz(code, opts, cb)
     args.format = opts.format
   end
   request_render("tikz", args, { kind = "tikz", title = title, dpi = args.dpi or 220 }, cb)
+end
+
+---@param code string
+---@param opts? table
+---@param cb fun(err: string?, result: LtxRenderResult?)
+function M.render_typst(code, opts, cb)
+  opts = opts or {}
+  local cfg = config.get()
+  local title = opts.title or "Typst"
+  local args = { code = code }
+  if opts.display ~= nil then
+    args.display = opts.display
+  end
+  if opts.snippet ~= nil then
+    args.snippet = opts.snippet
+  end
+  apply_common_args(args, opts, cfg, cfg.typst_dpi)
+  local scale = opts.scale ~= nil and opts.scale or cfg.scale
+  if scale ~= nil and scale ~= 1.0 then
+    args.scale = scale
+  end
+  if opts.cell_height ~= nil then
+    args.cell_height = opts.cell_height
+  end
+  request_render("typst", args, { kind = "typst", title = title, dpi = args.dpi }, cb)
 end
 
 return M

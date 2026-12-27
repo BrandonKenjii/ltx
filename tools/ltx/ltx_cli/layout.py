@@ -79,6 +79,8 @@ def layout_inline_glyph(
     *,
     baseline_ratio: float | None = None,
     weight: float = 1.0,
+    allow_promote: bool = True,
+    max_cols: int | None = None,
 ) -> tuple[bytes, int, int, bool]:
     """Return (png_bytes, cols, rows, promoted_to_display) padded to exact cell multiples."""
     img_mod, _ = get_pil()
@@ -90,14 +92,19 @@ def layout_inline_glyph(
     pad_x = 2
     height = glyph.height
 
-    if im.height > ch * MAX_INLINE_HEIGHT_RATIO or im.width + pad_x * 2 > max_w:
+    if allow_promote and (im.height > ch * MAX_INLINE_HEIGHT_RATIO or im.width + pad_x * 2 > max_w):
         png, cols, rows = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=2, weight=weight)
         return png, cols, rows, True
 
     im = apply_stroke_weight(im, weight)
     avail_h = max(8, ch - 2)
+    cap_w = max(cw - pad_x * 2, max_cols * cw - pad_x * 2) if max_cols is not None else max_w - pad_x * 2
+    ratio = 1.0
     if im.height > avail_h:
-        ratio = avail_h / im.height
+        ratio = min(ratio, avail_h / im.height)
+    if im.width > cap_w:
+        ratio = min(ratio, cap_w / im.width)
+    if ratio < 1.0:
         im = im.resize(
             (max(1, round(im.width * ratio)), max(1, round(im.height * ratio))),
             img_mod.Resampling.LANCZOS,
@@ -105,6 +112,8 @@ def layout_inline_glyph(
         height = round(height * ratio)
 
     cols = max(1, math.ceil((im.width + pad_x * 2) / cw))
+    if max_cols is not None:
+        cols = min(cols, max(1, max_cols))
     canvas_w, canvas_h = cols * cw, ch
     canvas = img_mod.new("RGBA", (canvas_w, canvas_h), _bg_rgba(bg_hex))
     br = BASELINE_RATIO if baseline_ratio is None else baseline_ratio
@@ -123,19 +132,30 @@ def measure_glyph_cells(
     center: bool = True,
     pad: tuple[int, int] = (6, 6),
     reserve_rows: int = 3,
+    allow_promote: bool = True,
+    max_cols: int | None = None,
 ) -> tuple[int, int, bool]:
     """Compute (cols, rows, promoted_to_display) without encoding a PNG."""
     cw, ch = tm.cw, tm.ch
     if not display:
         max_w = max(cw * 2, (tm.cols - 2) * cw)
-        if glyph.h > ch * MAX_INLINE_HEIGHT_RATIO or glyph.w + 4 > max_w:
+        if allow_promote and (glyph.h > ch * MAX_INLINE_HEIGHT_RATIO or glyph.w + 4 > max_w):
             c, r, _ = measure_glyph_cells(
                 glyph, tm, display=True, indent=indent, center=center, pad=pad, reserve_rows=reserve_rows,
             )
             return c, r, True
         avail_h = max(8, ch - 2)
-        w = max(1, round(glyph.w * (avail_h / glyph.h))) if glyph.h > avail_h else glyph.w
-        return max(1, (w + 4 + cw - 1) // cw), 1, False
+        cap_w = max(cw - 4, max_cols * cw - 4) if max_cols is not None else max_w - 4
+        ratio = 1.0
+        if glyph.h > avail_h:
+            ratio = min(ratio, avail_h / max(1, glyph.h))
+        if glyph.w > cap_w:
+            ratio = min(ratio, cap_w / max(1, glyph.w))
+        w = max(1, round(glyph.w * ratio)) if ratio < 1.0 else glyph.w
+        cols = max(1, (w + 4 + cw - 1) // cw)
+        if max_cols is not None:
+            cols = min(cols, max(1, max_cols))
+        return cols, 1, False
 
     pad_x, pad_y = pad
     eff_indent = 0 if center else indent

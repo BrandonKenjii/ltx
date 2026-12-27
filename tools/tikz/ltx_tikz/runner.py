@@ -58,8 +58,8 @@ def emit_tikz_glyph(
     png, ic, ir = layout_display_glyph(
         glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, pad=pad, reserve_rows=reserve_rows, weight=weight
     )
-    lead = " " * (max(0, (tm.cols - ic) // 2) if center else indent)
-    sys.stdout.write(f"{lead}{kitty_image_seq(png, ic, ir)}\n")
+    pad_cols = max(0, (tm.cols - ic) // 2) if center else indent
+    sys.stdout.write(f"{kitty_image_seq(png, ic, ir, pad_cols=pad_cols)}\n")
     sys.stdout.flush()
 
 
