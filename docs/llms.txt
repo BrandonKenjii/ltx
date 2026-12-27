@@ -1,0 +1,35 @@
+# ltx
+
+> Theme-synced inline LaTeX, Typst, and TikZ renderer for Kitty terminals and Neovim, with optical font/baseline matching, an interactive REPL, Markdown viewing, Ask AI mode, PNG/SVG/PDF export, and GPG-signed APT and Pacman package repositories.
+
+`ltx` (v0.2.0, MIT license) solves the problem of rendering crisp, theme-matched mathematical equations and technical diagrams directly inside the terminal and Neovim using the Kitty graphics protocol. It supports LaTeX (via fast precompiled `latex` + `dvipng`, or `pdflatex` + Ghostscript for rich packages/TikZ), Typst (via `typst compile` for math and fenced snippets), and TikZ/PGFPlots/CircuiTikZ/Forest/tikz-cd diagrams.
+
+## Core Facts
+
+- Latest version: `0.2.0`
+- License: MIT
+- Repository: https://github.com/BrandonKenjii/ltx
+- Website: https://brandonkenjii.github.io/ltx/
+- Releases: https://github.com/BrandonKenjii/ltx/releases
+- Platforms: Linux (Arch Linux `pacman`/AUR, Debian/Ubuntu `apt`, or source via `make install` / `install.sh` / `pipx`)
+- Terminal protocol: Kitty graphics protocol (Kitty, Ghostty, and compatible terminals; PNG export works everywhere)
+- Editor plugin: `ltx.nvim` (zero-dependency Neovim 0.10+ plugin with floating preview, inline rendering, and side-by-side split view)
+
+## Documentation & Machine-Readable Files
+
+- [Full plain-Markdown documentation](https://brandonkenjii.github.io/ltx/llms-full.txt): Complete reference covering architecture, all tools, Typst, LaTeX, TikZ, Ask AI mode, Neovim plugin, CLI flags, security model, installation, and FAQ.
+- [HTML Documentation & Package Portal](https://brandonkenjii.github.io/ltx/): Human-readable landing page with screenshots, copyable install commands, JSON-LD structured data, and FAQ.
+- [GitHub Repository](https://github.com/BrandonKenjii/ltx): Source code, issue tracker, and release artifacts.
+
+## Included Tools
+
+- `ltx-render`: Standalone, terminal-agnostic LaTeX-to-PNG converter (CLI, `--batch`, and persistent NDJSON `--worker`).
+- `ltx`, `texcat`, `texmd`: Kitty terminal direct renderer, interactive REPL, Ask AI mode (`--ai` / `:ai`), overlay viewer (`--overlay`), stream/file filter (`texcat` / `-f`), `glow` Markdown viewer (`texmd` / `-m`), and Typst mode (`--typst` / `.typ`).
+- `tikz`: Dedicated TikZ/PGFPlots/CircuiTikZ/Forest/tikz-cd renderer with live `--watch`, multiline REPL, PNG/SVG/PDF export, dark-theme color adaptation, and `--worker`.
+- `ltx.nvim`: Zero-dependency Neovim 0.10+ plugin supporting LaTeX, TikZ, and Typst (`.typ` files, fenced ```` ```typst ```` blocks, `:LtxTypst`, `:Ltx`, `:LtxTikz`, `:LtxToggle`, `:LtxSplit`).
+
+## Quick Install
+
+- Arch Linux (`pacman`): GPG-signed repo at `https://brandonkenjii.github.io/ltx/pacman/any` (key: `https://brandonkenjii.github.io/ltx/pacman/ltx.asc`, fingerprint `869E7F93DA57F67B71985A226B0E2B748CE2228F`).
+- Debian / Ubuntu (`apt`): GPG-signed repo at `https://brandonkenjii.github.io/ltx/apt` (key: `https://brandonkenjii.github.io/ltx/apt/ltx.gpg`).
+- From source: `sudo make install` or `./install.sh` (symlinks into `~/.local/bin`).

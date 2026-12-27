@@ -1,0 +1,801 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ltx — Inline LaTeX, Typst &amp; TikZ Renderer for Kitty Terminal and Neovim</title>
+  <meta name="description" content="ltx (v0.2.0, MIT) renders theme-synced LaTeX, Typst, and TikZ math and diagrams inline in Kitty terminals and Neovim with optical font/baseline matching, Markdown viewing, Ask AI mode, PNG/SVG/PDF export, and GPG-signed APT and Pacman repositories.">
+  <meta name="keywords" content="ltx, LaTeX terminal renderer, Typst terminal renderer, TikZ terminal renderer, Kitty graphics protocol, Neovim LaTeX preview, Neovim Typst preview, ltx.nvim, texcat, texmd, ltx-render, inline math terminal, PGFPlots, CircuiTikZ, Ghostty math">
+  <meta name="author" content="Brandon">
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
+  <link rel="canonical" href="https://brandonkenjii.github.io/ltx/">
+  <link rel="alternate" type="text/plain" title="llms.txt" href="https://brandonkenjii.github.io/ltx/llms.txt">
+  <link rel="alternate" type="text/plain" title="llms-full.txt" href="https://brandonkenjii.github.io/ltx/llms-full.txt">
+  <link rel="sitemap" type="application/xml" href="https://brandonkenjii.github.io/ltx/sitemap.xml">
+
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="ltx — Inline LaTeX, Typst &amp; TikZ Renderer for Kitty &amp; Neovim">
+  <meta property="og:description" content="Render crisp, theme-synced LaTeX, Typst, and TikZ equations and diagrams directly inside Kitty terminals and Neovim. Includes REPL, Markdown viewer, Ask AI mode, and signed APT/Pacman repos.">
+  <meta property="og:url" content="https://brandonkenjii.github.io/ltx/">
+  <meta property="og:image" content="https://brandonkenjii.github.io/ltx/assets/direct.png">
+  <meta property="og:image:alt" content="ltx rendering a Gaussian integral, baseline-aligned inline math, and a tikz-cd commutative diagram in Kitty">
+  <meta property="og:site_name" content="ltx">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="ltx — Inline LaTeX, Typst &amp; TikZ for Kitty &amp; Neovim">
+  <meta name="twitter:description" content="Theme-synced LaTeX, Typst, and TikZ rendering in Kitty and Neovim with optical baseline matching, Ask AI mode, and signed Linux packages.">
+  <meta name="twitter:image" content="https://brandonkenjii.github.io/ltx/assets/direct.png">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "@id": "https://brandonkenjii.github.io/ltx/#software",
+        "name": "ltx",
+        "alternateName": ["ltx-render", "texcat", "texmd", "ltx.nvim"],
+        "version": "0.2.0",
+        "softwareVersion": "0.2.0",
+        "applicationCategory": "DeveloperApplication",
+        "applicationSubCategory": "Terminal Graphics & Typesetting",
+        "operatingSystem": "Linux",
+        "license": "https://opensource.org/licenses/MIT",
+        "url": "https://brandonkenjii.github.io/ltx/",
+        "downloadUrl": "https://github.com/BrandonKenjii/ltx/releases/tag/v0.2.0",
+        "installUrl": "https://brandonkenjii.github.io/ltx/#install",
+        "screenshot": "https://brandonkenjii.github.io/ltx/assets/direct.png",
+        "description": "A modular suite of theme-synced inline LaTeX, Typst, and TikZ rendering tools for the Kitty graphics protocol and Neovim 0.10+, featuring optical font and baseline matching, an interactive REPL, Markdown viewing, Ask AI mode, PNG/SVG/PDF export, and GPG-signed APT and Pacman repositories.",
+        "featureList": [
+          "Fast batched LaTeX rendering via precompiled .fmt format files and dvipng",
+          "Native Typst math and fenced snippet rendering via typst compile",
+          "Optical terminal font detection, math font selection, stroke-weight compensation, and sub-cell baseline alignment",
+          "Dedicated TikZ, tikz-cd, PGFPlots, CircuiTikZ, and Forest renderer with dark-theme adaptation and live watch mode",
+          "Ask AI mode integrating agy, claude, gemini, codex, opencode, or custom CLI agents",
+          "Resize-safe Kitty rendering (classic direct placement for multi-row diagrams, Unicode placeholders for inline math and overlays)",
+          "Numeric-start inline math scanning ($1 = -1$) without false currency matches ($5, $1,000)",
+          "Zero-dependency Neovim 0.10+ plugin (ltx.nvim) for LaTeX, TikZ, and Typst",
+          "Sandboxed TeX (-no-shell-escape, openin_any=p) and Ghostscript (-dSAFER) execution"
+        ],
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "author": {
+          "@type": "Person",
+          "name": "Brandon",
+          "url": "https://github.com/BrandonKenjii"
+        }
+      },
+      {
+        "@type": "SoftwareSourceCode",
+        "@id": "https://brandonkenjii.github.io/ltx/#source",
+        "name": "ltx source repository",
+        "codeRepository": "https://github.com/BrandonKenjii/ltx",
+        "programmingLanguage": ["Python", "Lua", "TeX", "Typst"],
+        "license": "https://opensource.org/licenses/MIT",
+        "version": "0.2.0"
+      },
+      {
+        "@type": "HowTo",
+        "@id": "https://brandonkenjii.github.io/ltx/#install-howto",
+        "name": "How to install ltx on Linux",
+        "description": "Install ltx on Arch Linux (pacman), Debian/Ubuntu (apt), or from source.",
+        "step": [
+          {
+            "@type": "HowToStep",
+            "name": "Arch Linux (pacman)",
+            "text": "Import and locally sign https://brandonkenjii.github.io/ltx/pacman/ltx.asc (key 869E7F93DA57F67B71985A226B0E2B748CE2228F), add the [ltx] server https://brandonkenjii.github.io/ltx/pacman/any to /etc/pacman.conf, then run sudo pacman -Sy ltx."
+          },
+          {
+            "@type": "HowToStep",
+            "name": "Debian or Ubuntu (apt)",
+            "text": "Download https://brandonkenjii.github.io/ltx/apt/ltx.gpg to /etc/apt/keyrings/ltx.gpg, add deb [signed-by=/etc/apt/keyrings/ltx.gpg] https://brandonkenjii.github.io/ltx/apt stable main to /etc/apt/sources.list.d/ltx.list, then run sudo apt update && sudo apt install ltx."
+          },
+          {
+            "@type": "HowToStep",
+            "name": "From source",
+            "text": "Clone https://github.com/BrandonKenjii/ltx and run sudo make install or ./install.sh to install ltx-render, ltx, texcat, texmd, tikz, and ltx.nvim."
+          }
+        ]
+      },
+      {
+        "@type": "FAQPage",
+        "@id": "https://brandonkenjii.github.io/ltx/#faq",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "How do I render LaTeX equations inline in Kitty terminal?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Install ltx via pacman, apt, make install, or ./install.sh, then run ltx 'E = mc^2', texcat notes.md, texmd notes.md, or ltx for an interactive REPL. ltx detects your terminal font and cell height automatically to render baseline-aligned, theme-colored PNGs using the Kitty graphics protocol."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does ltx support Typst as well as LaTeX?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. Starting in v0.2.0, ltx supports Typst via the --typst flag (ltx --typst 'expr', ltx --typst -m notes.md, ltx --typst --ai '...'), auto-detects .typ files in ltx -f and texcat (skipping // and /* */ comments), renders fenced typst blocks in AI mode, and ships ltx --typst --worker for inline Typst previews and :LtxTypst in ltx.nvim."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How does ltx handle TikZ diagrams when resizing the terminal?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "In normal scrollback output (ltx, texmd, texcat, tikz, ltx --ai), multi-row display equations and TikZ diagrams use classic Kitty direct placement (a=T) so narrowing the terminal does not wrap or tear individual rows apart with blank gaps. Single-row inline equations, --overlay (which redraws on SIGWINCH), and tmux use Kitty Unicode placeholders (U=1). Markdown display blocks center relative to the wrapped text column width."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does ltx render inline math starting with numbers like $1 = -1$ without breaking currency like $5?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. Both the CLI scanners (scanner.py, typst.py) and ltx.nvim (spans.lua) check whether a leading number inside $...$ is followed by math syntax such as operators, relations, backslash commands, or numeric/symbol lists ($1, 2$, $1:2$), so $1 = -1$ and $2 + 2 = 4$ render while $5, $5 and $10, $5 and the $x$, and $1,000$ remain literal text."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Does ltx work in Neovim?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. ltx includes ltx.nvim, a zero-dependency Neovim 0.10+ plugin supporting floating previews, inline buffer rendering, and live side-by-side split views for LaTeX, TikZ, and Typst via persistent ltx-render, tikz, and ltx --typst NDJSON workers."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How does Ask AI mode work in ltx?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Run ltx --ai (or toggle :ai in the REPL) to send questions to agy, claude, gemini, codex, opencode, or any custom CLI agent (--ai-cmd or LTX_AI_CMD) with multi-turn session continuity. Responses render Markdown (via glow or built-in ANSI fallback), LaTeX or Typst math, TikZ diagrams, and fenced typst blocks inline in the chat."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Is ltx safe to run on untrusted LaTeX?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "ltx-render runs TeX with -no-shell-escape, openin_any=p, and openout_any=p, runs Ghostscript with -dSAFER, and blocks dangerous primitives such as \\write18, \\input, \\include, \\catcode, and LuaTeX escapes."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "What terminals and platforms are supported?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "ltx runs on Linux (Arch Linux via signed pacman repo/AUR, Debian/Ubuntu via signed apt repo, or source) and displays inline graphics in Kitty, Ghostty, and other Kitty graphics protocol terminals. PNG/SVG/PDF export (-o/-c) works in any terminal."
+            }
+          }
+        ]
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          {
+            "@type": "ListItem",
+            "position": 1,
+            "name": "ltx",
+            "item": "https://brandonkenjii.github.io/ltx/"
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg: #1a1e1c;
+      --surface: #212724;
+      --surface-2: #272f2b;
+      --fg: #e3dcc8;
+      --muted: #9aa89f;
+      --accent: #8ec07c;
+      --accent-soft: rgba(142, 192, 124, 0.14);
+      --border: #384a3e;
+      --code-bg: #131715;
+      --radius: 12px;
+      --max: 1080px;
+      color-scheme: dark;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f6f7f4;
+        --surface: #ffffff;
+        --surface-2: #edf1ec;
+        --fg: #1d2420;
+        --muted: #526158;
+        --accent: #2f6f3e;
+        --accent-soft: rgba(47, 111, 62, 0.1);
+        --border: #cfd8d1;
+        --code-bg: #f0f3ef;
+        color-scheme: light;
+      }
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.62;
+      -webkit-font-smoothing: antialiased;
+    }
+    code, pre, kbd {
+      font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.9em;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .skip {
+      position: absolute; left: -9999px;
+    }
+    .skip:focus {
+      left: 1rem; top: 1rem; z-index: 100;
+      background: var(--surface); color: var(--fg);
+      padding: 0.5rem 0.75rem; border: 1px solid var(--accent); border-radius: 6px;
+    }
+    .wrap { max-width: var(--max); margin: 0 auto; padding: 0 1.25rem; }
+
+    /* Top Nav */
+    header.site-header {
+      position: sticky; top: 0; z-index: 20;
+      background: color-mix(in srgb, var(--bg) 88%, transparent);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-row {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 1rem; padding: 0.85rem 0; flex-wrap: wrap;
+    }
+    .brand {
+      display: inline-flex; align-items: center; gap: 0.55rem;
+      font-weight: 700; font-size: 1.15rem; color: var(--fg);
+    }
+    .brand:hover { text-decoration: none; }
+    .badge {
+      font-size: 0.75rem; font-weight: 600;
+      color: var(--accent); background: var(--accent-soft);
+      border: 1px solid var(--border); border-radius: 999px;
+      padding: 0.12rem 0.55rem;
+    }
+    nav ul {
+      list-style: none; display: flex; gap: 1.1rem; margin: 0; padding: 0;
+      flex-wrap: wrap; font-size: 0.92rem;
+    }
+    nav a { color: var(--muted); }
+    nav a:hover { color: var(--fg); text-decoration: none; }
+
+    /* Hero */
+    .hero { padding: 3.4rem 0 2.4rem; }
+    .hero h1 {
+      font-size: clamp(2rem, 4.4vw, 3.1rem);
+      line-height: 1.12; letter-spacing: -0.02em;
+      margin: 0.6rem 0 1rem; max-width: 22ch;
+    }
+    .lead {
+      font-size: clamp(1.03rem, 1.8vw, 1.18rem);
+      color: var(--muted); max-width: 68ch; margin: 0 0 1.4rem;
+    }
+    .answer-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      border-radius: var(--radius);
+      padding: 1rem 1.2rem;
+      margin: 1.4rem 0 1.7rem;
+      max-width: 74ch;
+    }
+    .answer-box strong.kicker {
+      display: block; font-size: 0.78rem; text-transform: uppercase;
+      letter-spacing: 0.08em; color: var(--accent); margin-bottom: 0.25rem;
+    }
+    .cta-row { display: flex; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 1.8rem; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 0.4rem;
+      padding: 0.65rem 1.1rem; border-radius: 8px; font-weight: 600;
+      font-size: 0.95rem; border: 1px solid var(--border);
+      background: var(--surface); color: var(--fg);
+    }
+    .btn:hover { text-decoration: none; border-color: var(--accent); }
+    .btn.primary { background: var(--accent); color: #121713; border-color: var(--accent); }
+    .facts {
+      display: flex; flex-wrap: wrap; gap: 0.6rem 1.4rem;
+      font-size: 0.88rem; color: var(--muted); margin: 0 0 2rem;
+    }
+    .facts span strong { color: var(--fg); }
+
+    /* Sections */
+    section { padding: 2.3rem 0; border-top: 1px solid var(--border); }
+    section h2 {
+      font-size: clamp(1.4rem, 2.5vw, 1.9rem);
+      letter-spacing: -0.015em; margin: 0 0 0.7rem;
+    }
+    section h3 { font-size: 1.12rem; margin: 1.4rem 0 0.45rem; }
+    .sub { color: var(--muted); max-width: 68ch; margin: 0 0 1.2rem; }
+
+    /* Cards & Grids */
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+      gap: 1rem;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 1.1rem;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.1rem 1.2rem;
+    }
+    .card h3 { margin-top: 0; font-size: 1.05rem; color: var(--accent); }
+    .card p { margin: 0.35rem 0 0; font-size: 0.94rem; color: var(--muted); }
+
+    /* Code blocks */
+    .code-wrap { position: relative; margin: 0.7rem 0 1rem; }
+    pre {
+      margin: 0; padding: 0.95rem 1.05rem;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow-x: auto;
+      line-height: 1.5;
+    }
+    .copy-btn {
+      position: absolute; top: 0.5rem; right: 0.5rem;
+      font: inherit; font-size: 0.74rem; font-weight: 600;
+      padding: 0.25rem 0.55rem; border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface); color: var(--muted);
+      cursor: pointer;
+    }
+    .copy-btn:hover { color: var(--fg); border-color: var(--accent); }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; margin: 0.8rem 0 1rem; }
+    table {
+      width: 100%; border-collapse: collapse;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px; overflow: hidden;
+      font-size: 0.92rem;
+    }
+    th, td {
+      text-align: left; padding: 0.65rem 0.85rem;
+      border-bottom: 1px solid var(--border); vertical-align: top;
+    }
+    tr:last-child td { border-bottom: none; }
+    th { background: var(--surface-2); font-weight: 600; color: var(--fg); }
+    td code { white-space: nowrap; }
+
+    /* Figures */
+    figure {
+      margin: 0; background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius); overflow: hidden;
+    }
+    figure img { display: block; width: 100%; height: auto; }
+    figcaption {
+      padding: 0.7rem 0.95rem; font-size: 0.86rem; color: var(--muted);
+      border-top: 1px solid var(--border);
+    }
+
+    /* FAQ */
+    details {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0.85rem 1.05rem;
+      margin-bottom: 0.65rem;
+    }
+    summary {
+      cursor: pointer; font-weight: 600; list-style: none;
+      display: flex; justify-content: space-between; align-items: center; gap: 1rem;
+    }
+    summary::after { content: "+"; color: var(--accent); font-size: 1.2rem; line-height: 1; }
+    details[open] summary::after { content: "−"; }
+    details p { margin: 0.65rem 0 0; color: var(--muted); font-size: 0.95rem; }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 2rem 0 3rem; font-size: 0.88rem; color: var(--muted);
+    }
+    .footer-links { display: flex; flex-wrap: wrap; gap: 0.8rem 1.4rem; margin-top: 0.6rem; }
+    .inline-code { background: var(--code-bg); padding: 0.1rem 0.35rem; border-radius: 5px; border: 1px solid var(--border); }
+  </style>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap nav-row">
+      <a class="brand" href="#top">
+        <span>ltx</span>
+        <span class="badge">v0.2.0</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul>
+          <li><a href="#tools">Tools</a></li>
+          <li><a href="#typst">Typst</a></li>
+          <li><a href="#install">Install</a></li>
+          <li><a href="#usage">Usage</a></li>
+          <li><a href="#neovim">Neovim</a></li>
+          <li><a href="#faq">FAQ</a></li>
+          <li><a href="llms.txt">llms.txt</a></li>
+          <li><a href="https://github.com/BrandonKenjii/ltx">GitHub</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <section id="top" class="hero" style="border-top:none">
+      <div class="wrap">
+        <span class="badge">MIT License · Linux · Kitty Graphics Protocol · Neovim 0.10+</span>
+        <h1>Theme-synced LaTeX, Typst &amp; TikZ right inside your terminal.</h1>
+        <p class="lead">
+          <code>ltx</code> is a modular suite of fast, optical-font-matched rendering tools that display LaTeX equations, Typst math and snippets, and TikZ diagrams inline in Kitty-compatible terminals and Neovim—with interactive REPL, Markdown viewing, Ask AI mode, and signed Linux packages.
+        </p>
+
+        <div class="answer-box" role="note" aria-label="Quick answer">
+          <strong class="kicker">Quick Summary</strong>
+          <strong>What is ltx?</strong> <code>ltx</code> is an open-source (MIT) CLI toolkit and Neovim plugin (<code class="inline-code">ltx.nvim</code>) that renders LaTeX, Typst (<code class="inline-code">--typst</code> / <code class="inline-code">.typ</code>), and TikZ/PGFPlots/CircuiTikZ/Forest diagrams as crisp, transparent, theme-colored PNGs aligned to your terminal font's measured baseline. It ships via GPG-signed Arch Linux (<code class="inline-code">pacman</code>) and Debian/Ubuntu (<code class="inline-code">apt</code>) repositories hosted directly on this site.
+        </div>
+
+        <div class="cta-row">
+          <a class="btn primary" href="#install">Install ltx</a>
+          <a class="btn" href="https://github.com/BrandonKenjii/ltx/releases/tag/v0.2.0">Download v0.2.0</a>
+          <a class="btn" href="llms-full.txt">Read llms-full.txt</a>
+          <a class="btn" href="https://github.com/BrandonKenjii/ltx">View Source</a>
+        </div>
+
+        <div class="facts">
+          <span><strong>Latest:</strong> v0.2.0 (Dec 2026)</span>
+          <span><strong>Engines:</strong> LaTeX · Typst · TikZ</span>
+          <span><strong>Packages:</strong> APT · Pacman · AUR · Source</span>
+          <span><strong>Security:</strong> <code>-no-shell-escape</code> · <code>-dSAFER</code></span>
+        </div>
+
+        <figure>
+          <img src="assets/direct.png" alt="ltx rendering a Gaussian integral, baseline-aligned inline math, and a tikz-cd commutative diagram in Kitty terminal" width="1200" height="600" fetchpriority="high">
+          <figcaption><code>ltx</code> rendering a display Gaussian integral, baseline-aligned inline math, and a <code>tikz-cd</code> commutative diagram in Kitty with automatic theme colors.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section id="tools">
+      <div class="wrap">
+        <h2>Suite Architecture</h2>
+        <p class="sub">Four focused tools live under <code>tools/</code> with zero cross-tool Python imports. Rendering backends speak CLI and persistent NDJSON stdio (<code>--worker</code>).</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Tool</th>
+                <th>Directory</th>
+                <th>Primary Role</th>
+                <th>Key Capabilities</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>ltx-render</code></td>
+                <td><code>tools/ltx-render/</code></td>
+                <td>Standalone LaTeX → PNG</td>
+                <td>Precompiled <code>.fmt</code> + <code>dvipng</code> fast path, <code>pdflatex</code> + Ghostscript rich path, <code>--batch</code>, <code>--json</code>, <code>--worker</code></td>
+              </tr>
+              <tr>
+                <td><code>ltx</code>, <code>texcat</code>, <code>texmd</code></td>
+                <td><code>tools/ltx/</code></td>
+                <td>Terminal UI &amp; Typst engine</td>
+                <td>Direct renderer, REPL, <code>--typst</code> / <code>.typ</code>, <code>--ai</code> Ask AI mode, <code>--overlay</code>, file/stream filter, <code>glow</code> Markdown viewer</td>
+              </tr>
+              <tr>
+                <td><code>tikz</code></td>
+                <td><code>tools/tikz/</code></td>
+                <td>Dedicated TikZ renderer</td>
+                <td><code>tikzpicture</code>, <code>tikzcd</code>, <code>pgfplots</code>, <code>circuitikz</code>, <code>forest</code>, <code>--watch</code>, dark-theme adaptation, PNG/SVG/PDF export</td>
+              </tr>
+              <tr>
+                <td><code>ltx.nvim</code></td>
+                <td><code>tools/ltx.nvim/</code></td>
+                <td>Neovim 0.10+ plugin</td>
+                <td>Zero external Lua deps; floating previews, inline buffer rendering, and live side-by-side split for LaTeX, TikZ, and Typst</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="features">
+      <div class="wrap">
+        <h2>Key Capabilities</h2>
+        <div class="grid">
+          <article class="card">
+            <h3>Optical Font &amp; Baseline Matching</h3>
+            <p>Reads Kitty/Ghostty font config or <code>fc-match</code> to measure x-height, cap-height, baseline ratio, and stroke weight. Picks the closest installed math font preset and aligns inline math to your exact text baseline.</p>
+          </article>
+          <article class="card">
+            <h3>Native Typst Support</h3>
+            <p>Compiles Typst inline (<code>$x$</code>) and display (<code>$ x $</code>) math, <code>.typ</code> files, and fenced <code>```typst</code> blocks via <code>typst compile --ppi</code> with theme bindings (<code>ltxfg</code>, <code>ltxaccent</code>, etc.) and disk caching.</p>
+          </article>
+          <article class="card">
+            <h3>Resize-Safe Kitty Graphics</h3>
+            <p>Uses classic direct placement (<code>a=T</code>) for multi-row display equations and TikZ diagrams in normal scrollback so narrowing your window never tears rows apart, while keeping <code>U=1</code> placeholders for single-row inline math, overlays, and <code>tmux</code>.</p>
+          </article>
+          <article class="card">
+            <h3>Smart Math vs. Currency Scanning</h3>
+            <p>Correctly renders numeric-start inline math like <code>$1 = -1$</code>, <code>$2 + 2 = 4$</code>, <code>$1, 2$</code>, and <code>$1:2$</code> while keeping currency values like <code>$5</code>, <code>$5 and $10</code>, and <code>$1,000$</code> literal—in both <code>ltx</code> and <code>ltx.nvim</code>.</p>
+          </article>
+          <article class="card">
+            <h3>Ask AI Mode (<code>--ai</code> / <code>:ai</code>)</h3>
+            <p>Forwards prompts to <code>agy</code>, <code>claude</code>, <code>gemini</code>, <code>codex</code>, <code>opencode</code>, or any custom CLI agent with session continuity—rendering Markdown, LaTeX or Typst math, TikZ diagrams, and Typst snippets inline.</p>
+          </article>
+          <article class="card">
+            <h3>Safe by Default</h3>
+            <p>Runs TeX with <code>-no-shell-escape</code>, <code>openin_any=p</code>, and <code>openout_any=p</code>; Ghostscript with <code>-dSAFER</code>; and blocks dangerous primitives (<code>\write18</code>, <code>\input</code>, <code>\include</code>, <code>\catcode</code>, LuaTeX escapes).</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="typst">
+      <div class="wrap">
+        <h2>Typst Workflow (New in v0.2.0)</h2>
+        <p class="sub">Use <code>--typst</code> on any <code>ltx</code> mode, open or filter <code>.typ</code> files automatically, or embed fenced <code>```typst</code> / <code>```typ</code> blocks in AI responses. Requires the <code>typst</code> CLI.</p>
+        <div class="code-wrap">
+          <button class="copy-btn" type="button" aria-label="Copy Typst commands">Copy</button>
+          <pre><code>ltx --typst 'integral_0^oo e^(-x^2) dif x = sqrt(pi)/2'
+ltx --typst --card 'sum_(k=1)^n k = (n(n+1))/2' -o eq.png
+ltx --typst 'that $1 = -1$ and $ x^2 + 1 = 0 $'
+ltx -f notes.typ                 # auto-detects .typ &amp; skips // and /* */ comments
+ltx --typst -m notes.md          # Markdown with Typst math
+ltx --typst --ai 'Derive Euler identity'</code></pre>
+        </div>
+        <p class="sub">In fenced <code>```typst</code> blocks, theme colors are pre-bound as <code>ltxfg</code>, <code>ltxbg</code>, <code>ltxaccent</code>, <code>ltxdim</code>, and <code>ltxborder</code>. Multi-expression batches compile in a single <code>typst compile</code> pass with per-expression error fallback and caching under <code>~/.cache/ltx/img/</code>.</p>
+      </div>
+    </section>
+
+    <section id="install">
+      <div class="wrap">
+        <h2>Installation</h2>
+        <p class="sub">Packaged installs place <code>ltx-render</code>, <code>ltx</code>, <code>texcat</code>, <code>texmd</code>, and <code>tikz</code> in <code>/usr/bin</code>, install man pages (<code>man ltx</code>, <code>man ltx-render</code>), and auto-load <code>ltx.nvim</code> in Neovim.</p>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3>Arch Linux (pacman — GPG-signed)</h3>
+            <p>Hosted repo: <a href="pacman/any/"><code>/pacman/any</code></a> · Key: <a href="pacman/ltx.asc"><code>/pacman/ltx.asc</code></a></p>
+            <div class="code-wrap">
+              <button class="copy-btn" type="button" aria-label="Copy Arch install commands">Copy</button>
+              <pre><code>curl -fsSL https://brandonkenjii.github.io/ltx/pacman/ltx.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key 869E7F93DA57F67B71985A226B0E2B748CE2228F
+
+# Add to /etc/pacman.conf:
+[ltx]
+SigLevel = Required DatabaseRequired
+Server = https://brandonkenjii.github.io/ltx/pacman/any
+
+sudo pacman -Sy ltx</code></pre>
+            </div>
+            <p>AUR: <code>yay -S ltx</code> or <code>paru -S ltx-git</code>. Direct package: <a href="https://github.com/BrandonKenjii/ltx/releases/tag/v0.2.0"><code>ltx-0.2.0-1-any.pkg.tar.zst</code></a>.</p>
+          </div>
+
+          <div class="card">
+            <h3>Debian / Ubuntu (apt — GPG-signed)</h3>
+            <p>Hosted repo: <a href="apt/"><code>/apt</code></a> · Key: <a href="apt/ltx.gpg"><code>/apt/ltx.gpg</code></a></p>
+            <div class="code-wrap">
+              <button class="copy-btn" type="button" aria-label="Copy Debian install commands">Copy</button>
+              <pre><code>sudo install -dm755 /etc/apt/keyrings
+curl -fsSL https://brandonkenjii.github.io/ltx/apt/ltx.gpg | sudo tee /etc/apt/keyrings/ltx.gpg &gt;/dev/null
+echo "deb [signed-by=/etc/apt/keyrings/ltx.gpg] https://brandonkenjii.github.io/ltx/apt stable main" | sudo tee /etc/apt/sources.list.d/ltx.list
+sudo apt update &amp;&amp; sudo apt install ltx</code></pre>
+            </div>
+            <p>Direct <code>.deb</code>: <a href="https://github.com/BrandonKenjii/ltx/releases/tag/v0.2.0"><code>ltx_0.2.0-1_all.deb</code></a> (<code>sudo apt install ./ltx_0.2.0-1_all.deb</code>).</p>
+          </div>
+        </div>
+
+        <h3>From Source</h3>
+        <div class="code-wrap">
+          <button class="copy-btn" type="button" aria-label="Copy source install commands">Copy</button>
+          <pre><code>git clone https://github.com/BrandonKenjii/ltx.git &amp;&amp; cd ltx
+sudo make install                   # system-wide (/usr/local); NVIM=0 skips ltx.nvim
+make install PREFIX="$HOME/.local"  # per-user, no root
+./install.sh                        # symlink tools into ~/.local/bin</code></pre>
+        </div>
+
+        <h3>Requirements</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Component</th><th>Requirement</th><th>Used For</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Terminal</td><td>Kitty, Ghostty, or Kitty-graphics-compatible terminal</td><td>Inline rendering (<code>-o</code>/<code>-c</code> PNG export works anywhere)</td></tr>
+              <tr><td>Runtime</td><td>Python 3.9+ with Pillow (<code>PIL</code>)</td><td>Layout, optical weight adjustment, card &amp; composite export</td></tr>
+              <tr><td>LaTeX (core)</td><td><code>latex</code>, <code>dvipng</code>, <code>amsmath</code>, <code>amssymb</code>, <code>mathtools</code>, <code>bm</code>, <code>preview</code>, <code>varwidth</code></td><td>Fast equation rendering</td></tr>
+              <tr><td>Typst (optional)</td><td><code>typst</code> CLI (tested with 0.15.1)</td><td><code>--typst</code>, <code>.typ</code> files, fenced <code>```typst</code> blocks, <code>:LtxTypst</code></td></tr>
+              <tr><td>TikZ (optional)</td><td><code>pdflatex</code>, Ghostscript (<code>gs</code>), <code>standalone</code>, <code>xcolor</code>, <code>tikz</code>, <code>tikz-cd</code></td><td>Diagrams, <code>pgfplots</code>, <code>circuitikz</code>, <code>forest</code>, <code>cancel</code></td></tr>
+              <tr><td>Extras (optional)</td><td><code>glow</code>, <code>pdftocairo</code>/<code>dvisvgm</code>, <code>wl-copy</code>/<code>xclip</code></td><td>Markdown styling, SVG export, clipboard copy</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="usage">
+      <div class="wrap">
+        <h2>Usage &amp; Screenshots</h2>
+        <div class="grid-2">
+          <figure>
+            <img src="assets/repl.png" alt="Interactive ltx REPL rendering a Fourier transform, matrix, inline prose, and colored cancellation" loading="lazy">
+            <figcaption><strong>Interactive REPL</strong> (<code>ltx</code>): live math, inline prose, color customization, and <code>:ai</code> Ask AI toggle.</figcaption>
+          </figure>
+          <figure>
+            <img src="assets/tikz.png" alt="tikz rendering a bare snippet, a pgfplots curve, and a circuitikz diagram in Kitty" loading="lazy">
+            <figcaption><strong>TikZ renderer</strong> (<code>tikz</code>): bare snippets, <code>pgfplots</code> curves, and <code>circuitikz</code> schematics with theme color sync.</figcaption>
+          </figure>
+          <figure>
+            <img src="assets/texmd.png" alt="texmd rendering Markdown via glow with inline and display math and untouched code blocks" loading="lazy">
+            <figcaption><strong>Markdown viewer</strong> (<code>texmd</code> / <code>ltx -m</code>): <code>glow</code> formatting with embedded math centered to the text column.</figcaption>
+          </figure>
+          <figure>
+            <img src="assets/texcat.png" alt="texcat rendering a LaTeX file with custom macros and piped text while leaving $5 literal" loading="lazy">
+            <figcaption><strong>Filter mode</strong> (<code>texcat</code> / <code>ltx -f</code>): renders files or piped streams while keeping currency like <code>$5</code> literal.</figcaption>
+          </figure>
+          <figure>
+            <img src="assets/overlay.png" alt="ltx overlay viewer displaying ANSI-formatted output with rendered equations and footer bar" loading="lazy">
+            <figcaption><strong>Overlay viewer</strong> (<code>ltx --overlay</code>): previews screen or last-command output and redraws cleanly on resize.</figcaption>
+          </figure>
+          <figure>
+            <img src="assets/card.png" alt="Rounded theme-colored card PNG exported with ltx --card showing the Basel problem" loading="lazy">
+            <figcaption><strong>Card export</strong> (<code>ltx --card -o sum.png</code>): high-DPI rounded PNG cards ready for docs, slides, or chat.</figcaption>
+          </figure>
+        </div>
+
+        <h3>Common CLI Commands</h3>
+        <div class="code-wrap">
+          <button class="copy-btn" type="button" aria-label="Copy common CLI commands">Copy</button>
+          <pre><code>ltx '\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}'
+ltx --card --copy '\sum_{n=1}^\infty \frac{1}{n^2} = \frac{\pi^2}{6}'
+ltx --ai 'Derive Stokes theorem with a diagram'
+ltx-render 'E = mc^2' -o eq.png
+texmd notes.md
+texcat paper.tex
+tikz --watch diagram.tikz
+tikz -o figure.svg diagram.tikz</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="neovim">
+      <div class="wrap">
+        <h2>Neovim Integration (<code>ltx.nvim</code>)</h2>
+        <p class="sub">Zero-dependency Neovim 0.10+ plugin (requires <code>termguicolors</code>) using persistent <code>ltx-render --worker</code>, <code>tikz --worker</code>, and <code>ltx --typst --worker</code> processes.</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Command</th><th>Action</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>:Ltx [expr]</code></td><td>Preview expression, visual selection, or LaTeX/TikZ/Typst/PNG under cursor (add <code>!</code> to pin).</td></tr>
+              <tr><td><code>:LtxTikz [code]</code></td><td>Preview TikZ snippet, diagram environment, or whole buffer.</td></tr>
+              <tr><td><code>:LtxTypst [code]</code></td><td>Preview Typst math, snippet, span under cursor, or whole <code>.typ</code> buffer.</td></tr>
+              <tr><td><code>:LtxToggle</code></td><td>Toggle inline rendering (auto-supports <code>markdown</code>, <code>tex</code>, <code>plaintex</code>, <code>latex</code>, <code>tikz</code>, <code>typst</code>).</td></tr>
+              <tr><td><code>:LtxSplit [right|below]</code></td><td>Open live side-by-side rendered view synced with source buffer (<code>!</code> for below).</td></tr>
+              <tr><td><code>:LtxMode inline|split|off</code></td><td>Switch rendering mode for the current buffer.</td></tr>
+              <tr><td><code>:LtxClear</code> / <code>:LtxRestart</code> / <code>:checkhealth ltx</code></td><td>Clear renders, restart workers, or diagnose setup.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="cli">
+      <div class="wrap">
+        <h2>Key CLI Flags</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Category</th><th>Flags</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>Modes</td><td><code>-f</code>/<code>--filter</code>, <code>-m</code>/<code>--md</code>, <code>-t</code>/<code>--tikz</code>, <code>--typst</code>, <code>-r</code>/<code>--repl</code>, <code>--ai</code>, <code>--overlay</code>, <code>--worker</code></td></tr>
+              <tr><td>Ask AI</td><td><code>--ai-cmd CMD</code>, <code>--ai-continue</code>, <code>--ai-resume ID</code></td></tr>
+              <tr><td>Style &amp; Color</td><td><code>-d</code>/<code>--display</code>, <code>-i</code>/<code>--inline</code>, <code>--fg HEX</code>, <code>--bg HEX</code>, <code>--light</code>, <code>--raw-colors</code>, <code>--card</code></td></tr>
+              <tr><td>Optical Sizing</td><td><code>-s</code>/<code>--scale N</code>, <code>--dpi N</code>, <code>--font NAME</code>, <code>--weight N</code>, <code>--no-optical</code>, <code>--font-info</code></td></tr>
+              <tr><td>Layout</td><td><code>--center</code>/<code>--no-center</code>, <code>--indent N</code>, <code>-w</code>/<code>--width N</code></td></tr>
+              <tr><td>Input &amp; TikZ</td><td><code>-p</code>/<code>--preamble FILE</code>, <code>--tex</code>, <code>--lib LIBS</code>, <code>--border PT</code>, <code>--watch</code></td></tr>
+              <tr><td>Output &amp; Cache</td><td><code>-o</code>/<code>--out FILE</code>, <code>-c</code>/<code>--copy</code>, <code>--force</code>, <code>--strict</code>, <code>--no-cache</code>, <code>--rebuild-fmt</code>, <code>--clear-cache</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="faq">
+      <div class="wrap">
+        <h2>Frequently Asked Questions</h2>
+        <details open>
+          <summary>How do I render LaTeX equations inline in Kitty terminal?</summary>
+          <p>Install <code>ltx</code> via <code>pacman</code>, <code>apt</code>, <code>make install</code>, or <code>./install.sh</code>, then run <code>ltx 'E = mc^2'</code>, <code>texcat notes.md</code>, <code>texmd notes.md</code>, or <code>ltx</code> for an interactive REPL. <code>ltx</code> automatically measures your terminal font and cell height to produce baseline-aligned, theme-colored PNGs using the Kitty graphics protocol.</p>
+        </details>
+        <details>
+          <summary>Does ltx support Typst as well as LaTeX?</summary>
+          <p>Yes. Since v0.2.0, <code>ltx</code> supports Typst via <code>--typst</code> across direct, filter, Markdown, REPL, and AI modes, auto-detects <code>.typ</code> files (skipping <code>//</code> and <code>/* */</code> comments), renders fenced <code>```typst</code> / <code>```typ</code> blocks in AI mode, and provides <code>ltx --typst --worker</code> for inline previews and <code>:LtxTypst</code> in <code>ltx.nvim</code>.</p>
+        </details>
+        <details>
+          <summary>How does ltx handle TikZ diagrams when resizing the terminal?</summary>
+          <p>Multi-row display equations and TikZ diagrams in normal scrollback use classic Kitty direct placement (<code>a=T</code>) so narrowing the window never wraps or tears rows apart with blank vertical gaps. Single-row inline math, <code>--overlay</code> (which redraws on <code>SIGWINCH</code>), and <code>tmux</code> use Kitty Unicode placeholders (<code>U=1</code>). Markdown display blocks center relative to the wrapped text column width.</p>
+        </details>
+        <details>
+          <summary>Does ltx render inline math like $1 = -1$ without breaking currency like $5?</summary>
+          <p>Yes. Both <code>ltx</code> and <code>ltx.nvim</code> inspect what follows a leading number inside <code>$...$</code>: expressions followed by math operators, relations, backslash commands, or numeric/symbol lists (<code>$1 = -1$</code>, <code>$2 + 2 = 4$</code>, <code>$1, 2$</code>, <code>$1:2$</code>) render, while currency text (<code>$5</code>, <code>$5 and $10</code>, <code>$5 and the $x$</code>, <code>$1,000$</code>) stays literal.</p>
+        </details>
+        <details>
+          <summary>Does ltx work in Neovim?</summary>
+          <p>Yes. <code>ltx.nvim</code> is a zero-dependency Neovim 0.10+ plugin supporting floating previews, inline buffer rendering, and live side-by-side split views for LaTeX, TikZ, and Typst.</p>
+        </details>
+        <details>
+          <summary>How does Ask AI mode work?</summary>
+          <p>Run <code>ltx --ai</code> (or type <code>:ai</code> in the REPL) to send prompts to <code>agy</code>, <code>claude</code>, <code>gemini</code>, <code>codex</code>, <code>opencode</code>, or any custom CLI agent (<code>--ai-cmd</code> / <code>LTX_AI_CMD</code>) with multi-turn session continuity. Responses render Markdown, LaTeX or Typst math, TikZ diagrams, and fenced <code>```typst</code> blocks inline.</p>
+        </details>
+        <details>
+          <summary>Is ltx safe on untrusted TeX input?</summary>
+          <p><code>ltx-render</code> runs TeX with <code>-no-shell-escape</code>, <code>openin_any=p</code>, and <code>openout_any=p</code>, runs Ghostscript with <code>-dSAFER</code>, and blocks dangerous primitives such as <code>\write18</code>, <code>\input</code>, <code>\include</code>, <code>\catcode</code>, and LuaTeX escapes.</p>
+        </details>
+      </div>
+    </section>
+
+    <section id="ai-docs">
+      <div class="wrap">
+        <h2>Machine-Readable &amp; Package Index</h2>
+        <p class="sub">Direct links for AI search engines, retrieval agents, and Linux package managers:</p>
+        <div class="grid">
+          <a class="card" href="llms.txt"><h3>llms.txt</h3><p>Concise LLM-friendly overview and key links (llmstxt.org format).</p></a>
+          <a class="card" href="llms-full.txt"><h3>llms-full.txt</h3><p>Complete plain-Markdown documentation in a single fetchable file.</p></a>
+          <a class="card" href="sitemap.xml"><h3>sitemap.xml</h3><p>XML sitemap for search and AI indexing crawlers.</p></a>
+          <a class="card" href="robots.txt"><h3>robots.txt</h3><p>Explicitly allows search and AI retrieval bots.</p></a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <div><strong>ltx v0.2.0</strong> · MIT License · Built by <a href="https://github.com/BrandonKenjii">BrandonKenjii</a></div>
+      <div class="footer-links">
+        <a href="https://github.com/BrandonKenjii/ltx">GitHub Repository</a>
+        <a href="https://github.com/BrandonKenjii/ltx/releases">Releases</a>
+        <a href="apt/">APT Repo</a>
+        <a href="pacman/any/">Pacman Repo</a>
+        <a href="llms.txt">llms.txt</a>
+        <a href="llms-full.txt">llms-full.txt</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    document.querySelectorAll(".copy-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const code = btn.parentElement.querySelector("code");
+        if (!code || !navigator.clipboard) return;
+        try {
+          await navigator.clipboard.writeText(code.textContent);
+          const orig = btn.textContent;
+          btn.textContent = "Copied";
+          setTimeout(() => { btn.textContent = orig; }, 1400);
+        } catch (_) {}
+      });
+    });
+  </script>
+</body>
+</html>

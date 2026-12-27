@@ -1,0 +1,196 @@
+# ltx — Complete Reference (v0.2.0)
+
+> `ltx` is an open-source (MIT) suite of theme-synced inline LaTeX, Typst, and TikZ rendering tools for the Kitty graphics protocol and Neovim.
+
+- **Website:** https://brandonkenjii.github.io/ltx/
+- **Repository:** https://github.com/BrandonKenjii/ltx
+- **Releases:** https://github.com/BrandonKenjii/ltx/releases
+- **Latest version:** `0.2.0`
+- **License:** MIT
+- **Author:** Brandon (tangbrandonk@gmail.com)
+
+---
+
+## What is ltx?
+
+`ltx` renders mathematical equations (LaTeX and Typst) and vector diagrams (TikZ, tikz-cd, PGFPlots, CircuiTikZ, Forest, and Typst snippets) directly inside Kitty-compatible terminals and Neovim as crisp, theme-matched, baseline-aligned PNG images.
+
+Each tool lives under `tools/` with zero cross-tool Python imports and communicates over CLI or persistent NDJSON stdio workers.
+
+| Tool | Location | Purpose |
+| --- | --- | --- |
+| `ltx-render` | `tools/ltx-render/` | Standalone LaTeX -> PNG converter (CLI, `--batch`, persistent NDJSON `--worker`) |
+| `ltx`, `texcat`, `texmd` | `tools/ltx/` | Kitty terminal direct viewer, Typst renderer (`--typst` / `.typ`), REPL, Ask AI mode (`--ai` / `:ai`), overlay viewer (`--overlay`), stream/file filter (`texcat`), and `glow` Markdown viewer (`texmd`) |
+| `tikz` | `tools/tikz/` | Dedicated TikZ / PGFPlots / CircuiTikZ / Forest / tikz-cd renderer with live `--watch`, multiline REPL, PNG/SVG/PDF export, dark-theme color adaptation, and `--worker` |
+| `ltx.nvim` | `tools/ltx.nvim/` | Zero-dependency Neovim 0.10+ plugin with floating preview, inline rendering, and side-by-side split view for LaTeX, TikZ, and Typst |
+
+---
+
+## Key Features
+
+- **Fast LaTeX rendering:** Batched `latex` with precompiled `.fmt` format cache and `dvipng --truecolor`.
+- **Optical font & baseline matching:** Detects the active terminal font (Kitty/Ghostty config, `LTX_TERM_FONT`, or `fc-match`) to measure x-height, cap-height, baseline ratio, and stroke weight; chooses the closest installed TeX math font (`cm`, `mlmodern`, `stix2`, `newpx`, `mathpazo`, `newtx`, `mathptmx`, `euler`, `sfmath`, `sansmath`); applies alpha-gamma stroke-weight compensation; and aligns inline math to the measured baseline inside cell-height canvases.
+- **Native Typst support (v0.2.0):** Renders Typst inline math (`$x$`), display math (`$ x $` with whitespace inside both delimiters), `.typ` files (with `//` and `/* */` comment skipping), and fenced ```` ```typst ```` / ```` ```typ ```` blocks via `typst compile -f png --ppi <dpi>` with transparent backgrounds, theme color bindings (`ltxfg`, `ltxbg`, `ltxaccent`, `ltxdim`, `ltxborder`), batched compilation, error isolation, disk caching, card export, and a persistent NDJSON worker (`ltx --typst --worker`).
+- **Rich TikZ & diagram rendering:** Compiles `tikzpicture`, `tikzcd`, `pgfpicture`, `circuitikz`, `forest`, `pgfplots` (`axis`, etc.), `cancel`, color macros, and box transform commands via `pdflatex` + Ghostscript (`gs`) with precompiled `.fmt` caching.
+- **Resize-safe Kitty rendering (v0.2.0):** Uses Kitty Unicode placeholders (`U=1`) for single-row inline equations (so they reflow with surrounding text), overlays (redrawn on `SIGWINCH`), and `tmux`, while using classic direct placement (`a=T`) for multi-row display equations and TikZ diagrams in normal scrollback so narrowing the terminal never wraps or tears rows apart. Markdown display blocks center relative to the wrapped text column width (`min(tm.cols, wrap_w)`).
+- **Accurate math & currency scanning:** Handles `$...$`, `\(...\)`, `$$...$$`, `\[...\]`, and standard environments while skipping fenced code blocks, inline code spans, escaped `\$`, and currency prose (`$5`, `$5 and $10`, `$5 and the $x$`, `$1,000$`). Numeric-start inline math such as `$1 = -1$`, `$2 + 2 = 4$`, `$1 < x < 2$`, `$1, 2$`, `$1, x, y$`, and `$1:2$` renders properly in both `ltx` and `ltx.nvim`.
+- **Ask AI mode (`--ai` / `:ai`):** Forwards prompts to `agy`, `claude`, `gemini`, `codex`, `opencode`, or any custom CLI agent (`--ai-cmd` / `LTX_AI_CMD`) with multi-turn session continuity (`--ai-continue`, `--ai-resume`), rendering Markdown (`glow` or built-in ANSI fallback), inline/display math (LaTeX or Typst with `--typst`), TikZ diagrams, and fenced ```` ```typst ```` blocks inline in the terminal.
+- **Theme sync:** Reads `FG`, `BG`, `ACCENT`, `FG_DARK`, and `BG_SELECTED` from `~/.config/theme/current` (when present) or falls back to built-in defaults; override per call with `--fg` and `--bg`.
+- **Export & clipboard:** Save high-DPI transparent or rounded card PNGs (`-o` / `--card`) and copy PNGs or composite text+math document PNGs (`-c` / `--copy`) via `wl-copy` or `xclip`. `tikz` also exports `.svg` and `.pdf`.
+- **Security model:** Runs TeX with `-no-shell-escape`, `openin_any=p`, `openout_any=p`, Ghostscript with `-dSAFER`, and blocks unsafe TeX primitives (`\write18`, `\input`, `\include`, `\catcode`, LuaTeX escapes).
+
+---
+
+## Requirements
+
+- **Terminal:** Kitty (or another terminal supporting the Kitty graphics protocol such as Ghostty). Non-Kitty terminals pass plain text through unless `--force` is passed; PNG export (`-o`/`-c`) works in any terminal.
+- **Core runtime:** Python 3.9+, Pillow (`PIL`).
+- **LaTeX (core):** TeX Live with `latex`, `dvipng`, and packages `amsmath`, `amssymb`, `amsfonts`, `mathtools`, `bm`, `preview`, `varwidth`.
+- **Typst (optional, required for `--typst` / `.typ`):** `typst` CLI (tested with Typst 0.15.1).
+- **Rich diagrams & TikZ (optional):** `pdflatex`, Ghostscript (`gs`, or `pdftocairo`), `standalone`, `xcolor`, `cancel`, `tikz`, `tikz-cd`, plus optional `pgfplots`, `circuitikz`, `forest`, `tikz-3dplot`.
+- **SVG export (optional):** `pdftocairo` or `dvisvgm`.
+- **Markdown viewer (optional):** `glow` (falls back to built-in theme-synced ANSI Markdown renderer).
+- **Clipboard (optional):** `wl-copy` (Wayland) or `xclip` (X11).
+
+---
+
+## Installation
+
+### Arch Linux (pacman — GPG-signed repository)
+
+```sh
+curl -fsSL https://brandonkenjii.github.io/ltx/pacman/ltx.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key 869E7F93DA57F67B71985A226B0E2B748CE2228F
+
+# Add to /etc/pacman.conf:
+[ltx]
+SigLevel = Required DatabaseRequired
+Server = https://brandonkenjii.github.io/ltx/pacman/any
+
+sudo pacman -Sy ltx
+```
+
+AUR (when configured): `yay -S ltx` or `paru -S ltx-git`.
+Direct release package: `sudo pacman -U <url-to-ltx-0.2.0-1-any.pkg.tar.zst>` from https://github.com/BrandonKenjii/ltx/releases.
+
+### Debian / Ubuntu (apt — GPG-signed repository)
+
+```sh
+sudo install -dm755 /etc/apt/keyrings
+curl -fsSL https://brandonkenjii.github.io/ltx/apt/ltx.gpg | sudo tee /etc/apt/keyrings/ltx.gpg >/dev/null
+echo "deb [signed-by=/etc/apt/keyrings/ltx.gpg] https://brandonkenjii.github.io/ltx/apt stable main" | sudo tee /etc/apt/sources.list.d/ltx.list
+sudo apt update && sudo apt install ltx
+```
+
+Direct `.deb`: download `ltx_0.2.0-1_all.deb` from GitHub Releases and run `sudo apt install ./ltx_0.2.0-1_all.deb`.
+
+### From Source
+
+```sh
+sudo make install                   # installs to /usr/local (pass NVIM=0 to skip ltx.nvim)
+make install PREFIX="$HOME/.local"  # per-user install, no root
+./install.sh                        # symlink tools from git checkout into ~/.local/bin
+pipx install .                      # full CLI suite
+pipx install ./tools/ltx-render     # standalone LaTeX -> PNG renderer only
+```
+
+Packaged installs (`pacman`, `apt`, and `make install`) install `ltx-render`, `ltx`, `texcat`, `texmd`, and `tikz` into `/usr/bin`, man pages (`man ltx`, `man ltx-render`), and auto-load `ltx.nvim` from Neovim's system `packpath`.
+
+---
+
+## Common Usage Examples
+
+### LaTeX direct & export
+```sh
+ltx '\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}'
+ltx 'Let $R/I \cong S$ be a ring isomorphism.'
+ltx --card --copy '\sum_{n=1}^\infty \frac{1}{n^2} = \frac{\pi^2}{6}'
+ltx-render 'E=mc^2' -o eq.png
+ltx-render --json 'E=mc^2'
+```
+
+### Typst direct, files, Markdown, and AI
+```sh
+ltx --typst 'integral_0^oo e^(-x^2) dif x = sqrt(pi)/2'
+ltx --typst --card 'sum_(k=1)^n k = (n(n+1))/2' -o eq.png
+ltx --typst 'that $1 = -1$ and $ x^2 + 1 = 0 $'
+ltx -f notes.typ
+ltx --typst -m notes.md
+ltx --typst --ai 'Derive Euler identity'
+```
+
+### Filter, Markdown, Overlay, REPL, and Ask AI
+```sh
+texcat notes.md
+texcat -c notes.md
+cmd | texcat
+texmd notes.md
+ltx --overlay < output.txt
+ltx
+ltx --ai
+ltx --ai 'Derive Stokes theorem'
+ltx --ai --ai-cmd claude 'Explain eigenvalues with a diagram'
+```
+
+### TikZ diagrams
+```sh
+tikz '\draw[-Stealth, thick] (0,0) -- (2,0) -- (2,1.2);'
+tikz diagram.tikz
+tikz --lib shapes.geometric,decorations.pathreplacing flow.tikz
+tikz --light paper-figure.tex
+tikz --watch diagram.tikz
+tikz -o figure.svg diagram.tikz
+tikz --card --copy diagram.tikz
+```
+
+### Neovim (`ltx.nvim`)
+Zero-dependency Neovim 0.10+ plugin (`termguicolors` required). Talks to persistent `ltx-render --worker`, `tikz --worker`, and `ltx --typst --worker` processes.
+
+Commands:
+- `:Ltx [expr]` (also visual range, add `!` to pin) — preview expression, selection, or span/PNG under cursor.
+- `:LtxTikz [code]` — preview TikZ snippet, diagram environment, or buffer.
+- `:LtxTypst [code]` — preview Typst math, snippet, span under cursor, or buffer.
+- `:LtxToggle` — toggle inline rendering in the current buffer (auto-enabled filetypes include `markdown`, `tex`, `plaintex`, `latex`, `tikz`, `typst` when `inline.auto = true`).
+- `:LtxSplit [right|below]`, `:LtxSplitToggle`, `:LtxSplitStop` — live side-by-side rendered view synced with source buffer.
+- `:LtxMode inline|split|off` — switch mode.
+- `:LtxClear` (add `!` for all buffers), `:LtxClose`, `:LtxRestart`, `:checkhealth ltx`.
+
+---
+
+## CLI Flag Reference
+
+- Modes: `-f`/`--filter`, `-m`/`--md`, `-t`/`--tikz`, `-r`/`--repl`, `--overlay`, `--worker`, `--ai`, `--typst`
+- AI options: `--ai-cmd CMD`, `--ai-continue`, `--ai-resume ID`
+- Style & colors: `-d`/`--display`, `-i`/`--inline`, `--fg HEX`, `--bg HEX`, `--light`, `--raw-colors`, `--card`
+- Sizing & optical matching: `-s`/`--scale N`, `--dpi N`, `--font NAME`, `--weight N`, `--no-optical`, `--font-info`
+- Layout: `--center` / `--no-center`, `--indent N`, `-w`/`--width N`
+- Input/TikZ: `-p`/`--preamble FILE`, `--tex`, `--lib LIBS`, `--border PT`, `--watch`
+- Output: `-o`/`--out FILE`, `-c`/`--copy`, `--force`, `--strict`
+- Cache: `--no-cache`, `--rebuild-fmt`, `--clear-cache`, `--version`
+
+---
+
+## Frequently Asked Questions (FAQ)
+
+### How do I render LaTeX equations inline in Kitty terminal?
+Install `ltx` (via `pacman`, `apt`, `make install`, or `./install.sh`) and run `ltx 'E = mc^2'`, `texcat notes.md`, `texmd notes.md`, or `ltx` for an interactive REPL. `ltx` detects your terminal font and cell height automatically to produce baseline-aligned, theme-colored PNGs using the Kitty graphics protocol.
+
+### Does ltx support Typst as well as LaTeX?
+Yes. Since `v0.2.0`, `ltx` natively supports Typst via `--typst` (`ltx --typst 'expr'`, `ltx --typst -m notes.md`, `ltx --typst --ai '...'`), auto-detects `.typ` files in `ltx -f` / `texcat` (skipping `//` and `/* */` comments), renders fenced ```` ```typst ```` / ```` ```typ ```` blocks in AI mode, and provides `ltx --typst --worker` for `ltx.nvim` (`.typ` inline rendering and `:LtxTypst`).
+
+### How does ltx avoid corrupting TikZ diagrams when resizing the terminal?
+For normal scrollback output (`ltx`, `texmd`, `texcat`, `tikz`, `ltx --ai`), multi-row display equations and TikZ diagrams use classic Kitty direct placement (`a=T`) so narrowing the terminal never wraps or tears individual placeholder rows apart with vertical blank gaps. Single-row inline equations, `--overlay` (which redraws on `SIGWINCH`), and `tmux` use Kitty Unicode placeholders (`U=1`). In Markdown mode, display blocks are centered within the wrapped prose column (`min(tm.cols, wrap_w)`).
+
+### Does ltx handle inline math starting with numbers like `$1 = -1$` without breaking currency like `$5`?
+Yes. Both `ltx` (`scanner.py`, `typst.py`) and `ltx.nvim` (`spans.lua`) verify whether a leading number inside `$...$` is followed by math syntax (operators, relations, backslash commands, or numeric/symbol lists like `$1, 2$` and `$1:2$`), so `$1 = -1$` and `$2 + 2 = 4$` render while `$5`, `$5 and $10`, `$5 and the $x$`, and `$1,000$` remain literal text.
+
+### Does ltx work with Neovim?
+Yes. The repository bundles `ltx.nvim`, a zero-dependency Neovim 0.10+ plugin supporting floating previews, inline buffer rendering, and live side-by-side split panes for LaTeX, TikZ, and Typst.
+
+### How does ltx keep untrusted LaTeX safe?
+`ltx-render` runs TeX with `-no-shell-escape`, `openin_any=p`, and `openout_any=p`, invokes Ghostscript with `-dSAFER`, and blocks dangerous primitives such as `\write18`, `\input`, `\include`, `\catcode`, and LuaTeX escapes.
+
+### Where are cached images, formats, and config stored?
+- Cache and REPL history: `~/.cache/ltx/` (`img/`, `fmt/`, `renders/`, `layers/`, `pdf/`, `history`, `tikz_history`).
+- Custom LaTeX macros: `~/.config/ltx/preamble.tex` (or `-p FILE`).
+- Active theme colors: `~/.config/theme/current` and `~/.config/theme/themes/<slug>.conf`.

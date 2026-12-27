@@ -161,6 +161,10 @@ jobs:
     needs: [build-deb, build-arch]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build-deb.outputs.tag }}
+
       - uses: actions/download-artifact@v4
         with:
           name: deb-pkg
@@ -269,33 +273,44 @@ jobs:
             )
           fi
 
-          # 3. Simple landing page + .nojekyll
+          # 3. Copy website docs/assets + .nojekyll (preserving /apt and /pacman alongside it)
           OWNER="${REPO%%/*}"
           OWNER_LOWER="${OWNER,,}"
           REPO_NAME="${REPO##*/}"
           PAGES_URL="https://${OWNER_LOWER}.github.io/${REPO_NAME}"
           touch "$SITE/.nojekyll"
-          if [ "$SIGNED" -eq 1 ]; then
-            PACMAN_SNIPPET=$(printf '%s\n' \
-              "curl -fsSL ${PAGES_URL}/pacman/ltx.asc | sudo pacman-key --add -" \
-              "sudo pacman-key --lsign-key ${KEY_FPR}" \
-              "" \
-              "# Add to /etc/pacman.conf:" \
-              "[ltx]" \
-              "SigLevel = Required DatabaseRequired" \
-              "Server = ${PAGES_URL}/pacman/any" \
-              "" \
-              "sudo pacman -Sy ltx")
+          if [ -d docs ]; then
+            cp -r docs/* "$SITE/"
+            mkdir -p "$SITE/assets"
+            cp assets/*.png "$SITE/assets/"
+            cat > "$SITE/apt/index.html" <<'EOF'
+          <!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=../#install"><title>ltx APT repository</title></head><body><p>APT repository for <code>ltx</code>. See <a href="../#install">installation instructions</a>.</p></body></html>
+          EOF
+            cat > "$SITE/pacman/any/index.html" <<'EOF'
+          <!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=../../#install"><title>ltx Pacman repository</title></head><body><p>Pacman repository for <code>ltx</code>. See <a href="../../#install">installation instructions</a>.</p></body></html>
+          EOF
           else
-            PACMAN_SNIPPET=$(printf '%s\n' \
-              "# Add to /etc/pacman.conf:" \
-              "[ltx]" \
-              "SigLevel = Never" \
-              "Server = ${PAGES_URL}/pacman/any" \
-              "" \
-              "sudo pacman -Sy ltx")
-          fi
-          cat > "$SITE/index.html" <<EOF
+            if [ "$SIGNED" -eq 1 ]; then
+              PACMAN_SNIPPET=$(printf '%s\n' \
+                "curl -fsSL ${PAGES_URL}/pacman/ltx.asc | sudo pacman-key --add -" \
+                "sudo pacman-key --lsign-key ${KEY_FPR}" \
+                "" \
+                "# Add to /etc/pacman.conf:" \
+                "[ltx]" \
+                "SigLevel = Required DatabaseRequired" \
+                "Server = ${PAGES_URL}/pacman/any" \
+                "" \
+                "sudo pacman -Sy ltx")
+            else
+              PACMAN_SNIPPET=$(printf '%s\n' \
+                "# Add to /etc/pacman.conf:" \
+                "[ltx]" \
+                "SigLevel = Never" \
+                "Server = ${PAGES_URL}/pacman/any" \
+                "" \
+                "sudo pacman -Sy ltx")
+            fi
+            cat > "$SITE/index.html" <<EOF
           <!doctype html>
           <html lang="en">
           <head><meta charset="utf-8"><title>ltx package repositories</title></head>
@@ -312,6 +327,7 @@ jobs:
           </body>
           </html>
           EOF
+          fi
 
       - uses: actions/upload-pages-artifact@v3
         with:

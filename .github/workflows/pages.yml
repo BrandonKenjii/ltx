@@ -1,0 +1,125 @@
+name: Deploy Website to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "assets/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build-site:
+    name: Assemble site (preserving APT & Pacman repos)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Assemble docs + assets + live signed APT/Pacman trees
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          SITE="$PWD/site"
+          rm -rf "$SITE"
+          mkdir -p "$SITE/assets"
+          cp -r docs/* "$SITE/"
+          cp assets/*.png "$SITE/assets/"
+          touch "$SITE/.nojekyll"
+
+          OWNER="${REPO%%/*}"
+          OWNER_LOWER="${OWNER,,}"
+          REPO_NAME="${REPO##*/}"
+          PAGES_URL="https://${OWNER_LOWER}.github.io/${REPO_NAME}"
+
+          fetch_opt() {
+            local rel="$1"
+            local dst="$SITE/$rel"
+            mkdir -p "$(dirname "$dst")"
+            if curl -fsSL "${PAGES_URL}/${rel}" -o "$dst"; then
+              echo "Preserved: $rel"
+            else
+              rm -f "$dst"
+            fi
+          }
+
+          # Preserve APT repository metadata, keys, and packages referenced by Packages
+          for rel in \
+            apt/ltx.gpg \
+            apt/ltx.asc \
+            apt/dists/stable/Release \
+            apt/dists/stable/Release.gpg \
+            apt/dists/stable/InRelease \
+            apt/dists/stable/main/binary-all/Packages \
+            apt/dists/stable/main/binary-all/Packages.gz \
+            apt/dists/stable/main/binary-amd64/Packages \
+            apt/dists/stable/main/binary-amd64/Packages.gz \
+            apt/dists/stable/main/binary-arm64/Packages \
+            apt/dists/stable/main/binary-arm64/Packages.gz; do
+            fetch_opt "$rel"
+          done
+          if [ -f "$SITE/apt/dists/stable/main/binary-all/Packages" ]; then
+            awk '/^Filename: / { print $2 }' "$SITE/apt/dists/stable/main/binary-all/Packages" | sort -u | while read -r pkg_rel; do
+              [ -n "$pkg_rel" ] && fetch_opt "apt/${pkg_rel}"
+            done
+          fi
+
+          # Preserve Pacman repository metadata, keys, and packages referenced by ltx.db.tar.gz
+          for rel in \
+            pacman/ltx.asc \
+            pacman/any/ltx.db \
+            pacman/any/ltx.db.sig \
+            pacman/any/ltx.db.tar.gz \
+            pacman/any/ltx.db.tar.gz.sig \
+            pacman/any/ltx.files \
+            pacman/any/ltx.files.sig \
+            pacman/any/ltx.files.tar.gz \
+            pacman/any/ltx.files.tar.gz.sig; do
+            fetch_opt "$rel"
+          done
+          if [ -f "$SITE/pacman/any/ltx.db.tar.gz" ]; then
+            tar -tzf "$SITE/pacman/any/ltx.db.tar.gz" | grep '/desc$' | while read -r desc; do
+              pkg_file=$(tar -xzOf "$SITE/pacman/any/ltx.db.tar.gz" "$desc" | awk '/^%FILENAME%$/{getline; print; exit}')
+              if [ -n "$pkg_file" ]; then
+                fetch_opt "pacman/any/${pkg_file}"
+                fetch_opt "pacman/any/${pkg_file}.sig"
+              fi
+            done
+          fi
+
+          # Also create lightweight directory index redirects so /apt/ and /pacman/any/ are browsable
+          if [ -d "$SITE/apt" ]; then
+            cat > "$SITE/apt/index.html" <<'EOF'
+          <!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=../#install"><title>ltx APT repository</title></head><body><p>APT repository for <code>ltx</code>. See <a href="../#install">installation instructions</a>.</p></body></html>
+          EOF
+          fi
+          if [ -d "$SITE/pacman/any" ]; then
+            cat > "$SITE/pacman/any/index.html" <<'EOF'
+          <!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=../../#install"><title>ltx Pacman repository</title></head><body><p>Pacman repository for <code>ltx</code>. See <a href="../../#install">installation instructions</a>.</p></body></html>
+          EOF
+          fi
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy-pages:
+    name: Deploy to GitHub Pages
+    needs: [build-site]
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
