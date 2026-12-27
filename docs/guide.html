@@ -1,0 +1,526 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Note-Taking Guide — ltx (LaTeX, Typst &amp; TikZ for Terminal and Neovim)</title>
+  <meta name="description" content="Complete note-taking guide for ltx: Markdown callouts, wikilinks, YAML frontmatter, equation numbering, Typst baseline math and PDF handouts, shared vault preambles, resize-safe --pager, live --watch, Ask AI study commands (:save-note, :quiz, :cards), and Neovim ltx.nvim.">
+  <meta name="keywords" content="ltx guide, terminal math note taking, Typst note taking guide, LaTeX lecture notes Kitty, ltx.nvim guide, Obsidian callouts terminal, texmd pager, Typst PDF handout, AI study flashcards terminal">
+  <meta name="author" content="Brandon">
+  <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
+  <link rel="canonical" href="https://brandonkenjii.github.io/ltx/guide.html">
+  <link rel="alternate" type="text/plain" title="llms.txt" href="https://brandonkenjii.github.io/ltx/llms.txt">
+  <link rel="alternate" type="text/plain" title="llms-full.txt" href="https://brandonkenjii.github.io/ltx/llms-full.txt">
+  <link rel="sitemap" type="application/xml" href="https://brandonkenjii.github.io/ltx/sitemap.xml">
+
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="ltx Note-Taking Guide — LaTeX, Typst &amp; TikZ in Kitty and Neovim">
+  <meta property="og:description" content="How to take, review, watch, export, and study math &amp; science notes with ltx, texmd, texcat, Typst, Ask AI mode, and ltx.nvim.">
+  <meta property="og:url" content="https://brandonkenjii.github.io/ltx/guide.html">
+  <meta property="og:image" content="https://brandonkenjii.github.io/ltx/assets/texmd.png">
+  <meta property="og:site_name" content="ltx">
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="ltx Note-Taking Guide">
+  <meta name="twitter:description" content="Complete guide to Markdown, LaTeX, Typst, TikZ, --pager, --watch, Ask AI study commands, and ltx.nvim.">
+  <meta name="twitter:image" content="https://brandonkenjii.github.io/ltx/assets/texmd.png">
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "TechArticle",
+        "@id": "https://brandonkenjii.github.io/ltx/guide.html#article",
+        "headline": "ltx Note-Taking Guide: LaTeX, Typst & TikZ in Kitty Terminal and Neovim",
+        "description": "Practical reference covering Markdown callouts, wikilinks, YAML frontmatter, equation numbering, Typst baseline alignment and PDF export, shared vault preambles, --pager, --watch, Ask AI study commands, and ltx.nvim.",
+        "url": "https://brandonkenjii.github.io/ltx/guide.html",
+        "datePublished": "2026-12-27",
+        "dateModified": "2026-12-27",
+        "inLanguage": "en",
+        "proficiencyLevel": "Beginner",
+        "dependencies": "Python 3.9+, Pillow, TeX Live (latex, dvipng), optional Typst, Ghostscript, glow, Neovim 0.10+",
+        "author": {
+          "@type": "Person",
+          "name": "Brandon",
+          "url": "https://github.com/BrandonKenjii"
+        },
+        "about": {
+          "@id": "https://brandonkenjii.github.io/ltx/#software"
+        }
+      },
+      {
+        "@type": "HowTo",
+        "@id": "https://brandonkenjii.github.io/ltx/guide.html#workflow",
+        "name": "How to take and study math notes with ltx",
+        "step": [
+          {
+            "@type": "HowToStep",
+            "name": "Write notes in Markdown, LaTeX, or Typst",
+            "text": "Author notes in .md, .tex, or .typ files using inline and display math, Obsidian callouts (> [!THEOREM]), wikilinks, equation labels, and shared course preamble.typ or preamble.tex files."
+          },
+          {
+            "@type": "HowToStep",
+            "name": "Read, watch, or browse in the pager",
+            "text": "Run ltx -m sample.md or ltx -m sample.typ for rendered output, add --pager for scrollable searchable viewing with SIGWINCH resize support, or add --watch for live reload on save."
+          },
+          {
+            "@type": "HowToStep",
+            "name": "Author inline in Neovim",
+            "text": "Open any Markdown, LaTeX, TikZ, or Typst note in Neovim and run :LtxToggle for span-level concealed inline previews with inline error diagnostics, or :LtxSplit for a live side-by-side pane."
+          },
+          {
+            "@type": "HowToStep",
+            "name": "Study and capture with Ask AI",
+            "text": "Run ltx --ai (or --typst --ai), save raw responses with :save-note FILE.md or :append FILE.md, and generate rendered quizzes (:quiz FILE) or flashcards (:cards FILE)."
+          },
+          {
+            "@type": "HowToStep",
+            "name": "Export printable handouts or cards",
+            "text": "Run ltx -m -o handout.pdf sample.typ for a printable Typst PDF or ltx --card -o eq.png for high-DPI rounded PNG cards."
+          }
+        ]
+      },
+      {
+        "@type": "BreadcrumbList",
+        "itemListElement": [
+          {
+            "@type": "ListItem",
+            "position": 1,
+            "name": "ltx",
+            "item": "https://brandonkenjii.github.io/ltx/"
+          },
+          {
+            "@type": "ListItem",
+            "position": 2,
+            "name": "Note-Taking Guide",
+            "item": "https://brandonkenjii.github.io/ltx/guide.html"
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+
+  <style>
+    :root {
+      --bg: #1a1e1c;
+      --surface: #212724;
+      --surface-2: #272f2b;
+      --fg: #e3dcc8;
+      --muted: #9aa89f;
+      --accent: #8ec07c;
+      --accent-soft: rgba(142, 192, 124, 0.14);
+      --border: #384a3e;
+      --code-bg: #131715;
+      --radius: 12px;
+      --max: 1080px;
+      color-scheme: dark;
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f6f7f4;
+        --surface: #ffffff;
+        --surface-2: #edf1ec;
+        --fg: #1d2420;
+        --muted: #526158;
+        --accent: #2f6f3e;
+        --accent-soft: rgba(47, 111, 62, 0.1);
+        --border: #cfd8d1;
+        --code-bg: #f0f3ef;
+        color-scheme: light;
+      }
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.62;
+      -webkit-font-smoothing: antialiased;
+    }
+    code, pre, kbd {
+      font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.9em;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap { max-width: var(--max); margin: 0 auto; padding: 0 1.25rem; }
+
+    header.site-header {
+      position: sticky; top: 0; z-index: 20;
+      background: color-mix(in srgb, var(--bg) 88%, transparent);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-row {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 1rem; padding: 0.85rem 0; flex-wrap: wrap;
+    }
+    .brand {
+      display: inline-flex; align-items: center; gap: 0.55rem;
+      font-weight: 700; font-size: 1.15rem; color: var(--fg);
+    }
+    .brand:hover { text-decoration: none; }
+    .badge {
+      font-size: 0.75rem; font-weight: 600;
+      color: var(--accent); background: var(--accent-soft);
+      border: 1px solid var(--border); border-radius: 999px;
+      padding: 0.12rem 0.55rem;
+    }
+    nav ul {
+      list-style: none; display: flex; gap: 1.05rem; margin: 0; padding: 0;
+      flex-wrap: wrap; font-size: 0.92rem;
+    }
+    nav a { color: var(--muted); }
+    nav a:hover, nav a[aria-current="page"] { color: var(--fg); text-decoration: none; }
+
+    .hero { padding: 2.8rem 0 1.8rem; }
+    .crumb { font-size: 0.86rem; color: var(--muted); margin-bottom: 0.6rem; }
+    .hero h1 {
+      font-size: clamp(1.9rem, 4vw, 2.75rem);
+      line-height: 1.14; letter-spacing: -0.02em;
+      margin: 0.4rem 0 0.85rem;
+    }
+    .lead { color: var(--muted); max-width: 70ch; font-size: 1.06rem; margin: 0 0 1.3rem; }
+
+    .toc {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1rem 1.2rem;
+      margin: 1.2rem 0 0;
+    }
+    .toc strong { display: block; font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--accent); margin-bottom: 0.5rem; }
+    .toc-list {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 0.35rem 1.2rem; list-style: none; margin: 0; padding: 0; font-size: 0.92rem;
+    }
+
+    section { padding: 2rem 0; border-top: 1px solid var(--border); }
+    section h2 { font-size: clamp(1.35rem, 2.4vw, 1.75rem); letter-spacing: -0.015em; margin: 0 0 0.65rem; }
+    section h3 { font-size: 1.08rem; margin: 1.35rem 0 0.45rem; color: var(--accent); }
+    .sub { color: var(--muted); max-width: 72ch; margin: 0 0 1rem; }
+    ul.clean { padding-left: 1.25rem; margin: 0.5rem 0 1rem; }
+    ul.clean li { margin-bottom: 0.45rem; color: var(--muted); }
+    ul.clean li strong { color: var(--fg); }
+
+    .callout {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      border-radius: 10px;
+      padding: 0.9rem 1.1rem;
+      margin: 1rem 0;
+      font-size: 0.94rem;
+      color: var(--muted);
+    }
+    .callout strong { color: var(--fg); }
+
+    .code-wrap { position: relative; margin: 0.65rem 0 1rem; }
+    pre {
+      margin: 0; padding: 0.9rem 1.05rem;
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow-x: auto;
+      line-height: 1.5;
+    }
+    .copy-btn {
+      position: absolute; top: 0.48rem; right: 0.48rem;
+      font: inherit; font-size: 0.74rem; font-weight: 600;
+      padding: 0.22rem 0.55rem; border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface); color: var(--muted);
+      cursor: pointer;
+    }
+    .copy-btn:hover { color: var(--fg); border-color: var(--accent); }
+
+    .table-wrap { overflow-x: auto; margin: 0.75rem 0 1rem; }
+    table {
+      width: 100%; border-collapse: collapse;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px; overflow: hidden;
+      font-size: 0.92rem;
+    }
+    th, td {
+      text-align: left; padding: 0.62rem 0.85rem;
+      border-bottom: 1px solid var(--border); vertical-align: top;
+    }
+    tr:last-child td { border-bottom: none; }
+    th { background: var(--surface-2); font-weight: 600; color: var(--fg); }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 2rem 0 3rem; font-size: 0.88rem; color: var(--muted);
+    }
+    .footer-links { display: flex; flex-wrap: wrap; gap: 0.8rem 1.4rem; margin-top: 0.6rem; }
+  </style>
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap nav-row">
+      <a class="brand" href="./">
+        <span>ltx</span>
+        <span class="badge">Guide</span>
+      </a>
+      <nav aria-label="Primary">
+        <ul>
+          <li><a href="./">Overview</a></li>
+          <li><a href="guide.html" aria-current="page">Guide</a></li>
+          <li><a href="./#install">Install</a></li>
+          <li><a href="llms.txt">llms.txt</a></li>
+          <li><a href="llms-full.txt">llms-full.txt</a></li>
+          <li><a href="https://github.com/BrandonKenjii/ltx">GitHub</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero" style="border-top:none">
+      <div class="wrap">
+        <div class="crumb"><a href="./">ltx</a> / Note-Taking Guide</div>
+        <h1><code>ltx</code> Note-Taking Guide</h1>
+        <p class="lead">
+          How to write, read, watch, search, export, and study math and science notes using <code>ltx</code>, <code>texmd</code>, <code>texcat</code>, <code>tikz</code>, Typst mode, Ask AI study commands, and <code>ltx.nvim</code>.
+        </p>
+        <div class="callout">
+          <strong>Runnable sample notes in the repository:</strong>
+          <a href="https://github.com/BrandonKenjii/ltx/blob/main/sample.md"><code>sample.md</code></a> (Markdown + LaTeX + TikZ + Obsidian callouts &amp; equation refs) and
+          <a href="https://github.com/BrandonKenjii/ltx/blob/main/sample.typ"><code>sample.typ</code></a> (Typst note with <code>#let</code> macros, baseline-aligned inline math, and <code>@eq:</code> refs).
+        </div>
+        <nav class="toc" aria-label="Guide contents">
+          <strong>Contents</strong>
+          <ol class="toc-list">
+            <li><a href="#quickstart">1. Quick Start Commands</a></li>
+            <li><a href="#reading">2. Reading &amp; Reviewing Notes</a></li>
+            <li><a href="#pager">3. Resize-Safe Pager &amp; Watch Mode</a></li>
+            <li><a href="#typst">4. Typst Notes &amp; PDF Handouts</a></li>
+            <li><a href="#preambles">5. Shared Vault / Course Preambles</a></li>
+            <li><a href="#ai">6. REPL &amp; Ask AI Study Commands</a></li>
+            <li><a href="#neovim">7. Neovim Authoring (ltx.nvim)</a></li>
+            <li><a href="#troubleshooting">8. Troubleshooting</a></li>
+          </ol>
+        </nav>
+      </div>
+    </section>
+
+    <section id="quickstart">
+      <div class="wrap">
+        <h2>1. Quick Start Commands</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Goal</th><th>Command</th></tr></thead>
+            <tbody>
+              <tr><td>Read a Markdown note</td><td><code>ltx -m sample.md</code> (or <code>texmd sample.md</code>)</td></tr>
+              <tr><td>Read a Typst note (styled headings, lists, math)</td><td><code>ltx -m sample.typ</code> (or <code>texmd sample.typ</code>)</td></tr>
+              <tr><td>Browse a long note in the resize-safe pager</td><td><code>ltx -m --pager sample.md</code></td></tr>
+              <tr><td>Live-reload while editing</td><td><code>ltx -m --watch sample.md</code> (or <code>sample.typ</code>)</td></tr>
+              <tr><td>Filter math in-place (preserve raw text)</td><td><code>ltx -f sample.typ</code> or <code>texcat sample.md</code></td></tr>
+              <tr><td>Export a Typst note to printable PDF</td><td><code>ltx -m -o sample.pdf sample.typ</code></td></tr>
+              <tr><td>Render a single LaTeX expression</td><td><code>ltx '\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}'</code></td></tr>
+              <tr><td>Render a single Typst expression</td><td><code>ltx --typst 'integral_0^oo e^(-x^2) dif x = sqrt(pi)/2'</code></td></tr>
+              <tr><td>Export a rounded PNG card</td><td><code>ltx --card -o eq.png 'E = mc^2'</code> (works with <code>--typst</code>)</td></tr>
+              <tr><td>Copy rendered output to clipboard</td><td>Add <code>-c</code> / <code>--copy</code> to any command</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="reading">
+      <div class="wrap">
+        <h2>2. Reading &amp; Reviewing Notes</h2>
+        <p class="sub"><code>ltx -m</code> / <code>texmd</code> enhances standard Markdown for lecture notes and Obsidian-style vaults before rendering via <code>glow</code> (or built-in theme-synced ANSI fallback).</p>
+        <ul class="clean">
+          <li><strong>YAML frontmatter header:</strong> Leading <code>--- ... ---</code> blocks with <code>title</code>, <code>course</code>, <code>subject</code>, <code>date</code>, <code>author</code>, <code>topic</code>, or <code>tags</code> render as a compact header instead of disappearing.</li>
+          <li><strong>Obsidian-style callouts:</strong> Blockquotes starting with <code>&gt; [!KIND] Optional Title</code> render with an icon and bold title (<code>NOTE</code>, <code>INFO</code>, <code>TIP</code>, <code>HINT</code>, <code>IMPORTANT</code>, <code>WARNING</code>, <code>CAUTION</code>, <code>DANGER</code>, <code>DEFINITION</code>, <code>THEOREM</code>, <code>LEMMA</code>, <code>PROPOSITION</code>, <code>COROLLARY</code>, <code>PROOF</code>, <code>EXAMPLE</code>, <code>QUESTION</code>, <code>SUMMARY</code>, <code>ABSTRACT</code>, <code>TODO</code>). Multi-line <code>&gt; $$ ... &gt; $$</code> equations inside callouts strip leading <code>&gt;</code> prefixes automatically.</li>
+          <li><strong>Task checkboxes:</strong> <code>- [ ]</code> renders as <code>☐</code> and <code>- [x]</code> / <code>- [X]</code> renders as <code>☑</code>.</li>
+          <li><strong>Wikilinks:</strong> <code>[[Page]]</code>, <code>[[Page#Heading]]</code>, and <code>[[Page|Alias]]</code> render cleanly while remaining untouched inside code fences and backticks.</li>
+          <li><strong>Equation labels &amp; cross-references:</strong>
+            LaTeX <code>\label{eq:name}</code> resolves to numbered <code>(N)</code> with <code>\eqref{eq:name}</code> → <code>(N)</code> and <code>\ref{eq:name}</code> → <code>N</code>. Raw <code>\tag{N}</code> inside <code>$$...$$</code> is also supported.
+            Typst <code>$ ... $ &lt;eq:name&gt;</code> numbers equations and resolves <code>@eq:name</code> → <code>(N)</code>.</li>
+          <li><strong>Numeric-start inline math vs. currency:</strong> Expressions like <code>$1 = -1$</code>, <code>$2 + 2 = 4$</code>, <code>$1 &lt; x &lt; 2$</code>, <code>$1, 2$</code>, <code>$1, x, y$</code>, and <code>$1:2$</code> render normally while currency like <code>$5</code>, <code>$5 and $10</code>, <code>$5 and the $x$</code>, and <code>$1,000$</code> stays literal.</li>
+        </ul>
+      </div>
+    </section>
+
+    <section id="pager">
+      <div class="wrap">
+        <h2>3. Resize-Safe Pager (<code>--pager</code>) &amp; Live Watch (<code>--watch</code>)</h2>
+        <h3>Scrollable, searchable pager</h3>
+        <div class="code-wrap">
+          <button class="copy-btn" type="button" aria-label="Copy pager commands">Copy</button>
+          <pre><code>ltx -m --pager sample.md
+ltx -m --pager sample.typ
+ltx -f --pager notes.tex</code></pre>
+        </div>
+        <p class="sub">Runs in the alternate screen with Kitty <code>U=1</code> placeholders and automatically re-layouts on <code>SIGWINCH</code> whenever you resize the terminal window.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Key</th><th>Action</th></tr></thead>
+            <tbody>
+              <tr><td><code>j</code> / <code>k</code> / <code>↓</code> / <code>↑</code></td><td>Scroll down / up one line</td></tr>
+              <tr><td><code>d</code> / <code>u</code></td><td>Scroll half page down / up</td></tr>
+              <tr><td><code>Space</code> / <code>b</code> / <code>PgDn</code> / <code>PgUp</code></td><td>Scroll full page</td></tr>
+              <tr><td><code>g</code> / <code>G</code> / <code>Home</code> / <code>End</code></td><td>Jump to top / bottom</td></tr>
+              <tr><td><code>/</code> then <code>Enter</code></td><td>Case-insensitive search</td></tr>
+              <tr><td><code>n</code> / <code>N</code></td><td>Next / previous search match</td></tr>
+              <tr><td><code>q</code> / <code>Esc</code></td><td>Quit pager</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Live watch mode</h3>
+        <div class="code-wrap">
+          <button class="copy-btn" type="button" aria-label="Copy watch commands">Copy</button>
+          <pre><code>ltx -m --watch sample.md
+ltx -m --watch sample.typ
+ltx -f --watch sample.typ
+tikz --watch diagram.tikz</code></pre>
+        </div>
+
+        <h3>Normal scrollback resize behavior</h3>
+        <p class="sub">Without <code>--pager</code> or <code>--overlay</code>, single-row inline equations use Kitty Unicode placeholders (<code>U=1</code>) so they reflow with text, while multi-row display equations and TikZ diagrams use classic direct placement (<code>a=T</code>) so narrowing the window never tears rows apart with vertical blank gaps. Markdown display blocks center relative to the wrapped text column width (<code>min(cols, wrap_w)</code>).</p>
+      </div>
+    </section>
+
+    <section id="typst">
+      <div class="wrap">
+        <h2>4. Typst Notes &amp; PDF Handouts</h2>
+        <p class="sub">Requires the <code>typst</code> CLI (tested with Typst 0.15.1).</p>
+        <ul class="clean">
+          <li><strong>Auto-detection:</strong> Passing any <code>.typ</code> file to <code>ltx -m</code> or <code>ltx -f</code> enables Typst mode automatically, skips <code>//</code> and <code>/* ... */</code> comments, and lifts local <code>#let</code>, <code>#import</code>, <code>#show</code>, and <code>#set math.</code> rules (without mistakenly rendering macro bodies as equations).</li>
+          <li><strong>Baseline-aligned inline math:</strong> <code>$x$</code> (no outer spaces) renders inline with exact single-pass sub-cell baseline alignment; <code>$ x $</code> (spaces inside both delimiters) renders as display math.</li>
+          <li><strong>Fenced Typst blocks:</strong> In Markdown / AI mode, <code>```typst</code> and <code>```typ</code> blocks compile with theme variables <code>ltxfg</code>, <code>ltxbg</code>, <code>ltxaccent</code>, <code>ltxdim</code>, and <code>ltxborder</code> pre-bound.</li>
+          <li><strong>Printable PDF export:</strong> <code>ltx -m -o handout.pdf sample.typ</code> (or <code>ltx -f -o handout.pdf sample.typ</code>) automatically injects shared <code>preamble.typ</code> and <code>#set math.equation(numbering: "(1)")</code> if <code>@eq:...</code> references are present.</li>
+        </ul>
+      </div>
+    </section>
+
+    <section id="preambles">
+      <div class="wrap">
+        <h2>5. Shared Vault / Course Preambles</h2>
+        <p class="sub">Define macros once per course or vault—<code>ltx</code> and <code>ltx.nvim</code> walk upward from the note's directory to <code>$HOME</code> looking for <code>preamble.typ</code> (or fall back to <code>~/.config/ltx/preamble.typ</code>). For LaTeX, place global macros in <code>~/.config/ltx/preamble.tex</code> or pass <code>-p FILE</code>.</p>
+        <div class="code-wrap">
+          <button class="copy-btn" type="button" aria-label="Copy vault tree">Copy</button>
+          <pre><code>~/notes/math240/
+├── preamble.typ        # shared #let / #import / #show rules
+├── week1/
+│   └── lecture1.typ    # automatically picks up ../preamble.typ
+└── week2/
+    └── lecture2.typ    # automatically picks up ../preamble.typ</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="ai">
+      <div class="wrap">
+        <h2>6. Interactive REPL &amp; Ask AI Study Commands</h2>
+        <p class="sub">Launch the REPL with <code>ltx</code>, <code>ltx --ai</code>, or <code>ltx --typst --ai</code>.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Command</th><th>Action</th></tr></thead>
+            <tbody>
+              <tr><td><code>:ai</code> / <code>:ai on</code> / <code>:ai off</code></td><td>Toggle Ask AI mode</td></tr>
+              <tr><td><code>:ask QUESTION</code></td><td>Send a one-off AI prompt without toggling mode</td></tr>
+              <tr><td><code>:ai tool CMD</code> / <code>:ai tools</code></td><td>Choose or list CLI agents (<code>agy</code>, <code>claude</code>, <code>gemini</code>, <code>codex</code>, <code>opencode</code>, custom)</td></tr>
+              <tr><td><code>:save-note FILE.md</code></td><td>Save the last raw AI reply (Markdown + LaTeX/Typst) to a note file</td></tr>
+              <tr><td><code>:append FILE.md</code></td><td>Append the last AI reply to an existing note separated by <code>---</code></td></tr>
+              <tr><td><code>:quiz [FILE]</code></td><td>Generate a 5-question rendered self-quiz from a note file or last AI reply</td></tr>
+              <tr><td><code>:cards [FILE]</code></td><td>Extract 5–8 rendered study flashcards (<code>Q:</code> / <code>A:</code>) from a note file or last AI reply</td></tr>
+              <tr><td><code>:d</code> / <code>:i</code> / <code>:scale N</code> / <code>:fg #hex</code></td><td>Switch display/inline style, scale (0.3–4.0), or foreground hex color</td></tr>
+              <tr><td><code>:copy</code> / <code>:card</code> / <code>:save FILE.png</code></td><td>Copy or save the last render as PNG (<code>:autocopy</code> copies every render)</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="code-wrap">
+          <button class="copy-btn" type="button" aria-label="Copy AI study workflow">Copy</button>
+          <pre><code>ltx --ai
+ai&gt; Explain the spectral theorem with a concise proof and a TikZ diagram
+ai&gt; :save-note ~/notes/math240/spectral.md
+ai&gt; :cards ~/notes/math240/spectral.md
+ai&gt; :append ~/notes/math240/spectral.md</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="neovim">
+      <div class="wrap">
+        <h2>7. Neovim Authoring (<code>ltx.nvim</code>)</h2>
+        <p class="sub">Zero-dependency Neovim 0.10+ plugin (requires <code>termguicolors</code>) backed by persistent <code>ltx-render --worker</code>, <code>tikz --worker</code>, and <code>ltx --typst --worker</code> processes.</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Command</th><th>Action</th></tr></thead>
+            <tbody>
+              <tr><td><code>:Ltx [expr]</code></td><td>Preview argument, visual selection, or LaTeX/TikZ/Typst/PNG under cursor (<code>!</code> to pin)</td></tr>
+              <tr><td><code>:LtxTikz [code]</code></td><td>Preview TikZ snippet, diagram environment, or buffer</td></tr>
+              <tr><td><code>:LtxTypst [code]</code></td><td>Preview Typst math, snippet, span under cursor, or whole <code>.typ</code> buffer</td></tr>
+              <tr><td><code>:LtxToggle</code></td><td>Toggle inline rendering (auto-supports <code>markdown</code>, <code>tex</code>, <code>plaintex</code>, <code>latex</code>, <code>tikz</code>, <code>typst</code>)</td></tr>
+              <tr><td><code>:LtxSplit [right|below]</code></td><td>Open live side-by-side rendered split synced with source (<code>!</code> for below)</td></tr>
+              <tr><td><code>:LtxMode inline|split|off</code></td><td>Switch rendering mode for current buffer</td></tr>
+              <tr><td><code>:LtxClear</code> / <code>:LtxRestart</code> / <code>:checkhealth ltx</code></td><td>Clear renders, restart workers, or diagnose setup</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <ul class="clean">
+          <li><strong>Span-level conceal:</strong> On a line containing multiple inline equations (<code>$a$, $b$, and $c$</code>), only the span under the cursor reveals its raw source while sibling equations stay rendered.</li>
+          <li><strong>Inline error diagnostics:</strong> Failed LaTeX, Typst, or TikZ spans display <code>ltx: ...</code> virtual-text warnings directly on the span and clear automatically when fixed or disabled.</li>
+          <li><strong>Automatic Typst preamble &amp; filetype:</strong> <code>.typ</code> files register as <code>typst</code> automatically, and both upward <code>preamble.typ</code> and local <code>#let</code>/<code>#import</code>/<code>#show</code> rules are forwarded to the Typst worker.</li>
+        </ul>
+      </div>
+    </section>
+
+    <section id="troubleshooting">
+      <div class="wrap">
+        <h2>8. Troubleshooting</h2>
+        <div class="code-wrap">
+          <button class="copy-btn" type="button" aria-label="Copy troubleshooting commands">Copy</button>
+          <pre><code>ltx --font-info       # inspect detected terminal font &amp; optical metrics
+ltx --rebuild-fmt     # rebuild precompiled TeX format cache
+ltx --clear-cache     # clear cached PNGs after upgrading or changing fonts
+# In Neovim:
+:checkhealth ltx      # verify workers, Kitty protocol, and cell metrics
+:LtxRestart           # restart background render workers</code></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <div><strong>ltx Note-Taking Guide</strong> · MIT License · <a href="./">Home</a></div>
+      <div class="footer-links">
+        <a href="./">Overview</a>
+        <a href="./#install">Install</a>
+        <a href="https://github.com/BrandonKenjii/ltx/blob/main/sample.md">sample.md</a>
+        <a href="https://github.com/BrandonKenjii/ltx/blob/main/sample.typ">sample.typ</a>
+        <a href="llms.txt">llms.txt</a>
+        <a href="llms-full.txt">llms-full.txt</a>
+        <a href="https://github.com/BrandonKenjii/ltx">GitHub</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    document.querySelectorAll(".copy-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const code = btn.parentElement.querySelector("code");
+        if (!code || !navigator.clipboard) return;
+        try {
+          await navigator.clipboard.writeText(code.textContent);
+          const orig = btn.textContent;
+          btn.textContent = "Copied";
+          setTimeout(() => { btn.textContent = orig; }, 1400);
+        } catch (_) {}
+      });
+    });
+  </script>
+</body>
+</html>

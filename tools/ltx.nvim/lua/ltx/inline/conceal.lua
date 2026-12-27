@@ -42,17 +42,41 @@ function M.restore_level(st, only_detached_buf)
 end
 
 ---@param buf integer
----@return integer cur_from, integer cur_to, boolean is_current
+---@return integer cur_from, integer cur_to, integer cur_col, boolean is_visual, boolean is_current
 function M.cursor_range(buf)
   if vim.api.nvim_get_current_buf() ~= buf then
-    return -1, -1, false
+    return -1, -1, -1, false, false
   end
-  if vim.fn.mode():find("^[vV\22]") then
+  local mode = vim.fn.mode()
+  if mode:find("^[vV\22]") then
     local a, b = vim.fn.line("v"), vim.fn.line(".")
-    return math.min(a, b), math.max(a, b), true
+    return math.min(a, b), math.max(a, b), -1, true, true
   end
   local r = vim.fn.line(".")
-  return r, r, true
+  -- 0-indexed byte column (in insert mode cursor can sit right after span end)
+  local c = vim.fn.col(".") - 1
+  return r, r, c, false, true
+end
+
+---@param span LtxSpan
+---@param cur_from integer
+---@param cur_to integer
+---@param cur_col integer
+---@param is_visual boolean
+---@return boolean
+local function span_overlaps(span, cur_from, cur_to, cur_col, is_visual)
+  if cur_from > span.end_row or cur_to < span.start_row then
+    return false
+  end
+  if is_visual or cur_col < 0 then
+    return true
+  end
+  -- Span-level conceal for single-line inline math: only reveal the span the cursor is inside
+  -- (or immediately touching at the edges), keeping sibling equations on the same line rendered.
+  if span.start_row == span.end_row and not span.display then
+    return cur_col >= span.start_col and cur_col <= span.end_col
+  end
+  return true
 end
 
 ---@param buf integer
@@ -63,8 +87,8 @@ function M.overlaps_cursor(buf, span, cfg)
   if not cfg.inline.conceal then
     return false
   end
-  local cur_from, cur_to, is_current = M.cursor_range(buf)
-  return is_current and cur_from <= span.end_row and cur_to >= span.start_row
+  local cur_from, cur_to, cur_col, is_visual, is_current = M.cursor_range(buf)
+  return is_current and span_overlaps(span, cur_from, cur_to, cur_col, is_visual)
 end
 
 ---@param buf integer
@@ -73,11 +97,11 @@ function M.update(buf)
   if not st or not vim.api.nvim_buf_is_valid(buf) then
     return
   end
-  local cur_from, cur_to, is_current = M.cursor_range(buf)
+  local cur_from, cur_to, cur_col, is_visual, is_current = M.cursor_range(buf)
   local active = is_current and config.get().inline.conceal
   for _, item in pairs(st.items) do
     if item.placement and not item.placement.closed then
-      if active and cur_from <= item.span.end_row and cur_to >= item.span.start_row then
+      if active and span_overlaps(item.span, cur_from, cur_to, cur_col, is_visual) then
         item.placement:hide()
       else
         item.placement:show()

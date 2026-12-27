@@ -306,13 +306,61 @@ def _handle_command(
             print(f"{red}{exc}{rst}")
     elif line in (":copy", ":card") or line.startswith(":save "):
         _export_last(line, st, renderer, theme, bg_hex, force_kitty, dim, red, grn, rst)
+    elif line.startswith(":save-note ") or line.startswith(":append "):
+        is_append = line.startswith(":append ")
+        target_str = line.split(None, 1)[1].strip()
+        if not st.last_ai_raw:
+            print(f"{red}no AI response to save yet{rst}")
+        elif not target_str:
+            print(f"{red}usage: {':append' if is_append else ':save-note'} FILE{rst}")
+        else:
+            out_p = Path(target_str).expanduser()
+            try:
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                content = st.last_ai_raw.rstrip("\n") + "\n"
+                if is_append and out_p.is_file() and out_p.stat().st_size > 0:
+                    with out_p.open("a", encoding="utf-8") as fh:
+                        fh.write("\n---\n\n" + content)
+                    print(f"{grn}appended note to {out_p}{rst}")
+                else:
+                    out_p.write_text(content, encoding="utf-8")
+                    print(f"{grn}saved note to {out_p}{rst}")
+            except OSError as exc:
+                print(f"{red}failed to write {out_p}: {exc}{rst}")
+    elif line == ":quiz" or line.startswith(":quiz ") or line == ":cards" or line.startswith(":cards "):
+        parts = line.split(None, 1)
+        is_cards = parts[0] == ":cards"
+        src_arg = parts[1].strip() if len(parts) > 1 else ""
+        note_body = ""
+        if src_arg:
+            np = Path(src_arg).expanduser()
+            if not np.is_file():
+                print(f"{red}file not found: {np}{rst}")
+                return ("handled", "")
+            note_body = np.read_text(encoding="utf-8", errors="replace")
+        elif st.last_ai_raw:
+            note_body = st.last_ai_raw
+        else:
+            print(f"{red}usage: {parts[0]} FILE (or ask an AI question first){rst}")
+            return ("handled", "")
+        fmt_hint = "Typst ($...$ / $ ... $)" if renderer.typst_mode else "LaTeX ($...$ / $$...$$)"
+        if is_cards:
+            prompt_q = (
+                f"Extract 5–8 concise study flashcards from the notes below using {fmt_hint} math.\n"
+                f"Format each as `### Card N` with **Q:** and **A:** lines.\n\n{note_body}"
+            )
+        else:
+            prompt_q = (
+                f"Create a 5-question self-quiz (with short answers at the end) from the notes below using {fmt_hint} math.\n\n{note_body}"
+            )
+        return ("ask", prompt_q)
     elif line == ":autocopy":
         st.auto_copy = not st.auto_copy
         print(f"{dim}auto-copy: {'on' if st.auto_copy else 'off'}{rst}")
     elif line == ":help":
         print(
-            f"{dim}:ai toggle AI | :ask QUESTION | :d display | :i inline | :autocopy | "
-            f":scale N | :fg #hex | :copy | :card | :save FILE | :clear | :q{rst}"
+            f"{dim}:ai toggle AI | :ask Q | :quiz [FILE] | :cards [FILE] | :save-note FILE | "
+            f":append FILE | :d display | :i inline | :autocopy | :scale N | :fg #hex | :copy | :card | :save FILE | :clear | :q{rst}"
         )
     else:
         return None

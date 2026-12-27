@@ -59,7 +59,8 @@ def build_parser(prog: str) -> argparse.ArgumentParser:
     p.add_argument("--raw-colors", action="store_true", help="With tikz: keep explicit black/white colors unchanged on dark themes")
     p.add_argument("--lib", action="append", default=[], metavar="LIBS", help="With tikz: comma-separated TikZ libraries to load (repeatable)")
     p.add_argument("--border", type=float, metavar="PT", help="With tikz: standalone border padding in pt (default: 4)")
-    p.add_argument("--watch", action="store_true", help="With tikz: watch input file(s) and re-render in place on save")
+    p.add_argument("--watch", action="store_true", help="Watch input file(s) and re-render in place on save (tikz, texmd, texcat)")
+    p.add_argument("--pager", action="store_true", help="Open Markdown/Typst/text notes in a scrollable, searchable, resize-safe pager")
     p.add_argument("--card", action="store_true", help="With --copy/--out, render on a rounded theme-colored card")
     p.add_argument("-s", "--scale", type=float, default=1.0, help="Size multiplier relative to terminal cell (default: 1.0)")
     p.add_argument("--dpi", type=int, help="Explicit DPI (overrides auto cell-height scaling)")
@@ -270,6 +271,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return run_markdown(
                 prog, args.inputs, renderer, tm, inline_dpi, display_dpi, bg, args.indent, args.center, args.width,
                 copy=args.copy, card=args.card, theme=theme,
+                watch=args.watch, pager=args.pager, out_path=args.out,
             )
 
         if is_filter or (not args.inputs and not sys.stdin.isatty()):
@@ -281,6 +283,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 bg_hex=bg, indent=args.indent, center=args.center,
                 strict=args.strict, tex_mode=args.tex,
                 copy=args.copy, card=args.card, theme=theme,
+                watch=args.watch, pager=args.pager, out_path=args.out,
             )
 
         from ltx_cli.modes.direct import run_direct

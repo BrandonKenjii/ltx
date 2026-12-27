@@ -1,6 +1,6 @@
 # ltx
 
-> Theme-synced inline LaTeX, Typst, and TikZ renderer for Kitty terminals and Neovim, with optical font/baseline matching, an interactive REPL, Markdown viewing, Ask AI mode, PNG/SVG/PDF export, and GPG-signed APT and Pacman package repositories.
+> Theme-synced math and science note-taking toolkit for Kitty terminals and Neovim supporting LaTeX, Typst, and TikZ—with optical baseline matching, Obsidian-style Markdown callouts and wikilinks, equation numbering, shared vault preambles, live `--watch`, searchable `--pager`, Ask AI study commands (`:save-note`, `:quiz`, `:cards`), and GPG-signed APT/Pacman packages.
 
 `ltx` (v0.2.0, MIT license) solves the problem of rendering crisp, theme-matched mathematical equations and technical diagrams directly inside the terminal and Neovim using the Kitty graphics protocol. It supports LaTeX (via fast precompiled `latex` + `dvipng`, or `pdflatex` + Ghostscript for rich packages/TikZ), Typst (via `typst compile` for math and fenced snippets), and TikZ/PGFPlots/CircuiTikZ/Forest/tikz-cd diagrams.
 
@@ -17,6 +17,7 @@
 
 ## Documentation & Machine-Readable Files
 
+- [Note-Taking Guide](https://brandonkenjii.github.io/ltx/guide.html): Practical guide to Markdown callouts/wikilinks, Typst baseline math & PDF handouts, `--pager`, `--watch`, shared vault preambles, Ask AI study commands (`:save-note`, `:append`, `:quiz`, `:cards`), and `ltx.nvim`.
 - [Full plain-Markdown documentation](https://brandonkenjii.github.io/ltx/llms-full.txt): Complete reference covering architecture, all tools, Typst, LaTeX, TikZ, Ask AI mode, Neovim plugin, CLI flags, security model, installation, and FAQ.
 - [HTML Documentation & Package Portal](https://brandonkenjii.github.io/ltx/): Human-readable landing page with screenshots, copyable install commands, JSON-LD structured data, and FAQ.
 - [GitHub Repository](https://github.com/BrandonKenjii/ltx): Source code, issue tracker, and release artifacts.

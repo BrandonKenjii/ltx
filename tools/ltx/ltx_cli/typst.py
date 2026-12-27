@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -25,6 +26,7 @@ from ltx_cli.scanner import (
     FencedDiagramSpan,
     MathSpan,
     _annotate_whole_lines,
+    _clean_multiline_math,
     _fence_body,
     _fence_lang,
     _find_fence_close,
@@ -34,10 +36,13 @@ from ltx_cli.scanner import (
 )
 from ltx_cli.theme import hex_to_rgb, is_dark_hex, load_theme
 
-_TYPST_CACHE_VERSION = 1
+_TYPST_CACHE_VERSION = 2
 _FENCED_TYPST_LANGS = frozenset({"typst", "typ"})
 _IMG_CACHE_DIR = CACHE_DIR / "img"
 _TYPST_EXPORT_DIR = CACHE_DIR / "renders"
+_TYPST_PREAMBLE_HEAD_RE = re.compile(r"^#(?:let\s+|import\s+|show\s+|set\s+math\.)")
+_TYPST_EQ_LABEL_RE = re.compile(r"(\$\s[^\n$]+?\s\$|\$\s*\n[\s\S]*?\n\s*\$)[ \t]*<(eq:[A-Za-z0-9_:-]+)>")
+_TYPST_EQ_REF_RE = re.compile(r"@(eq:[A-Za-z0-9_:-]+)\b")
 
 
 @dataclass(frozen=True)
@@ -139,10 +144,10 @@ def _scan_typst_dollar(plain: str, i: int) -> tuple[MathSpan | None, int]:
 
     if found != -1:
         raw_inner = plain[j:found]
-        inner = raw_inner.strip()
+        is_disp = starts_ws and (found > j and plain[found - 1].isspace())
+        inner = _clean_multiline_math(plain, i, raw_inner) if is_disp else raw_inner.strip()
         if not inner:
             return None, j
-        is_disp = starts_ws and (found > j and plain[found - 1].isspace())
         if not is_disp:
             if inner.isdigit() or _CURRENCY_NUM_ONLY_RE.fullmatch(inner):
                 return None, j
@@ -175,6 +180,23 @@ def scan_typst_math(plain: str, *, skip_comments: bool = False) -> list[MathSpan
                 i = _find_fence_close(plain, body_start, fc, count)
                 at_line_start = True
                 continue
+            if skip_comments:
+                # Skip `#let`/`#import`/`#show`/`#set math.` preamble definition lines (including balanced multi-line defs)
+                # so parameter placeholders like `#let inner(u, v) = $chevron.l #u, #v chevron.r$` aren't compiled as standalone math.
+                nl = plain.find("\n", i)
+                line_end = n if nl == -1 else nl + 1
+                stripped = plain[i:line_end].strip()
+                if _TYPST_PREAMBLE_HEAD_RE.match(stripped):
+                    balance = sum(stripped.count(c) for c in "({[") - sum(stripped.count(c) for c in ")}]")
+                    i = line_end
+                    while balance > 0 and i < n:
+                        nl2 = plain.find("\n", i)
+                        le2 = n if nl2 == -1 else nl2 + 1
+                        seg = plain[i:le2]
+                        balance += sum(seg.count(c) for c in "({[") - sum(seg.count(c) for c in ")}]")
+                        i = le2
+                    at_line_start = True
+                    continue
         if ch not in (" ", "\t"):
             at_line_start = False
 
@@ -239,9 +261,94 @@ def _theme_bindings(fg: str, theme: dict[str, str] | None) -> str:
     )
 
 
-def _format_typst_math(expr: str, display: bool) -> str:
+def _format_typst_math(expr: str, display: bool, *, fg: str = DEFAULT_FG, measure_baseline: bool = False) -> str:
     body = expr.strip()
-    return f"$ {body} $" if display else f"${body}$"
+    if display:
+        return f"$ {body} $"
+    if measure_baseline:
+        # Render a tiny baseline-anchored probe to the right of the equation (separated by an 8pt gap)
+        # so exact sub-cell baseline Y is measured in a single `typst compile` invocation.
+        return f'#box(${body}$)#h(8pt)#box(width: 2pt, height: 1pt, fill: rgb("{fg}"))'
+    return f"${body}$"
+
+
+def find_project_preamble(start_dir: Path | None, filename: str) -> str:
+    """Walk upward from `start_dir` for `filename`, falling back to `~/.config/ltx/<filename>`."""
+    home = Path.home().resolve()
+    if start_dir is not None:
+        cur = start_dir.resolve()
+        for _ in range(12):
+            cand = cur / filename
+            if cand.is_file():
+                try:
+                    return cand.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    break
+            if cur == home or cur.parent == cur:
+                break
+            cur = cur.parent
+    cfg_cand = home / ".config" / "ltx" / filename
+    if cfg_cand.is_file():
+        try:
+            return cfg_cand.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            pass
+    return ""
+
+
+def extract_typst_preamble(text: str, *, max_lines: int = 400) -> str:
+    """Extract `#let`, `#import`, `#show`, and `#set math.` definitions from a `.typ` document."""
+    lines = text.splitlines()[:max_lines]
+    out: list[str] = []
+    in_block = False
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if in_block:
+            if "*/" in stripped:
+                in_block = False
+            i += 1
+            continue
+        if stripped.startswith("/*"):
+            if "*/" not in stripped[2:]:
+                in_block = True
+            i += 1
+            continue
+        if not stripped or stripped.startswith("//"):
+            i += 1
+            continue
+        if _TYPST_PREAMBLE_HEAD_RE.match(stripped):
+            chunk = [line]
+            balance = sum(line.count(c) for c in "({[") - sum(line.count(c) for c in ")}]")
+            while balance > 0 and i + 1 < n:
+                i += 1
+                nxt = lines[i]
+                chunk.append(nxt)
+                balance += sum(nxt.count(c) for c in "({[") - sum(nxt.count(c) for c in ")}]")
+            out.append("\n".join(chunk))
+        i += 1
+    return "\n".join(out)
+
+
+def resolve_typst_eq_refs(text: str) -> str:
+    """Number Typst display equations tagged `<eq:...>` and resolve `@eq:...` references."""
+    labels: dict[str, int] = {}
+    counter = 0
+
+    def _tag(m: re.Match[str]) -> str:
+        nonlocal counter
+        eq, lbl = m.group(1), m.group(2)
+        if lbl not in labels:
+            counter += 1
+            labels[lbl] = counter
+        return f"{eq}  ({labels[lbl]})"
+
+    out = _TYPST_EQ_LABEL_RE.sub(_tag, text)
+    if not labels:
+        return text
+    return _TYPST_EQ_REF_RE.sub(lambda m: f"({labels[m.group(1)]})" if m.group(1) in labels else m.group(0), out)
 
 
 def build_typst_doc(
@@ -252,9 +359,10 @@ def build_typst_doc(
     is_snippet: bool = False,
     preamble: str = "",
     theme: dict[str, str] | None = None,
+    measure_baseline: bool = False,
 ) -> str:
     """Build a standalone Typst source document with transparent background and theme color."""
-    margin = "4pt" if is_snippet else "2pt"
+    margin = "4pt" if is_snippet else ("2pt" if display else "4pt")
     head = (
         f"#set page(width: auto, height: auto, margin: {margin}, fill: none)\n"
         f'#set text(fill: rgb("{fg}"), size: 11pt)\n'
@@ -265,7 +373,7 @@ def build_typst_doc(
         head += preamble.strip() + "\n"
     if is_snippet:
         return head + expr.strip() + "\n"
-    return head + _format_typst_math(expr, display) + "\n"
+    return head + _format_typst_math(expr, display, fg=fg, measure_baseline=measure_baseline) + "\n"
 
 
 def _get_pil() -> tuple[Any, Any]:
@@ -292,6 +400,65 @@ def _crop_and_save_png(raw_png: bytes, out_path: Path, *, pad: int = 1) -> tuple
     im.save(tmp, format="PNG", compress_level=1, optimize=False)
     os.replace(tmp, out_path)
     return im.width, im.height
+
+
+def _crop_inline_with_baseline(raw_png: bytes, out_path: Path, *, pad: int = 1) -> tuple[int, int, int, int, bool]:
+    """Strip the rightmost baseline probe box, crop the equation, and return (w, h, height, depth, has_baseline)."""
+    img_mod, _ = _get_pil()
+    with img_mod.open(io.BytesIO(raw_png)) as raw_im:
+        im = raw_im.convert("RGBA") if raw_im.mode != "RGBA" else raw_im
+        im.load()
+    alpha = im.getchannel("A")
+    w_all, h_all = im.size
+    a_px = alpha.load()
+
+    # Find rightmost non-empty column cluster (probe box) separated by an empty gap.
+    col_has_ink = [any(a_px[x, y] > 0 for y in range(h_all)) for x in range(w_all)]
+    p_end = w_all - 1
+    while p_end >= 0 and not col_has_ink[p_end]:
+        p_end -= 1
+    p_start = p_end
+    while p_start >= 0 and col_has_ink[p_start]:
+        p_start -= 1
+    probe_left = p_start + 1
+
+    has_baseline = False
+    baseline_y = 0
+    eq_right = w_all
+    if p_end >= probe_left > 2:
+        # Ensure there is an empty horizontal gap strictly left of the probe box.
+        gap_end = probe_left - 1
+        has_gap = not col_has_ink[gap_end]
+        if has_gap:
+            probe_ys = [y for x in range(probe_left, p_end + 1) for y in range(h_all) if a_px[x, y] > 0]
+            if probe_ys:
+                baseline_y = max(probe_ys) + 1
+                has_baseline = True
+                eq_right = gap_end
+
+    eq_im = im.crop((0, 0, max(1, eq_right), h_all))
+    bbox = eq_im.getbbox()
+    if bbox:
+        left, top, right, bottom = bbox
+        left = max(0, left - pad)
+        top = max(0, top - pad)
+        right = min(eq_im.width, right + pad)
+        bottom = min(eq_im.height, bottom + pad)
+        eq_im = eq_im.crop((left, top, right, bottom))
+        if has_baseline:
+            height = max(0, min(eq_im.height, baseline_y - top))
+            depth = max(0, eq_im.height - height)
+        else:
+            height, depth = eq_im.height, 0
+    else:
+        has_baseline = False
+        height, depth = eq_im.height, 0
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_name(f".{out_path.name}.{os.getpid()}.tmp")
+    eq_im.save(tmp, format="PNG", compress_level=1, optimize=False)
+    os.replace(tmp, out_path)
+    return eq_im.width, eq_im.height, height, depth, has_baseline
 
 
 def _load_cached_glyphs(key: str, *, is_snippet: bool) -> list[RenderedGlyph] | None:
@@ -324,19 +491,29 @@ def _load_cached_glyphs(key: str, *, is_snippet: bool) -> list[RenderedGlyph] | 
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         w = int(meta["w"])
         h = int(meta["h"])
-        return [RenderedGlyph(png_path=png_path, w=w, h=h, depth=0, height=h, has_baseline=False)]
+        depth = int(meta.get("depth", 0))
+        height = int(meta.get("height", h))
+        has_bl = bool(meta.get("has_baseline", False))
+        return [RenderedGlyph(png_path=png_path, w=w, h=h, depth=depth, height=height, has_baseline=has_bl)]
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
         return None
 
 
-def _save_single_cache(key: str, raw_png: bytes, *, pad: int = 1) -> RenderedGlyph:
+def _save_single_cache(key: str, raw_png: bytes, *, pad: int = 1, measure_baseline: bool = False) -> RenderedGlyph:
     png_path = _IMG_CACHE_DIR / f"typ_{key}.png"
     meta_path = _IMG_CACHE_DIR / f"typ_{key}.json"
-    w, h = _crop_and_save_png(raw_png, png_path, pad=pad)
+    if measure_baseline:
+        w, h, height, depth, has_bl = _crop_inline_with_baseline(raw_png, png_path, pad=pad)
+    else:
+        w, h = _crop_and_save_png(raw_png, png_path, pad=pad)
+        height, depth, has_bl = h, 0, False
     tmp = meta_path.with_name(f".{meta_path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps({"w": w, "h": h, "depth": 0, "height": h, "has_baseline": False}), encoding="utf-8")
+    tmp.write_text(
+        json.dumps({"w": w, "h": h, "depth": depth, "height": height, "has_baseline": has_bl}),
+        encoding="utf-8",
+    )
     os.replace(tmp, meta_path)
-    return RenderedGlyph(png_path=png_path, w=w, h=h, depth=0, height=h, has_baseline=False)
+    return RenderedGlyph(png_path=png_path, w=w, h=h, depth=depth, height=height, has_baseline=has_bl)
 
 
 def _save_snippet_cache(key: str, raw_pages: list[bytes]) -> list[RenderedGlyph]:
@@ -385,11 +562,15 @@ def _compile_single_math(
     preamble: str,
     theme: dict[str, str] | None,
 ) -> tuple[RenderedGlyph | None, str]:
-    src = build_typst_doc(spec.expr, display=spec.display, fg=spec.fg, is_snippet=False, preamble=preamble, theme=theme)
+    want_bl = not spec.display
+    src = build_typst_doc(
+        spec.expr, display=spec.display, fg=spec.fg, is_snippet=False,
+        preamble=preamble, theme=theme, measure_baseline=want_bl,
+    )
     ok, raw_png, err = _run_typst_compile(typst_bin, src, spec.dpi, "-")
     if not ok or not raw_png:
         return None, err or "typst produced no output"
-    return _save_single_cache(key, raw_png, pad=1), ""
+    return _save_single_cache(key, raw_png, pad=1, measure_baseline=want_bl), ""
 
 
 def _compile_math_group(
@@ -415,12 +596,15 @@ def _compile_math_group(
         return out_g, out_e
 
     head = (
-        "#set page(width: auto, height: auto, margin: 2pt, fill: none)\n"
+        "#set page(width: auto, height: auto, margin: 4pt, fill: none)\n"
         f'#set text(fill: rgb("{fg}"), size: 11pt)\n'
     )
     if preamble.strip():
         head += preamble.strip() + "\n"
-    pages = "\n#pagebreak()\n".join(_format_typst_math(sp.expr, sp.display) for _, sp in items)
+    pages = "\n#pagebreak()\n".join(
+        _format_typst_math(sp.expr, sp.display, fg=fg, measure_baseline=(not sp.display))
+        for _, sp in items
+    )
     src = head + pages + "\n"
 
     with tempfile.TemporaryDirectory(prefix="ltx_typ_") as tmpdir:
@@ -432,8 +616,8 @@ def _compile_math_group(
                 key=lambda p: int(p.stem.split("_")[1]),
             )
             if len(produced) == len(items):
-                for (k, _), p in zip(items, produced):
-                    out_g[k] = [_save_single_cache(k, p.read_bytes(), pad=1)]
+                for (k, sp), p in zip(items, produced):
+                    out_g[k] = [_save_single_cache(k, p.read_bytes(), pad=1, measure_baseline=(not sp.display))]
                 return out_g, out_e
 
     # Fallback: compile individually so valid spans succeed and bad ones report their error.
@@ -545,7 +729,8 @@ def render_typst_export(
     base_dir: Path | None = None,
 ) -> tuple[Path | None, str | None]:
     """Render a single Typst expression or snippet to an export PNG (optional bg/card)."""
-    spec = TypstSpec(expr=expr, display=display, dpi=dpi, fg=fg, is_snippet=is_snippet)
+    p_hash = hashlib.sha256(preamble.strip().encode("utf-8")).hexdigest()[:16] if preamble.strip() else "default"
+    spec = TypstSpec(expr=expr, display=display, dpi=dpi, fg=fg, is_snippet=is_snippet, preamble_hash=p_hash)
     key = typst_spec_key(spec)
     glyphs, errors = render_typst_batch([spec], preamble=preamble, no_cache=no_cache, theme=theme, base_dir=base_dir)
     gl_list = glyphs.get(key)
@@ -592,6 +777,39 @@ def render_typst_export(
     out_im.save(tmp, format="PNG", compress_level=1, optimize=False)
     os.replace(tmp, out_path)
     return out_path, None
+
+
+def compile_typst_pdf(src_path: Path, out_pdf: Path, *, root: Path | None = None) -> tuple[bool, str]:
+    """Compile a `.typ` note file directly to a printable PDF handout (auto-including shared `preamble.typ`)."""
+    typst_bin = find_typst()
+    if typst_bin is None:
+        return False, "typst executable not found"
+    out_pdf.parent.mkdir(parents=True, exist_ok=True)
+    src_text = src_path.read_text(encoding="utf-8", errors="replace")
+    shared = find_project_preamble(src_path.resolve().parent, "preamble.typ")
+    prelude_parts: list[str] = []
+    if shared and "preamble.typ" not in src_text:
+        prelude_parts.append(shared)
+    if _TYPST_EQ_REF_RE.search(src_text) and "math.equation(numbering" not in src_text and "math.equation(numbering" not in shared:
+        prelude_parts.append('#set math.equation(numbering: "(1)")')
+    use_stdin = bool(prelude_parts)
+    cmd = [typst_bin, "compile", "--format", "pdf"]
+    if root is not None:
+        cmd.extend(["--root", str(root)])
+    cmd.extend(["-" if use_stdin else str(src_path), str(out_pdf)])
+    try:
+        res = subprocess.run(
+            cmd,
+            input=("\n".join(prelude_parts) + "\n" + src_text).encode("utf-8") if use_stdin else None,
+            capture_output=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", errors="replace").strip() if isinstance(res.stderr, bytes) else (res.stderr or "").strip()
+        return False, err or f"typst failed (code {res.returncode})"
+    return True, ""
 
 
 def run_typst_worker(

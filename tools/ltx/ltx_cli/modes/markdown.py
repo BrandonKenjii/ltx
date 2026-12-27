@@ -45,9 +45,9 @@ _ANSI_BG_CLR_RE = re.compile(r"(?:^|;)(?:0|49)(?:;|$)")
 _LEADING_HR_RE = re.compile(r"^([ \t]*)---+[ \t]*(\r?\n|$)")
 _TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{1,}:?(?:\s*\|\s*:?-{1,}:?)*\s*\|?\s*$")
 _TOKEN_PREFIX_CANDIDATES: tuple[str, ...] = ("LTX", "QTX", "ZTX", "XTX", "VTX", "KTX")
-_PUA_TOK_BASE = 0xF0000
-_PUA_TOK_FILL = "\U000FFFFD"
-_PUA_TOK_END = 0xFFFFD
+_PUA_TOK_BASE = 0x100000
+_PUA_TOK_FILL = "\U0010DFF0"
+_PUA_TOK_END = 0x10DFF0
 _PUA_TOK_MAX_IDX = _PUA_TOK_END - _PUA_TOK_BASE - 1
 
 
@@ -298,8 +298,11 @@ def _mask_spans(
     typst_math: list[tuple[int, MathSpan, object]] = []
     typst_fenced: list[tuple[int, FencedDiagramSpan, object]] = []
     if renderer.typst_mode:
-        from ltx_cli.typst import TypstSpec, render_typst_batch, typst_spec_key
+        from ltx_cli.typst import TypstSpec, extract_typst_preamble, find_project_preamble, render_typst_batch, typst_spec_key
+        import hashlib as _hl
 
+        _typ_pre_str = "\n".join(p for p in (find_project_preamble(base_dir, "preamble.typ"), extract_typst_preamble(text)) if p)
+        _typ_pre_hash = _hl.sha256(_typ_pre_str.encode("utf-8")).hexdigest()[:16] if _typ_pre_str else "default"
         for idx, sp in enumerate(math_spans):
             typst_math.append((
                 idx,
@@ -310,6 +313,7 @@ def _mask_spans(
                     dpi=display_dpi if sp.display else inline_dpi,
                     fg=renderer.fg,
                     is_snippet=False,
+                    preamble_hash=_typ_pre_hash,
                 ),
             ))
     else:
@@ -364,8 +368,15 @@ def _mask_spans(
             tikz_glyphs, tikz_errs = renderer.render_tikz_batch(tikz_items, bg=bg_hex, card=False)
         all_typst = [ts for _, _, ts in typst_math] + [ts for _, _, ts in typst_fenced]
         if all_typst:
+            from ltx_cli.typst import extract_typst_preamble, find_project_preamble
+
+            typ_pre_parts = [find_project_preamble(base_dir, "preamble.typ")]
+            if renderer.typst_mode:
+                typ_pre_parts.append(extract_typst_preamble(text))
+            typ_pre = "\n".join(p for p in typ_pre_parts if p)
             typst_glyphs, typst_errs = render_typst_batch(
                 all_typst,  # type: ignore[arg-type]
+                preamble=typ_pre,
                 no_cache=renderer.no_cache,
                 base_dir=base_dir,
             )
@@ -734,6 +745,7 @@ def _emit_styled_lines(
     indent: int,
     center: bool,
     wrap_w: int | None = None,
+    use_placeholders: bool | None = None,
 ) -> str:
     if not replacements:
         return "\n".join(clean_lines) + "\n"
@@ -747,12 +759,18 @@ def _emit_styled_lines(
     def _format_display(rep: _TokenRep) -> str:
         if tm.is_kitty and rep.glyph is not None and rep.png is not None:
             pad_cols = max(0, (box_w - rep.cols) // 2) if center else indent
-            return kitty_image_seq(rep.png, rep.cols, rep.rows, pad_cols=pad_cols, sent_ids=sent_ids)
+            return kitty_image_seq(
+                rep.png, rep.cols, rep.rows, pad_cols=pad_cols, sent_ids=sent_ids,
+                use_placeholders=use_placeholders,
+            )
         return rep.seq
 
     def _format_inline(rep: _TokenRep, tok_txt: str, restore_fg: str) -> str:
         if tm.is_kitty and rep.glyph is not None and rep.png is not None:
-            seq = kitty_image_seq(rep.png, rep.cols, rep.rows, restore_fg=restore_fg, sent_ids=sent_ids)
+            seq = kitty_image_seq(
+                rep.png, rep.cols, rep.rows, restore_fg=restore_fg, sent_ids=sent_ids,
+                use_placeholders=use_placeholders,
+            )
             if len(tok_txt) > rep.cols:
                 seq += " " * (len(tok_txt) - rep.cols)
             return seq
@@ -838,6 +856,8 @@ def render_markdown(
     always_render_md: bool = False,
     theme: dict[str, str] | None = None,
     report_diagram_errors: bool = False,
+    use_placeholders: bool | None = None,
+    typst_doc: bool = False,
 ) -> str:
     should_style_md = always_render_md or tm.is_kitty or sys.stdout.isatty() or collector is not None
     if not should_style_md:
@@ -848,13 +868,24 @@ def render_markdown(
         )
         return rendered
 
+    from ltx_cli.notes import preprocess_markdown_notes, resolve_latex_eq_refs
+
+    if typst_doc or renderer.typst_mode:
+        from ltx_cli.typst import resolve_typst_eq_refs
+
+        text = resolve_typst_eq_refs(text)
+        if not typst_doc:
+            text = preprocess_markdown_notes(text)
+    else:
+        text = resolve_latex_eq_refs(preprocess_markdown_notes(text))
+
     need_render = tm.is_kitty or collector is not None
     wrap_w = _resolve_wrap_width(tm, width)
     fenced_typst: list[FencedDiagramSpan] = []
     if renderer.typst_mode:
         from ltx_cli.typst import scan_fenced_typst, scan_typst_math
 
-        math_spans = scan_typst_math(text)
+        math_spans = scan_typst_math(text, skip_comments=typst_doc)
         fenced_diagrams: list[FencedDiagramSpan] = []
         if render_fenced_math:
             fenced_typst = scan_fenced_typst(text)
@@ -868,8 +899,15 @@ def render_markdown(
     math_ranges = [(sp.start, sp.end) for sp in math_spans]
     img_spans = scan_images(text, base_dir=base_dir, exclude_ranges=math_ranges) if (render_images and need_render) else []
 
+    def _style_body(src_body: str) -> str:
+        if typst_doc:
+            from ltx_cli.typ_ansi import render_typst_ansi
+
+            return render_typst_ansi(src_body, width=wrap_w, theme=theme, is_light=renderer.is_light)
+        return _style_markdown_text(src_body, tm, width, theme=theme, is_light=renderer.is_light)
+
     if not math_spans and not img_spans and not fenced_diagrams and not fenced_typst:
-        styled = _style_markdown_text(text, tm, width, theme=theme, is_light=renderer.is_light)
+        styled = _style_body(text)
         clean_lines = _clean_styled_lines(styled)
         if collector is not None:
             collector.extend(_styled_to_rows(clean_lines, {}, bg_hex, indent, center))
@@ -902,7 +940,7 @@ def render_markdown(
             first_ln = err.splitlines()[0] if err else "compile failed"
             sys.stderr.write(f"{dim}ltx tikz: {first_ln}\x1b[0m\n")
 
-    styled = _style_markdown_text(masked_text, tm, width, theme=theme, is_light=renderer.is_light)
+    styled = _style_body(masked_text)
     clean_lines = _clean_styled_lines(styled)
     if not replacements:
         if collector is not None:
@@ -912,7 +950,9 @@ def render_markdown(
     if collector is not None:
         collector.extend(_styled_to_rows(clean_lines, replacements, bg_hex, indent, center))
 
-    return _emit_styled_lines(clean_lines, replacements, tm, indent, center, wrap_w=wrap_w)
+    return _emit_styled_lines(
+        clean_lines, replacements, tm, indent, center, wrap_w=wrap_w, use_placeholders=use_placeholders,
+    )
 
 
 def run_markdown(
@@ -930,10 +970,16 @@ def run_markdown(
     copy: bool = False,
     card: bool = False,
     theme: dict[str, str] | None = None,
+    watch: bool = False,
+    pager: bool = False,
+    out_path: Path | None = None,
 ) -> int:
+    import time
+
+    file_paths: list[Path] = []
     base_dir: Path | None = None
+    is_typ_file = False
     if inputs and list(inputs) != ["-"]:
-        chunks: list[str] = []
         for fp in inputs:
             pth = Path(fp)
             if not pth.is_file():
@@ -941,33 +987,88 @@ def run_markdown(
                 return 1
             if base_dir is None:
                 base_dir = pth.resolve().parent
-            chunks.append(pth.read_text(encoding="utf-8", errors="replace"))
-        content = "\n".join(chunks)
+            file_paths.append(pth)
+        is_typ_file = all(p.suffix.lower() == ".typ" for p in file_paths)
+        content = "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in file_paths)
     else:
         content = sys.stdin.read()
 
-    scene = DocumentScene()
-    rendered = render_markdown(
-        content, renderer, tm, inline_dpi, display_dpi, bg_hex, indent, center, width,
-        collector=scene.items if copy else None,
-        base_dir=base_dir,
-        theme=theme,
-    )
-    sys.stdout.write(rendered)
-    sys.stdout.flush()
+    # Export .typ note straight to printable PDF when `-o note.pdf` is passed.
+    if out_path is not None and out_path.suffix.lower() == ".pdf" and is_typ_file and len(file_paths) == 1:
+        from ltx_cli.typst import compile_typst_pdf
 
-    if copy:
-        pal = theme if theme is not None else load_theme()
-        font_path, cell_pct = _term_font_args(renderer)
-        ok, msg = copy_scene_to_clipboard(
-            scene, tm, pal, fg=renderer.fg, bg_hex=bg_hex, card=card,
-            baseline_ratio=renderer.baseline_ratio,
-            term_font_path=font_path, cell_height_pct=cell_pct,
-            renderer=renderer,
-        )
-        if ok:
-            sys.stderr.write(f"{msg}\n")
-        else:
-            sys.stderr.write(f"{prog}: {msg}\n")
+        ok, err = compile_typst_pdf(file_paths[0], out_path, root=base_dir)
+        if not ok:
+            sys.stderr.write(f"{prog}: {err}\n")
             return 1
-    return 0
+        sys.stderr.write(f"Saved {out_path}\n")
+        return 0
+
+    r_use = renderer.with_typst(True) if is_typ_file else renderer
+
+    if pager and sys.stdout.isatty():
+        from ltx_cli.modes.pager import run_pager
+
+        title = file_paths[0].name if file_paths else "ltx"
+        return run_pager(
+            lambda cur_tm: render_markdown(
+                content, r_use, cur_tm, inline_dpi, display_dpi, bg_hex, indent, center, width,
+                base_dir=base_dir, theme=theme, use_placeholders=True, typst_doc=is_typ_file,
+            ),
+            tm, theme or load_theme(), title=title,
+        )
+
+    def _emit_once(text_now: str, *, clear: bool) -> int:
+        scene = DocumentScene()
+        rendered = render_markdown(
+            text_now, r_use, tm, inline_dpi, display_dpi, bg_hex, indent, center, width,
+            collector=scene.items if copy else None,
+            base_dir=base_dir,
+            theme=theme,
+            typst_doc=is_typ_file,
+        )
+        if clear:
+            sys.stdout.write("\x1b[2J\x1b[3J\x1b[H")
+        sys.stdout.write(rendered)
+        sys.stdout.flush()
+        if copy:
+            pal = theme if theme is not None else load_theme()
+            font_path, cell_pct = _term_font_args(r_use)
+            ok, msg = copy_scene_to_clipboard(
+                scene, tm, pal, fg=r_use.fg, bg_hex=bg_hex, card=card,
+                baseline_ratio=r_use.baseline_ratio,
+                term_font_path=font_path, cell_height_pct=cell_pct,
+                renderer=r_use,
+            )
+            if ok:
+                sys.stderr.write(f"{msg}\n")
+            else:
+                sys.stderr.write(f"{prog}: {msg}\n")
+                return 1
+        return 0
+
+    if watch and file_paths:
+        mtimes = {p: p.stat().st_mtime_ns for p in file_paths}
+        _emit_once(content, clear=True)
+        pal = theme or load_theme()
+        dim = ansi_fg(pal.get("FG_DARK", "#7d8b82"))
+        sys.stderr.write(f"{dim}Watching {', '.join(p.name for p in file_paths)}… (Ctrl+C to stop)\x1b[0m\n")
+        try:
+            while True:
+                time.sleep(0.3)
+                changed = False
+                for p in file_paths:
+                    try:
+                        mt = p.stat().st_mtime_ns
+                    except OSError:
+                        continue
+                    if mt != mtimes.get(p):
+                        mtimes[p] = mt
+                        changed = True
+                if changed:
+                    new_content = "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in file_paths)
+                    _emit_once(new_content, clear=True)
+        except KeyboardInterrupt:
+            return 0
+
+    return _emit_once(content, clear=False)

@@ -187,6 +187,9 @@ function M.render_typst(code, opts, cb)
   if opts.cell_height ~= nil then
     args.cell_height = opts.cell_height
   end
+  if type(opts.preamble) == "string" and opts.preamble ~= "" then
+    args.preamble = opts.preamble
+  end
   request_render("typst", args, { kind = "typst", title = title, dpi = args.dpi }, cb)
 end
 

@@ -11,8 +11,26 @@ local uv = vim.uv or vim.loop
 local M = {}
 
 local states = state.states
+local diag_ns = vim.api.nvim_create_namespace("ltx.inline.diagnostics")
 local snacks_warned = false
 local schedule_refresh ---@type fun(buf: integer, delay_ms?: integer)
+
+local function sync_diagnostics(src_buf, diags)
+  if not vim.api.nvim_buf_is_valid(src_buf) then
+    return
+  end
+  local list = {} ---@type vim.Diagnostic[]
+  for _, d in pairs(diags or {}) do
+    list[#list + 1] = d
+  end
+  vim.diagnostic.set(diag_ns, src_buf, list, { virtual_text = { prefix = "ltx: " }, signs = false })
+end
+
+local function clear_diagnostics(src_buf)
+  if vim.api.nvim_buf_is_valid(src_buf) then
+    vim.diagnostic.reset(diag_ns, src_buf)
+  end
+end
 
 local function warn_snacks_once()
   if
@@ -32,13 +50,14 @@ local function warn_snacks_once()
   end
 end
 
-local function collect_wanted(src_buf, spans, tex_preamble, sz, cfg, win_text_w, vis_from, vis_to, max_width_override)
+local function collect_wanted(src_buf, spans, tex_preamble, typ_preamble, sz, cfg, win_text_w, vis_from, vis_to, max_width_override)
   local cfg_max_cols = max_width_override or cfg.inline.max_width or 80
   local wanted = {} ---@type table<string, LtxWantedSpan>
   local wanted_list = {} ---@type LtxWantedSpan[]
   for _, span in ipairs(spans) do
     if span.kind == "latex" or span.kind == "tikz" or span.kind == "typst" then
       local src = span.text
+      local preamble = ""
       if
         span.kind == "tikz"
         and tex_preamble ~= ""
@@ -46,10 +65,12 @@ local function collect_wanted(src_buf, spans, tex_preamble, sz, cfg, win_text_w,
         and not src:find("\\begin{document}", 1, true)
       then
         src = tex_preamble .. "\n" .. src
+      elseif span.kind == "typst" and typ_preamble ~= "" then
+        preamble = typ_preamble
       end
       local layout = state.span_layout(src_buf, span)
       local span_max_cols = math.min(cfg_max_cols, math.max(8, win_text_w - layout.indent - 1))
-      local ckey = state.content_key(span, src, sz, cfg)
+      local ckey = state.content_key(span, preamble ~= "" and (preamble .. "\n" .. src) or src, sz, cfg)
       local key = state.span_key(span, ckey)
       if not wanted[key] then
         local entry = {
@@ -57,6 +78,7 @@ local function collect_wanted(src_buf, spans, tex_preamble, sz, cfg, win_text_w,
           content_key = ckey,
           span = span,
           src = src,
+          preamble = preamble,
           layout = layout,
           max_cols = span_max_cols,
           visible = span.end_row >= vis_from and span.start_row <= vis_to,
@@ -130,7 +152,25 @@ local function request_span(buf, src_buf, st, w, tick, max_rows, sz, cfg)
     item.pending = false
     if err or not res or not res.path then
       cur.items[w.key] = nil
+      if err and err ~= "" then
+        cur.diagnostics = cur.diagnostics or {}
+        local first_line = tostring(err):match("^([^\r\n]+)") or tostring(err)
+        cur.diagnostics[w.key] = {
+          lnum = math.max(0, w.span.start_row - 1),
+          end_lnum = math.max(0, w.span.end_row - 1),
+          col = math.max(0, w.span.start_col),
+          end_col = math.max(0, w.span.end_col),
+          severity = vim.diagnostic.severity.WARN,
+          source = "ltx",
+          message = first_line:sub(1, 160),
+        }
+        sync_diagnostics(src_buf, cur.diagnostics)
+      end
       return
+    end
+    if cur.diagnostics and cur.diagnostics[w.key] then
+      cur.diagnostics[w.key] = nil
+      sync_diagnostics(src_buf, cur.diagnostics)
     end
     if vim.api.nvim_buf_get_changedtick(src_buf) ~= tick then
       cur.items[w.key] = nil
@@ -178,6 +218,7 @@ local function request_span(buf, src_buf, st, w, tick, max_rows, sz, cfg)
       title = w.span.title or "Typst",
       scale = cfg.scale,
       cell_height = sz.cell_height,
+      preamble = (w.preamble and w.preamble ~= "") and w.preamble or nil,
     }
     if cfg.typst_dpi then
       req_opts.dpi = cfg.typst_dpi
@@ -241,9 +282,22 @@ function M.refresh(buf)
   })
 
   local tex_preamble = scan.tex_preamble_for_buf(src_buf)
+  local typ_preamble = vim.bo[src_buf].filetype == "typst" and scan.typst_preamble_for_buf(src_buf) or ""
   local sz = display.term_size()
   local max_rows = st.max_height or cfg.inline.max_height or 24
-  local wanted, wanted_list = collect_wanted(src_buf, spans, tex_preamble, sz, cfg, win_text_w, vis_from, vis_to, st.max_width)
+  local wanted, wanted_list = collect_wanted(src_buf, spans, tex_preamble, typ_preamble, sz, cfg, win_text_w, vis_from, vis_to, st.max_width)
+  if st.diagnostics then
+    local changed = false
+    for dk in pairs(st.diagnostics) do
+      if not wanted[dk] then
+        st.diagnostics[dk] = nil
+        changed = true
+      end
+    end
+    if changed then
+      sync_diagnostics(src_buf, st.diagnostics)
+    end
+  end
   local reusable, to_drop = partition_stale(st, wanted)
 
   -- Group latex first so the worker's micro-batcher compiles all fast-path math in one pass.
@@ -446,6 +500,7 @@ function M.disable(buf)
     end
   end
   conceal.restore_level(st)
+  clear_diagnostics(st.source_buf or buf)
   states[buf] = nil
   display.clear_buffer(buf)
 end

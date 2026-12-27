@@ -10,4 +10,6 @@ return {
   extract_tex_preamble = preamble.extract_tex_preamble,
   tex_preamble_for_buf = preamble.tex_preamble_for_buf,
   with_tex_preamble = preamble.with_tex_preamble,
+  extract_typst_preamble = preamble.extract_typst_preamble,
+  typst_preamble_for_buf = preamble.typst_preamble_for_buf,
 }

@@ -108,11 +108,15 @@ local function slice_lines(lines, start_l, start_col1, end_l, end_col1)
   if end_l == start_l then
     return vim.trim(lines[start_l]:sub(start_col1, end_col1))
   end
+  local in_bq = lines[start_l]:sub(1, math.max(0, start_col1 - 1)):match("^%s*>") ~= nil
+  local function strip_bq(s)
+    return in_bq and (s:gsub("^%s*>+%s?", "")) or s
+  end
   local parts = { lines[start_l]:sub(start_col1) }
   for m = start_l + 1, end_l - 1 do
-    parts[#parts + 1] = lines[m]
+    parts[#parts + 1] = strip_bq(lines[m])
   end
-  parts[#parts + 1] = lines[end_l]:sub(1, end_col1)
+  parts[#parts + 1] = strip_bq(lines[end_l]:sub(1, end_col1))
   return vim.trim(table.concat(parts, "\n"))
 end
 
@@ -538,6 +542,34 @@ function M.find_spans(lines, opts)
     local line = lines[lidx]
     if is_tex_ft and M.is_tex_comment(line) then
       lidx = lidx + 1
+    elseif is_typst_ft and not in_block_comment and (
+      line:match("^%s*#let%s+")
+      or line:match("^%s*#import%s+")
+      or line:match("^%s*#show%s+")
+      or line:match("^%s*#set%s+math%.")
+    ) then
+      local balance = 0
+      for _, ch in ipairs({ "(", "{", "[" }) do
+        local _, o = line:gsub("%" .. ch, "")
+        balance = balance + o
+      end
+      for _, ch in ipairs({ ")", "}", "]" }) do
+        local _, c = line:gsub("%" .. ch, "")
+        balance = balance - c
+      end
+      lidx = lidx + 1
+      while balance > 0 and lidx <= n do
+        local nxt = lines[lidx]
+        for _, ch in ipairs({ "(", "{", "[" }) do
+          local _, o = nxt:gsub("%" .. ch, "")
+          balance = balance + o
+        end
+        for _, ch in ipairs({ ")", "}", "]" }) do
+          local _, c = nxt:gsub("%" .. ch, "")
+          balance = balance - c
+        end
+        lidx = lidx + 1
+      end
     else
       local fence_marks, fence_info = nil, nil
       if not in_block_comment then

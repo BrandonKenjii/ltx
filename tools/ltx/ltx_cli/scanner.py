@@ -15,6 +15,7 @@ _MATH_AFTER_NUM_RE = re.compile(
     r"(?:\s*[+\-*/=<>\\^_~|&]|[,:;]\s*(?:\d|\\|\.\.\.|[a-zA-Z](?:\s*[,;:=<>+\-*/^_$]|$)))"
 )
 _BLANK_LINE_RE = re.compile(r"\n[ \t]*\n")
+_BQ_LINE_PREFIX_RE = re.compile(r"^[ \t]*(?:>[ \t]*)+")
 _MACRO_LINE_RE = re.compile(
     r"^\\(?:newcommand|renewcommand|providecommand|DeclareMathOperator|DeclarePairedDelimiter)\b"
 )
@@ -162,13 +163,24 @@ def _find_matching_env_end(plain: str, env_name: str, search_start: int) -> int:
     return -1
 
 
+def _clean_multiline_math(plain: str, open_pos: int, inner: str) -> str:
+    """Strip Markdown blockquote `>` prefixes on continuation lines when a multi-line span is inside a blockquote."""
+    if "\n" not in inner:
+        return inner.strip()
+    ls = plain.rfind("\n", 0, open_pos) + 1
+    if not _BQ_LINE_PREFIX_RE.match(plain[ls:open_pos]):
+        return inner.strip()
+    cleaned = [_BQ_LINE_PREFIX_RE.sub("", ln) for ln in inner.splitlines()]
+    return "\n".join(cleaned).strip()
+
+
 def _scan_backslash_math(plain: str, i: int) -> tuple[MathSpan | None, int]:
     nxt = plain[i + 1]
     if nxt in ("[", "("):
         close_tok = r"\]" if nxt == "[" else r"\)"
         found = _find_unescaped(plain, close_tok, i + 2, 2)
         if found != -1:
-            inner = plain[i + 2 : found].strip()
+            inner = _clean_multiline_math(plain, i, plain[i + 2 : found])
             if inner:
                 return MathSpan(i, found + 2, inner, display=(nxt == "[")), found + 2
         return None, i + 1
@@ -180,7 +192,8 @@ def _scan_backslash_math(plain: str, i: int) -> tuple[MathSpan | None, int]:
             k = _find_matching_env_end(plain, em.group(1), em.end())
             if k != -1:
                 end_pos = k + len(end_tok)
-                return MathSpan(i, end_pos, plain[i:end_pos].strip(), display=True, is_env=True), end_pos
+                inner = _clean_multiline_math(plain, i, plain[i:end_pos])
+                return MathSpan(i, end_pos, inner, display=True, is_env=True), end_pos
     return None, i + 1
 
 
@@ -194,7 +207,7 @@ def _scan_dollar_math(plain: str, i: int) -> tuple[MathSpan | None, int]:
     if dlen == 2:
         found = _find_closing_double_dollar(plain, j)
         if found != -1:
-            inner = plain[j:found].strip()
+            inner = _clean_multiline_math(plain, i, plain[j:found])
             if inner:
                 return MathSpan(i, found + 2, inner, display=True), found + 2
         return None, j

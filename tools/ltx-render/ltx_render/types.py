@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from ltx_render.constants import ENV_BEGIN_RE, MATH_ENVS, VERSION
 from ltx_render.util import sanitize_expr
+
+_TAG_CMD_RE = re.compile(r"\\tag\*?\s*\{")
 
 
 @dataclass(frozen=True)
@@ -40,6 +43,8 @@ def wrap_preview(spec: RenderSpec) -> str:
     if spec.is_env:
         return f"\\begin{{preview}}\\begin{{varwidth}}{{44em}}{expr}\\end{{varwidth}}\\end{{preview}}"
     if spec.display:
+        if _TAG_CMD_RE.search(expr):
+            return f"\\begin{{preview}}\\begin{{varwidth}}{{44em}}\\begin{{equation*}}{expr}\\end{{equation*}}\\end{{varwidth}}\\end{{preview}}"
         return f"\\begin{{preview}}$\\displaystyle {expr}$\\end{{preview}}"
     return f"\\begin{{preview}}${expr}$\\end{{preview}}"
 

@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ltx — Inline LaTeX, Typst &amp; TikZ Renderer for Kitty Terminal and Neovim</title>
-  <meta name="description" content="ltx (v0.2.0, MIT) renders theme-synced LaTeX, Typst, and TikZ math and diagrams inline in Kitty terminals and Neovim with optical font/baseline matching, Markdown viewing, Ask AI mode, PNG/SVG/PDF export, and GPG-signed APT and Pacman repositories.">
-  <meta name="keywords" content="ltx, LaTeX terminal renderer, Typst terminal renderer, TikZ terminal renderer, Kitty graphics protocol, Neovim LaTeX preview, Neovim Typst preview, ltx.nvim, texcat, texmd, ltx-render, inline math terminal, PGFPlots, CircuiTikZ, Ghostty math">
+  <title>ltx — Math &amp; Science Note-Taking for Kitty Terminal and Neovim (LaTeX, Typst &amp; TikZ)</title>
+  <meta name="description" content="ltx is a theme-synced math and science note-taking toolkit for Kitty terminals and Neovim supporting LaTeX, Typst, and TikZ with baseline-aligned inline math, Obsidian-style callouts and wikilinks, equation numbering, live watch, searchable pager, Ask AI study mode, and signed Linux packages.">
+  <meta name="keywords" content="ltx, terminal note taking, math note taking, Neovim note taking, LaTeX notes terminal, Typst notes terminal, TikZ diagrams, Obsidian Markdown terminal, Kitty graphics protocol, ltx.nvim, texcat, texmd, lecture notes, inline math, study flashcards">
   <meta name="author" content="Brandon">
   <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
   <link rel="canonical" href="https://brandonkenjii.github.io/ltx/">
@@ -424,6 +424,7 @@
       <nav aria-label="Primary">
         <ul>
           <li><a href="#tools">Tools</a></li>
+          <li><a href="guide.html">Guide</a></li>
           <li><a href="#typst">Typst</a></li>
           <li><a href="#install">Install</a></li>
           <li><a href="#usage">Usage</a></li>
@@ -440,18 +441,19 @@
     <section id="top" class="hero" style="border-top:none">
       <div class="wrap">
         <span class="badge">MIT License · Linux · Kitty Graphics Protocol · Neovim 0.10+</span>
-        <h1>Theme-synced LaTeX, Typst &amp; TikZ right inside your terminal.</h1>
+        <h1>Math &amp; science note-taking right inside your terminal and Neovim.</h1>
         <p class="lead">
-          <code>ltx</code> is a modular suite of fast, optical-font-matched rendering tools that display LaTeX equations, Typst math and snippets, and TikZ diagrams inline in Kitty-compatible terminals and Neovim—with interactive REPL, Markdown viewing, Ask AI mode, and signed Linux packages.
+          <code>ltx</code> is a fast, theme-synced note-taking and typesetting toolkit for Kitty-compatible terminals and Neovim. Write lecture notes in Markdown, LaTeX, or Typst with optical-baseline inline math, TikZ diagrams, Obsidian-style callouts and wikilinks, equation numbering, live watch, searchable pager, and AI-assisted study tools.
         </p>
 
         <div class="answer-box" role="note" aria-label="Quick answer">
           <strong class="kicker">Quick Summary</strong>
-          <strong>What is ltx?</strong> <code>ltx</code> is an open-source (MIT) CLI toolkit and Neovim plugin (<code class="inline-code">ltx.nvim</code>) that renders LaTeX, Typst (<code class="inline-code">--typst</code> / <code class="inline-code">.typ</code>), and TikZ/PGFPlots/CircuiTikZ/Forest diagrams as crisp, transparent, theme-colored PNGs aligned to your terminal font's measured baseline. It ships via GPG-signed Arch Linux (<code class="inline-code">pacman</code>) and Debian/Ubuntu (<code class="inline-code">apt</code>) repositories hosted directly on this site.
+          <strong>What is ltx?</strong> <code>ltx</code> is an open-source (MIT) math and science note-taking toolset for Linux terminals and Neovim (<code class="inline-code">ltx.nvim</code>). It renders LaTeX, Typst (<code class="inline-code">--typst</code> / <code class="inline-code">.typ</code>), and TikZ/PGFPlots/CircuiTikZ/Forest diagrams aligned to your terminal font's exact baseline—complete with course/vault shared preambles, callouts, wikilinks, equation labels, <code class="inline-code">--pager</code>, <code class="inline-code">--watch</code>, PDF export for Typst notes, and Ask AI study commands (<code class="inline-code">:save-note</code>, <code class="inline-code">:quiz</code>, <code class="inline-code">:cards</code>).
         </div>
 
         <div class="cta-row">
           <a class="btn primary" href="#install">Install ltx</a>
+          <a class="btn" href="guide.html">Note-Taking Guide</a>
           <a class="btn" href="https://github.com/BrandonKenjii/ltx/releases/tag/v0.2.0">Download v0.2.0</a>
           <a class="btn" href="llms-full.txt">Read llms-full.txt</a>
           <a class="btn" href="https://github.com/BrandonKenjii/ltx">View Source</a>
@@ -537,8 +539,12 @@
             <p>Correctly renders numeric-start inline math like <code>$1 = -1$</code>, <code>$2 + 2 = 4$</code>, <code>$1, 2$</code>, and <code>$1:2$</code> while keeping currency values like <code>$5</code>, <code>$5 and $10</code>, and <code>$1,000$</code> literal—in both <code>ltx</code> and <code>ltx.nvim</code>.</p>
           </article>
           <article class="card">
-            <h3>Ask AI Mode (<code>--ai</code> / <code>:ai</code>)</h3>
-            <p>Forwards prompts to <code>agy</code>, <code>claude</code>, <code>gemini</code>, <code>codex</code>, <code>opencode</code>, or any custom CLI agent with session continuity—rendering Markdown, LaTeX or Typst math, TikZ diagrams, and Typst snippets inline.</p>
+            <h3>Note-Taking Ready Markdown &amp; Typst</h3>
+            <p>Supports YAML frontmatter cards, Obsidian callouts (<code>&gt; [!DEFINITION]</code>, <code>&gt; [!THEOREM]</code>, <code>&gt; [!NOTE]</code>), task checkboxes, <code>[[wikilinks]]</code>, styled <code>.typ</code> notes, equation numbering (<code>\label</code>/<code>\eqref</code>, <code>&lt;eq:...&gt;</code>/<code>@eq:...</code>), and printable <code>.typ</code> → PDF export.</p>
+          </article>
+          <article class="card">
+            <h3>Ask AI Study Mode (<code>--ai</code> / <code>:ai</code>)</h3>
+            <p>Forwards prompts to <code>agy</code>, <code>claude</code>, <code>gemini</code>, <code>codex</code>, <code>opencode</code>, or any custom CLI agent—save responses straight into notes (<code>:save-note</code> / <code>:append</code>) or generate rendered <code>:quiz</code> and <code>:cards</code> flashcards from your files.</p>
           </article>
           <article class="card">
             <h3>Safe by Default</h3>
@@ -760,6 +766,7 @@ tikz -o figure.svg diagram.tikz</code></pre>
         <h2>Machine-Readable &amp; Package Index</h2>
         <p class="sub">Direct links for AI search engines, retrieval agents, and Linux package managers:</p>
         <div class="grid">
+          <a class="card" href="guide.html"><h3>Note-Taking Guide</h3><p>Complete walkthrough of Markdown, Typst, --pager, --watch, preambles, AI study commands, and ltx.nvim.</p></a>
           <a class="card" href="llms.txt"><h3>llms.txt</h3><p>Concise LLM-friendly overview and key links (llmstxt.org format).</p></a>
           <a class="card" href="llms-full.txt"><h3>llms-full.txt</h3><p>Complete plain-Markdown documentation in a single fetchable file.</p></a>
           <a class="card" href="sitemap.xml"><h3>sitemap.xml</h3><p>XML sitemap for search and AI indexing crawlers.</p></a>
@@ -773,6 +780,7 @@ tikz -o figure.svg diagram.tikz</code></pre>
     <div class="wrap">
       <div><strong>ltx v0.2.0</strong> · MIT License · Built by <a href="https://github.com/BrandonKenjii">BrandonKenjii</a></div>
       <div class="footer-links">
+        <a href="guide.html">Note-Taking Guide</a>
         <a href="https://github.com/BrandonKenjii/ltx">GitHub Repository</a>
         <a href="https://github.com/BrandonKenjii/ltx/releases">Releases</a>
         <a href="apt/">APT Repo</a>

@@ -119,8 +119,11 @@ def render_text_chunk(
     typst_errors: dict[str, str] = {}
 
     if renderer.typst_mode:
-        from ltx_cli.typst import TypstSpec, render_typst_batch, typst_spec_key
+        from ltx_cli.typst import TypstSpec, extract_typst_preamble, find_project_preamble, render_typst_batch, typst_spec_key
+        import hashlib as _hl
 
+        _typ_pre_str = "\n".join(p for p in (find_project_preamble(base_dir, "preamble.typ"), extract_typst_preamble(plain)) if p)
+        _typ_pre_hash = _hl.sha256(_typ_pre_str.encode("utf-8")).hexdigest()[:16] if _typ_pre_str else "default"
         for s_idx, sp in enumerate(spans):
             ts = TypstSpec(
                 expr=sp.expr,
@@ -128,6 +131,7 @@ def render_text_chunk(
                 dpi=display_dpi if sp.display else inline_dpi,
                 fg=renderer.fg,
                 is_snippet=False,
+                preamble_hash=_typ_pre_hash,
             )
             typst_specs.append(ts)
             typst_math_idx[s_idx] = ts
@@ -171,8 +175,15 @@ def render_text_chunk(
         renderer.render_tikz_batch(tikz_items, bg=bg_hex, card=False) if tikz_items else ({}, {})
     )
     if typst_specs:
+        from ltx_cli.typst import extract_typst_preamble, find_project_preamble
+
+        typ_pre_parts = [find_project_preamble(base_dir, "preamble.typ")]
+        if renderer.typst_mode:
+            typ_pre_parts.append(extract_typst_preamble(plain))
+        typ_pre = "\n".join(p for p in typ_pre_parts if p)
         typst_glyphs, typst_errors = render_typst_batch(  # type: ignore[assignment]
             typst_specs,  # type: ignore[arg-type]
+            preamble=typ_pre,
             no_cache=renderer.no_cache,
             base_dir=base_dir,
         )
@@ -661,11 +672,25 @@ def run_filter(
     copy: bool = False,
     card: bool = False,
     theme: dict[str, str] | None = None,
+    watch: bool = False,
+    pager: bool = False,
+    out_path: Path | None = None,
 ) -> int:
+    import time
+
     pal = theme if theme is not None else load_theme()
     scene = DocumentScene()
     scene_renderer = renderer
     had_err = False
+
+    def _prepare_text(raw_text: str, r_use: RemoteRenderer) -> str:
+        if r_use.typst_mode:
+            from ltx_cli.typst import resolve_typst_eq_refs
+
+            return resolve_typst_eq_refs(raw_text)
+        from ltx_cli.notes import resolve_latex_eq_refs
+
+        return resolve_latex_eq_refs(raw_text)
 
     def _emit_chunk(
         raw_text: str,
@@ -674,19 +699,89 @@ def run_filter(
         base_dir: Path | None = None,
         *,
         typst_comments: bool = False,
+        clear: bool = False,
     ) -> None:
         nonlocal had_err
         collector = scene.items if copy else None
+        prepared = _prepare_text(raw_text, r_use)
         rendered, _, errs = render_text_chunk(
-            raw_text, r_use, tm, inline_dpi, display_dpi, bg_hex, indent, center, strict,
+            prepared, r_use, tm, inline_dpi, display_dpi, bg_hex, indent, center, strict,
             collector=collector, base_dir=base_dir, typst_comments=typst_comments,
         )
+        if clear:
+            sys.stdout.write("\x1b[2J\x1b[3J\x1b[H")
         sys.stdout.write(rendered)
         sys.stdout.flush()
         for e in errs:
             had_err = True
             prefix = f"{prog}: {label}: " if label else f"{prog}: "
             sys.stderr.write(f"{prefix}{e}\n")
+
+    # Single-file PDF export for `.typ` notes (`ltx -f -o notes.pdf notes.typ`)
+    if out_path is not None and out_path.suffix.lower() == ".pdf" and inputs and len(inputs) == 1 and inputs[0] != "-":
+        pth = Path(inputs[0])
+        if pth.is_file() and pth.suffix.lower() == ".typ":
+            from ltx_cli.typst import compile_typst_pdf
+
+            ok, err = compile_typst_pdf(pth, out_path, root=pth.resolve().parent)
+            if not ok:
+                sys.stderr.write(f"{prog}: {err}\n")
+                return 1
+            sys.stderr.write(f"Saved {out_path}\n")
+            return 0
+
+    if pager and inputs and len(inputs) == 1 and inputs[0] != "-" and sys.stdout.isatty():
+        pth = Path(inputs[0])
+        if not pth.is_file():
+            sys.stderr.write(f"{prog}: {inputs[0]}: No such file\n")
+            return 1
+        raw = pth.read_text(encoding="utf-8", errors="replace")
+        is_typ = pth.suffix.lower() == ".typ"
+        r_use = renderer.with_typst(True) if is_typ else renderer
+        if not is_typ and (tex_mode or pth.suffix.lower() == ".tex"):
+            macros, raw = extract_tex_preamble(raw)
+            if macros:
+                r_use = renderer.with_preamble(macros)
+        from ltx_cli.modes.pager import run_pager
+
+        prepared = _prepare_text(raw, r_use)
+        return run_pager(
+            lambda cur_tm: render_text_chunk(
+                prepared, r_use, cur_tm, inline_dpi, display_dpi, bg_hex, indent, center, strict,
+                base_dir=pth.resolve().parent, use_placeholders=True,
+                typst_comments=is_typ or r_use.typst_mode,
+            )[0],
+            tm, pal, title=pth.name,
+        )
+
+    if watch and inputs and len(inputs) == 1 and inputs[0] != "-":
+        pth = Path(inputs[0])
+        if not pth.is_file():
+            sys.stderr.write(f"{prog}: {inputs[0]}: No such file\n")
+            return 1
+        last_mt = -1
+        dim = "\x1b[38;2;125;139;130m"
+        try:
+            while True:
+                try:
+                    mt = pth.stat().st_mtime_ns
+                except OSError:
+                    time.sleep(0.3)
+                    continue
+                if mt != last_mt:
+                    last_mt = mt
+                    raw = pth.read_text(encoding="utf-8", errors="replace")
+                    is_typ = pth.suffix.lower() == ".typ"
+                    r_use = renderer.with_typst(True) if is_typ else renderer
+                    if not is_typ and (tex_mode or pth.suffix.lower() == ".tex"):
+                        macros, raw = extract_tex_preamble(raw)
+                        if macros:
+                            r_use = renderer.with_preamble(macros)
+                    _emit_chunk(raw, r_use, label=inputs[0], base_dir=pth.resolve().parent, typst_comments=is_typ or r_use.typst_mode, clear=True)
+                    sys.stderr.write(f"{dim}Watching {pth.name}… (Ctrl+C to stop)\x1b[0m\n")
+                time.sleep(0.3)
+        except KeyboardInterrupt:
+            return 0
 
     if not inputs or list(inputs) == ["-"]:
         if tex_mode:
