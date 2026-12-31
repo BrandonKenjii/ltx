@@ -15,7 +15,7 @@ from typing import Any
 
 from ltx_render.constants import BASELINE_RATIO, CACHE_DIR, FONT_CACHE_VERSION, HOME
 from ltx_render.fonts import AUTO_FONT_ORDER, MATH_FONTS, MathFont, available_math_fonts
-from ltx_render.util import atomic_tmp, clamp, get_pil, stat_sig
+from ltx_render.util import atomic_write_text, clamp, get_pil, stat_sig
 
 _KITTY_LEN_RE = re.compile(r"^([+-]?\d+(?:\.\d+)?)\s*(%|px|pt)?$")
 _KITTY_FAMILY_RE = re.compile(r'\bfamily=(?:"([^"]+)"|\'([^\']+)\'|(\S+))')
@@ -49,6 +49,12 @@ DEFAULT_TERM_FONT = TermFontMetrics(
 
 _term_cache_lock = threading.Lock()
 _term_cache_entry: tuple[object, TermFontMetrics] | None = None
+
+
+def clear_term_cache() -> None:
+    global _term_cache_entry
+    with _term_cache_lock:
+        _term_cache_entry = None
 
 _lut_lock = threading.Lock()
 _weight_luts: dict[int, list[int]] = {}
@@ -151,7 +157,7 @@ def _parse_ghostty_font_conf(conf_path: Path) -> tuple[str | None, float, float,
             if not ln or ln.startswith("#") or "=" not in ln:
                 continue
             k, v = (x.strip() for x in ln.split("=", 1))
-            if k == "font-family" and v:
+            if k == "font-family" and v and family is None:
                 family = v.strip("\"'")
             elif k == "adjust-cell-height" and v:
                 m = _PCT_RE.match(v)
@@ -277,7 +283,7 @@ def _read_metrics_cache(
         if isinstance(data, dict) and data.get("v") == FONT_CACHE_VERSION and data.get("sig") == sig_json:
             fp = data.get("path")
             fsig = data.get("font_sig")
-            if (not fp) or (list(stat_sig(Path(fp)) or ()) == fsig):
+            if fp and list(stat_sig(Path(fp)) or ()) == fsig:
                 return TermFontMetrics(
                     family=str(data["family"]),
                     path=fp,
@@ -311,9 +317,12 @@ def _write_metrics_cache(cache_file: Path, sig_json: list[object], result: TermF
             "baseline_shift_pct": result.baseline_shift_pct,
             "detected": result.detected,
         }
-        tmp = atomic_tmp(CACHE_DIR, "font_metrics", "json")
-        tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-        os.replace(tmp, cache_file)
+        atomic_write_text(
+            cache_file,
+            json.dumps(payload, separators=(",", ":")),
+            stem="font_metrics",
+            ext="json",
+        )
     except OSError:
         pass
 
@@ -351,7 +360,8 @@ def load_term_font_metrics() -> TermFontMetrics:
     font_path = _locate_font_file(fam)
     measured = _measure_font_file(font_path, cell_pct, base_pct) if font_path else None
     result = measured if measured is not None else DEFAULT_TERM_FONT
-    _write_metrics_cache(cache_file, sig_json, result)
+    if result.detected:
+        _write_metrics_cache(cache_file, sig_json, result)
     with _term_cache_lock:
         _term_cache_entry = (sig, result)
     return result
@@ -397,7 +407,7 @@ def _select_math_font(
 
 def _compute_weight(weight_arg: float | None, term: TermFontMetrics, chosen: MathFont, is_light: bool) -> float:
     if weight_arg is not None:
-        return round(clamp(weight_arg, 0.7, 2.0), 3)
+        return round(weight_arg, 3)
     ratio = term.stroke_ratio / max(0.03, chosen.stroke_ratio)
     if ratio <= 1.05:
         return 1.0
@@ -425,7 +435,7 @@ def resolve_optical_profile(
         return None, err
 
     if not optical:
-        w = round(clamp(weight_arg, 0.7, 2.0), 3) if weight_arg is not None else 1.0
+        w = round(weight_arg, 3) if weight_arg is not None else 1.0
         return OpticalProfile(
             font=chosen,
             term=term,

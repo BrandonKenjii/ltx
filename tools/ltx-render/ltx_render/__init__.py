@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-__version__ = "0.2.0"
+from ltx_render.constants import VERSION
 
-# Cache-format version (bump to invalidate ~/.cache/ltx PNGs); unrelated to the release version.
-VERSION = 2
+__version__ = "0.2.0"
 
 __all__ = ["VERSION", "__version__"]

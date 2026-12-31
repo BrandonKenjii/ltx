@@ -89,12 +89,16 @@ def resolve_image_path(raw: str, base_dir: Path | None = None) -> Path | None:
             candidates_str.append(decoded)
 
     for cand in candidates_str:
-        # Strip optional fragment/query on markdown links like foo.png#... or foo.png?v=1
+        # Strip optional fragment/query only in the basename segment (never truncate dirs like `C#/fig.png?v=1`).
         clean = cand
         if Path(clean).suffix.lower() not in _IMAGE_EXTS:
+            last_sep = max(clean.rfind("/"), clean.rfind("\\"))
+            head = clean[: last_sep + 1]
+            tail = clean[last_sep + 1 :]
             for sep in ("#", "?"):
-                if sep in clean:
-                    clean = clean.split(sep, 1)[0]
+                if sep in tail:
+                    tail = tail.split(sep, 1)[0]
+            clean = head + tail
         if Path(clean).suffix.lower() not in _IMAGE_EXTS:
             continue
         p = Path(clean).expanduser()

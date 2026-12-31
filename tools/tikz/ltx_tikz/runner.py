@@ -15,7 +15,7 @@ from ltx_tikz.pdf_compile import ensure_rich_format, load_cache_entry
 from ltx_tikz.render_client import RenderedGlyph
 from ltx_tikz.terminal import TermMetrics, copy_png_to_clipboard, kitty_image_seq
 from ltx_tikz.theme import ansi_fg
-from ltx_tikz.util import compile_workers, new_pool
+from ltx_tikz.util import atomic_write_bytes, auto_dpi, compile_workers, is_vector_path, new_pool
 
 
 @dataclass(frozen=True)
@@ -77,10 +77,17 @@ def _load_sources(prog: str, inputs: Sequence[str], export_mode: bool, tm: TermM
     if not in_list or in_list == ["-"]:
         return [("stdin", sys.stdin.read())]
     if all_files:
-        return [
-            ("stdin", sys.stdin.read()) if a == "-" else (a, Path(a).read_text(encoding="utf-8", errors="replace"))
-            for a in in_list
-        ]
+        sources: list[tuple[str, str]] = []
+        for a in in_list:
+            if a == "-":
+                sources.append(("stdin", sys.stdin.read()))
+            else:
+                try:
+                    sources.append((a, Path(a).read_text(encoding="utf-8", errors="replace")))
+                except OSError as exc:
+                    sys.stderr.write(f"{prog}: {a}: {exc}\n")
+                    return None
+        return sources
     return [("snippet", " ".join(in_list))]
 
 
@@ -110,7 +117,10 @@ def _compile_tasks(
     if not no_cache:
         for ti, t in enumerate(tasks):
             if t.need_glyph and t.vec_dest is None:
-                k = tikz_cache_key(t.body, t.job.preamble_for(t.b_idx), dpi, fg, t.job.border, theme, adapt_dark, map_white, page_bg)
+                k = tikz_cache_key(
+                    t.body, t.job.preamble_for(t.b_idx), dpi, fg, t.job.border,
+                    theme, adapt_dark, map_white, page_bg, base_packages,
+                )
                 hit = load_cache_entry(k)
                 if hit is not None:
                     compiled[ti] = (hit, "")
@@ -171,8 +181,8 @@ def run_tikz(
 
     total_diagrams = sum(len(job.diagrams) for _, job in parsed)
     fmt_path = None if replaces_amssymb else ensure_rich_format(rebuild=rebuild_fmt)
-    is_vector = out_path is not None and out_path.suffix.lower() in (".pdf", ".svg")
-    dpi = dpi_arg if dpi_arg else (300 if export_mode else max(96, round(6.5 * tm.ch * scale)))
+    is_vector = is_vector_path(out_path)
+    dpi = dpi_arg if dpi_arg else (300 if export_mode else auto_dpi(tm.ch, scale))
     fg, bg, adapt_dark, map_white, page_bg = resolve_tikz_colors(
         theme, fg_arg, bg_arg, light, raw_colors, for_display=out_path is None, card=card,
     )
@@ -208,9 +218,13 @@ def run_tikz(
 
         exported_png: bytes | None = None
         if t.dest is not None and not is_vector and glyph is not None:
-            t.dest.parent.mkdir(parents=True, exist_ok=True)
             exported_png = render_export_png(glyph, bg_hex=bg, card=card, theme=theme, weight=weight)
-            t.dest.write_bytes(exported_png)
+            try:
+                atomic_write_bytes(t.dest, exported_png)
+            except OSError as exc:
+                sys.stderr.write(f"{prog}: failed to write {t.dest}: {exc}\n")
+                had_err = True
+                continue
             if not copy:
                 sys.stderr.write(f"Saved {t.dest}\n")
 

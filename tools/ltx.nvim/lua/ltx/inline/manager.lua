@@ -6,14 +6,13 @@ local state = require("ltx.inline.state")
 local scan = require("ltx.scan")
 local util = require("ltx.util")
 
-local uv = vim.uv or vim.loop
-
 local M = {}
 
 local states = state.states
 local diag_ns = vim.api.nvim_create_namespace("ltx.inline.diagnostics")
 local snacks_warned = false
 local schedule_refresh ---@type fun(buf: integer, delay_ms?: integer)
+local KIND_RANK = { latex = 1, typst = 2, tikz = 3 }
 
 local function sync_diagnostics(src_buf, diags)
   if not vim.api.nvim_buf_is_valid(src_buf) then
@@ -33,15 +32,7 @@ local function clear_diagnostics(src_buf)
 end
 
 local function warn_snacks_once()
-  if
-    not snacks_warned
-    and _G.Snacks
-    and _G.Snacks.image
-    and _G.Snacks.image.config
-    and _G.Snacks.image.config.enabled ~= false
-    and _G.Snacks.image.config.math
-    and _G.Snacks.image.config.math.enabled
-  then
+  if not snacks_warned and util.snacks_math_enabled() then
     snacks_warned = true
     vim.notify(
       "ltx.nvim: snacks.image math is enabled (it renders every $...$ separately, including inside TikZ); set `image = { enabled = true, math = { enabled = false } }` in snacks.nvim",
@@ -50,7 +41,7 @@ local function warn_snacks_once()
   end
 end
 
-local function collect_wanted(src_buf, spans, tex_preamble, typ_preamble, sz, cfg, win_text_w, vis_from, vis_to, max_width_override)
+local function collect_wanted(src_buf, spans, tex_preamble, typ_preamble, sz, cfg, win_text_w, vis_from, vis_to, max_width_override, card_override)
   local cfg_max_cols = max_width_override or cfg.inline.max_width or 80
   local wanted = {} ---@type table<string, LtxWantedSpan>
   local wanted_list = {} ---@type LtxWantedSpan[]
@@ -70,7 +61,7 @@ local function collect_wanted(src_buf, spans, tex_preamble, typ_preamble, sz, cf
       end
       local layout = state.span_layout(src_buf, span)
       local span_max_cols = math.min(cfg_max_cols, math.max(8, win_text_w - layout.indent - 1))
-      local ckey = state.content_key(span, preamble ~= "" and (preamble .. "\n" .. src) or src, sz, cfg)
+      local ckey = state.content_key(span, preamble ~= "" and (preamble .. "\n" .. src) or src, sz, cfg, card_override)
       local key = state.span_key(span, ckey)
       if not wanted[key] then
         local entry = {
@@ -139,8 +130,9 @@ local function request_span(buf, src_buf, st, w, tick, max_rows, sz, cfg)
     content_key = w.content_key,
     span = w.span,
     max_cols = w.max_cols,
+    tick = tick,
     placement = nil,
-    pending = true,
+    failed = false,
   }
   st.items[w.key] = item
 
@@ -149,9 +141,8 @@ local function request_span(buf, src_buf, st, w, tick, max_rows, sz, cfg)
     if not cur or cur.items[w.key] ~= item or not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_buf_is_valid(src_buf) then
       return
     end
-    item.pending = false
     if err or not res or not res.path then
-      cur.items[w.key] = nil
+      item.failed = true
       if err and err ~= "" then
         cur.diagnostics = cur.diagnostics or {}
         local first_line = tostring(err):match("^([^\r\n]+)") or tostring(err)
@@ -172,7 +163,7 @@ local function request_span(buf, src_buf, st, w, tick, max_rows, sz, cfg)
       cur.diagnostics[w.key] = nil
       sync_diagnostics(src_buf, cur.diagnostics)
     end
-    if vim.api.nvim_buf_get_changedtick(src_buf) ~= tick then
+    if vim.api.nvim_buf_get_changedtick(src_buf) ~= item.tick then
       cur.items[w.key] = nil
       if not cur.always_conceal then
         schedule_refresh(buf, vim.fn.mode():sub(1, 1) == "i" and nil or 10)
@@ -194,7 +185,7 @@ local function request_span(buf, src_buf, st, w, tick, max_rows, sz, cfg)
       standalone = w.layout.standalone,
       conceal = latest_conceal,
       inline_single = w.layout.inline_single,
-      fit_inline_row = w.layout.inline_single and latest_card == true,
+      fit_inline_row = w.layout.inline_single and (latest_card == true or w.span.kind == "typst" or latest_cfg.optical == false),
       hidden = (not cur.always_conceal) and conceal.overlaps_cursor(buf, w.span, latest_cfg),
       px_w = res.width,
       px_h = res.height,
@@ -282,10 +273,19 @@ function M.refresh(buf)
   })
 
   local tex_preamble = scan.tex_preamble_for_buf(src_buf)
-  local typ_preamble = vim.bo[src_buf].filetype == "typst" and scan.typst_preamble_for_buf(src_buf) or ""
+  local has_typst = vim.bo[src_buf].filetype == "typst"
+  if not has_typst then
+    for _, sp in ipairs(spans) do
+      if sp.kind == "typst" then
+        has_typst = true
+        break
+      end
+    end
+  end
+  local typ_preamble = has_typst and scan.typst_preamble_for_buf(src_buf) or ""
   local sz = display.term_size()
   local max_rows = st.max_height or cfg.inline.max_height or 24
-  local wanted, wanted_list = collect_wanted(src_buf, spans, tex_preamble, typ_preamble, sz, cfg, win_text_w, vis_from, vis_to, st.max_width)
+  local wanted, wanted_list = collect_wanted(src_buf, spans, tex_preamble, typ_preamble, sz, cfg, win_text_w, vis_from, vis_to, st.max_width, st.card)
   if st.diagnostics then
     local changed = false
     for dk in pairs(st.diagnostics) do
@@ -300,11 +300,12 @@ function M.refresh(buf)
   end
   local reusable, to_drop = partition_stale(st, wanted)
 
-  -- Group latex first so the worker's micro-batcher compiles all fast-path math in one pass.
+  -- Group latex first (strict weak ordering via KIND_RANK) so the worker's micro-batcher compiles fast-path math in one pass.
   local cur_row = vim.api.nvim_get_current_buf() == src_buf and vim.fn.line(".") or vis_from
   table.sort(wanted_list, function(a, b)
-    if a.span.kind ~= b.span.kind then
-      return (a.span.kind ~= "tikz") and (b.span.kind == "tikz")
+    local ra, rb = KIND_RANK[a.span.kind] or 9, KIND_RANK[b.span.kind] or 9
+    if ra ~= rb then
+      return ra < rb
     end
     if a.visible ~= b.visible then
       return a.visible
@@ -321,12 +322,16 @@ function M.refresh(buf)
 
   local use_conceal = st.always_conceal or cfg.inline.conceal
   for _, w in ipairs(wanted_list) do
-    if not st.items[w.key] then
+    local existing = st.items[w.key]
+    if existing then
+      existing.tick = tick
+    else
       local reused = take_reusable(reusable, w)
       if reused and reused.placement then
         reused.key = w.key
         reused.span = w.span
         reused.max_cols = w.max_cols
+        reused.tick = tick
         reused.placement:reposition({
           start_row = w.span.start_row,
           start_col = w.span.start_col,
@@ -364,30 +369,29 @@ schedule_refresh = function(buf, delay_ms)
   if not st then
     return
   end
-  util.close_timer(st.timer)
-  local t = uv.new_timer()
-  st.timer = t
   local delay = delay_ms ~= nil and delay_ms or (st.debounce_ms or config.get().inline.debounce_ms or 200)
-  if t then
-    t:start(delay, 0, function()
-      util.close_timer(t)
-      if st.timer == t then
-        st.timer = nil
-      end
-      vim.schedule(function()
-        M.refresh(buf)
-      end)
-    end)
-  end
+  util.debounce(st, delay, function()
+    if states[buf] == st then
+      M.refresh(buf)
+    end
+  end)
 end
 
 local function attach_autocmds(buf, st)
   local group = st.group
-  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "BufWritePost", "VimResized" }, {
+  vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "BufWritePost" }, {
     group = group,
     buffer = buf,
     callback = function()
       schedule_refresh(buf)
+    end,
+  })
+  vim.api.nvim_create_autocmd({ "VimResized", "WinResized" }, {
+    group = group,
+    callback = function()
+      if states[buf] == st then
+        schedule_refresh(buf)
+      end
     end,
   })
   vim.api.nvim_create_autocmd("BufReadPost", {
@@ -415,6 +419,11 @@ local function attach_autocmds(buf, st)
     buffer = buf,
     callback = function()
       conceal.apply_level(st, buf)
+      for _, item in pairs(st.items) do
+        if item.placement then
+          item.placement:sync_conceal()
+        end
+      end
       schedule_refresh(buf, 10)
     end,
   })
@@ -438,7 +447,7 @@ local function attach_autocmds(buf, st)
       end
     end,
   })
-  vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "ModeChanged", "BufEnter" }, {
+  vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI", "ModeChanged", "BufEnter", "BufLeave" }, {
     group = group,
     buffer = buf,
     callback = function()
@@ -493,7 +502,9 @@ function M.disable(buf)
     return
   end
   util.close_timer(st.timer)
-  pcall(vim.api.nvim_del_augroup_by_id, st.group)
+  if st.group then
+    pcall(vim.api.nvim_del_augroup_by_id, st.group)
+  end
   for _, item in pairs(st.items) do
     if item.placement then
       item.placement:close()
@@ -535,8 +546,7 @@ function M.attach_mirrored(view_buf, src_buf, opts)
   if not display.env().placeholders then
     return false
   end
-  local group = vim.api.nvim_create_augroup("ltx.mirrored." .. view_buf, { clear = true })
-  local st = state.new_state(view_buf, group, {
+  local st = state.new_state(view_buf, nil, {
     source_buf = src_buf,
     always_conceal = true,
     card = opts.card,

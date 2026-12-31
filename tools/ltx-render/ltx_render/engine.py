@@ -9,19 +9,20 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ltx_render.cache import load_cache_entry
-from ltx_render.constants import BASELINE_RATIO, BASE_PACKAGES, BASE_PACKAGES_NO_AMSSYMB
+from ltx_render.constants import BASE_PACKAGES, BASE_PACKAGES_NO_AMSSYMB
 from ltx_render.fonts import MATH_FONTS, MathFont
 from ltx_render.types import RenderedGlyph, RenderSpec, spec_key
-from ltx_render.util import check_unsafe, compile_workers, needs_rich_engine, new_pool
+from ltx_render.util import check_unsafe, check_unsafe_preamble, compile_workers, needs_rich_engine, new_pool
 
 if TYPE_CHECKING:
     from ltx_render.optical import OpticalProfile
+
+_MEM_CACHE_LIMIT = 4096
 
 
 class LatexRenderer:
     def __init__(
         self,
-        fg: str,
         preamble: str = "",
         no_cache: bool = False,
         rebuild_fmt: bool = False,
@@ -29,17 +30,11 @@ class LatexRenderer:
         math_font: MathFont | None = None,
         optical: OpticalProfile | None = None,
     ) -> None:
-        self.fg = fg
-        self.user_preamble = preamble.strip()
+        user_preamble = preamble.strip()
         mf = math_font if math_font is not None else (optical.font if optical is not None else MATH_FONTS["cm"])
         self.math_font = mf
-        self.optical = optical
-        self.baseline_ratio = optical.baseline_ratio if optical is not None else BASELINE_RATIO
-        self.weight = optical.weight if optical is not None else 1.0
-        self.inline_dpi_factor = optical.inline_dpi_factor if optical is not None else 5.2
-        self.display_dpi_factor = optical.display_dpi_factor if optical is not None else 6.5
         self.base_packages = BASE_PACKAGES_NO_AMSSYMB if mf.replaces_amssymb else BASE_PACKAGES
-        parts = [p for p in (mf.preamble.strip(), self.user_preamble) if p]
+        parts = [p for p in (mf.preamble.strip(), user_preamble) if p]
         self.preamble = "\n".join(parts)
         if not self.preamble and self.base_packages == BASE_PACKAGES:
             self.preamble_hash = "default"
@@ -56,36 +51,69 @@ class LatexRenderer:
         self._rich_fmt_path: Path | None = None
         self._mem: dict[str, RenderedGlyph] = {}
         self._lock = threading.Lock()
+        self._fmt_build_lock = threading.Lock()
+
+    def _invalidate_fast_fmt(self) -> None:
+        with self._lock:
+            self._fmt_path = None
+            self._fmt_checked = False
+
+    def _invalidate_rich_fmt(self) -> None:
+        with self._lock:
+            self._rich_fmt_path = None
+            self._rich_fmt_checked = False
+
+    def _store_mem(self, entries: dict[str, RenderedGlyph]) -> None:
+        with self._lock:
+            if len(self._mem) + len(entries) > _MEM_CACHE_LIMIT:
+                self._mem.clear()
+            self._mem.update(entries)
 
     def get_fmt(self) -> Path | None:
         with self._lock:
             if self._fmt_checked and not self._rebuild_fast:
-                return self._fmt_path
-            rebuild = self._rebuild_fast
-            self._rebuild_fast = False
-        from ltx_render.formats import ensure_format
+                if self._fmt_path is None or self._fmt_path.is_file():
+                    return self._fmt_path
+                self._fmt_checked = False
+                self._fmt_path = None
+        with self._fmt_build_lock:
+            with self._lock:
+                if self._fmt_checked and not self._rebuild_fast:
+                    if self._fmt_path is None or self._fmt_path.is_file():
+                        return self._fmt_path
+                rebuild = self._rebuild_fast
+            from ltx_render.formats import ensure_format
 
-        built = ensure_format(self.preamble, self.preamble_hash, rebuild=rebuild, base_packages=self.base_packages)
-        with self._lock:
-            self._fmt_path = built
-            self._fmt_checked = True
-            return self._fmt_path
+            built = ensure_format(self.preamble, self.preamble_hash, rebuild=rebuild, base_packages=self.base_packages)
+            with self._lock:
+                self._fmt_path = built
+                self._fmt_checked = True
+                self._rebuild_fast = False
+                return self._fmt_path
 
     def get_rich_fmt(self) -> Path | None:
         if self.math_font.replaces_amssymb:
             return None
         with self._lock:
             if self._rich_fmt_checked and not self._rebuild_rich:
-                return self._rich_fmt_path
-            rebuild = self._rebuild_rich
-            self._rebuild_rich = False
-        from ltx_render.formats import ensure_rich_format
+                if self._rich_fmt_path is None or self._rich_fmt_path.is_file():
+                    return self._rich_fmt_path
+                self._rich_fmt_checked = False
+                self._rich_fmt_path = None
+        with self._fmt_build_lock:
+            with self._lock:
+                if self._rich_fmt_checked and not self._rebuild_rich:
+                    if self._rich_fmt_path is None or self._rich_fmt_path.is_file():
+                        return self._rich_fmt_path
+                rebuild = self._rebuild_rich
+            from ltx_render.formats import ensure_rich_format
 
-        built = ensure_rich_format(rebuild=rebuild)
-        with self._lock:
-            self._rich_fmt_path = built
-            self._rich_fmt_checked = True
-            return self._rich_fmt_path
+            built = ensure_rich_format(rebuild=rebuild)
+            with self._lock:
+                self._rich_fmt_path = built
+                self._rich_fmt_checked = True
+                self._rebuild_rich = False
+                return self._rich_fmt_path
 
     def lookup_cached(self, spec: RenderSpec) -> RenderedGlyph | None:
         if self.no_cache:
@@ -94,11 +122,13 @@ class LatexRenderer:
         with self._lock:
             hit = self._mem.get(key)
         if hit is not None:
-            return hit
+            if hit.png_path.is_file():
+                return hit
+            with self._lock:
+                self._mem.pop(key, None)
         cached = load_cache_entry(key)
         if cached is not None:
-            with self._lock:
-                self._mem[key] = cached
+            self._store_mem({key: cached})
         return cached
 
     def _partition_specs(
@@ -113,9 +143,13 @@ class LatexRenderer:
         errors: dict[str, str] = {}
         missing_fast: dict[tuple[int, str], dict[str, RenderSpec]] = {}
         missing_rich: dict[str, RenderSpec] = {}
+        pre_err = check_unsafe_preamble(self.preamble)
         for s in specs:
             key = spec_key(s)
             if key in results or key in errors:
+                continue
+            if pre_err is not None:
+                errors[key] = pre_err
                 continue
             unsafe = check_unsafe(s.expr)
             if unsafe is not None:
@@ -125,7 +159,7 @@ class LatexRenderer:
             if cached is not None:
                 results[key] = cached
                 continue
-            if needs_rich_engine(s.expr, s.is_env):
+            if needs_rich_engine(s.expr):
                 missing_rich[key] = s
             else:
                 missing_fast.setdefault((s.dpi, s.fg), {})[key] = s
@@ -147,6 +181,9 @@ class LatexRenderer:
             return compile_fast_group(
                 list(grp.values()), gdpi, gfg, self.preamble, fmt,
                 get_rich_fmt=self.get_rich_fmt, base_packages=self.base_packages,
+                warm_addon_fmt=self.warm_addon_fmt,
+                invalidate_fmt=self._invalidate_fast_fmt,
+                invalidate_rich_fmt=self._invalidate_rich_fmt,
             )
 
         if len(groups) == 1:
@@ -156,8 +193,8 @@ class LatexRenderer:
                 outcomes = list(pool.map(_run, groups))
         for g, e in outcomes:
             results.update(g)
-            with self._lock:
-                self._mem.update(g)
+            if g:
+                self._store_mem(g)
             errors.update(e)
 
     def _run_rich_specs(
@@ -176,6 +213,7 @@ class LatexRenderer:
             gl, er = compile_rich_single(
                 sp, self.preamble, fmt_path=rich_fmt,
                 warm_addon_fmt=self.warm_addon_fmt, base_packages=self.base_packages,
+                invalidate_fmt=self._invalidate_rich_fmt,
             )
             return k, gl, er
 
@@ -184,13 +222,15 @@ class LatexRenderer:
         else:
             with new_pool(compile_workers(len(rich_items))) as pool:
                 outcomes = list(pool.map(_run, rich_items))
+        new_mem: dict[str, RenderedGlyph] = {}
         for k, glyph, err in outcomes:
             if glyph is not None:
                 results[k] = glyph
-                with self._lock:
-                    self._mem[k] = glyph
+                new_mem[k] = glyph
             else:
                 errors[k] = err
+        if new_mem:
+            self._store_mem(new_mem)
 
     def render_batch(self, specs: Sequence[RenderSpec]) -> tuple[dict[str, RenderedGlyph], dict[str, str]]:
         results, errors, missing_fast, missing_rich = self._partition_specs(specs)

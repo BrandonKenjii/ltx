@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import math
 import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 from ltx_cli import __version__
-from ltx_cli.constants import MATH_FONT_NAMES
+from ltx_cli.constants import DEFAULT_LIGHT_BG, MATH_FONT_NAMES
 from ltx_cli.render_client import RemoteRenderer, RenderClient, find_tool_bin
 
 
@@ -55,7 +56,7 @@ def build_parser(prog: str) -> argparse.ArgumentParser:
 
     p.add_argument("--fg", help="Foreground hex color (default: active ~/.config/theme FG)")
     p.add_argument("--bg", help="Background hex color (default: transparent)")
-    p.add_argument("--light", action="store_true", help="With tikz: render on white background with dark foreground")
+    p.add_argument("--light", action="store_true", help="Render for a light theme (dark foreground; white card/diagram background)")
     p.add_argument("--raw-colors", action="store_true", help="With tikz: keep explicit black/white colors unchanged on dark themes")
     p.add_argument("--lib", action="append", default=[], metavar="LIBS", help="With tikz: comma-separated TikZ libraries to load (repeatable)")
     p.add_argument("--border", type=float, metavar="PT", help="With tikz: standalone border padding in pt (default: 4)")
@@ -85,8 +86,11 @@ def build_parser(prog: str) -> argparse.ArgumentParser:
     return p
 
 
+_NON_TIKZ_MODE_FLAGS = frozenset({"-f", "--filter", "-m", "--md", "-r", "--repl", "--overlay", "--worker"})
+
+
 def _strip_tikz_flag(raw_argv: Sequence[str]) -> tuple[bool, list[str]]:
-    """Detect -t/--tikz before `--` and return (is_tikz, forwarded_args)."""
+    """Detect -t/--tikz before `--` (when no conflicting ltx mode flag is present) and return (is_tikz, forwarded_args)."""
     found = False
     forwarded: list[str] = []
     after_dd = False
@@ -98,15 +102,24 @@ def _strip_tikz_flag(raw_argv: Sequence[str]) -> tuple[bool, list[str]]:
             after_dd = True
             forwarded.append(tok)
             continue
+        if tok in _NON_TIKZ_MODE_FLAGS:
+            return False, list(raw_argv)
         if tok in ("-t", "--tikz"):
             found = True
             continue
-        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 2 and "t" in tok[1:]:
-            # Only strip `t` from short flag clusters without option-taking prefixes
+        if tok.startswith("-") and not tok.startswith("--") and len(tok) > 2:
             head = tok[1:]
-            if not any(c in head[: head.index("t")] for c in ("s", "w", "p", "o")):
+            # Check for mutually exclusive short mode flags before option-taking flags
+            opt_idx = len(head)
+            for c in ("s", "w", "p", "o"):
+                if c in head:
+                    opt_idx = min(opt_idx, head.index(c))
+            prefix = head[:opt_idx]
+            if any(c in prefix for c in ("f", "m", "r")):
+                return False, list(raw_argv)
+            if "t" in prefix:
                 found = True
-                rem = head.replace("t", "")
+                rem = head.replace("t", "", 1)
                 if rem:
                     forwarded.append("-" + rem)
                 continue
@@ -137,14 +150,35 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # Backwards-compatible delegation for `ltx -t` / `ltx --tikz` (or legacy symlink named `tikz`)
     has_tikz_flag, forwarded = _strip_tikz_flag(raw_argv)
-    if has_tikz_flag or (prog == "tikz" and not any(x in ("-f", "--filter", "-m", "--md", "--overlay") for x in raw_argv)):
+    if has_tikz_flag or (prog == "tikz" and not any(x in _NON_TIKZ_MODE_FLAGS for x in raw_argv)):
         return _delegate_tikz(prog, forwarded)
 
     args = build_parser(prog).parse_args(raw_argv)
 
-    if args.preamble is not None and not args.preamble.is_file():
-        sys.stderr.write(f"{prog}: preamble not found: {args.preamble}\n")
+    if args.dpi is not None and args.dpi <= 0:
+        sys.stderr.write(f"{prog}: --dpi must be a positive integer\n")
         return 2
+    if args.width is not None and args.width <= 0:
+        sys.stderr.write(f"{prog}: --width must be a positive integer\n")
+        return 2
+    if args.weight is not None and (not math.isfinite(args.weight) or args.weight <= 0):
+        sys.stderr.write(f"{prog}: --weight must be a positive finite number\n")
+        return 2
+    if not math.isfinite(args.scale) or args.scale <= 0:
+        sys.stderr.write(f"{prog}: --scale must be a positive finite number\n")
+        return 2
+    args.indent = max(0, args.indent)
+
+    typst_preamble_text = ""
+    if args.preamble is not None:
+        if not args.preamble.is_file():
+            sys.stderr.write(f"{prog}: preamble not found: {args.preamble}\n")
+            return 2
+        try:
+            typst_preamble_text = args.preamble.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError as exc:
+            sys.stderr.write(f"{prog}: cannot read preamble {args.preamble}: {exc}\n")
+            return 2
 
     if args.clear_cache:
         render_bin = find_tool_bin("ltx-render", "LTX_RENDER_BIN", "ltx-render/bin/ltx-render")
@@ -154,7 +188,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = subprocess.run([render_bin, "--clear-cache"], stdout=sys.stderr if args.worker else sys.stdout)
         if res.returncode != 0:
             return res.returncode
-        if not args.inputs and not args.rebuild_fmt and not args.worker:
+        has_action = bool(
+            args.inputs or args.rebuild_fmt or args.worker or args.repl or args.ai
+            or args.overlay or args.filter or args.md
+        )
+        if not has_action:
             return 0
 
     from ltx_cli.theme import is_dark_hex, load_theme, normalize_hex
@@ -162,11 +200,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     theme = load_theme()
     try:
         fg_arg = normalize_hex(args.fg) if args.fg else None
-        fg = fg_arg if fg_arg else theme["FG"]
         bg = normalize_hex(args.bg) if args.bg else None
     except ValueError as exc:
         sys.stderr.write(f"{prog}: {exc}\n")
         return 2
+
+    if fg_arg is not None:
+        fg = fg_arg
+    elif args.light or (bg is not None and not is_dark_hex(bg)):
+        fg = "#1e1e2e"
+    else:
+        fg = theme["FG"]
+    if bg is None and args.light and args.card:
+        bg = DEFAULT_LIGHT_BG
 
     optical_enabled = not args.no_optical
     eff_light = bool(args.light) or (bg is not None and not is_dark_hex(bg)) or (fg_arg is not None and is_dark_hex(fg))
@@ -175,7 +221,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.typst:
             from ltx_cli.typst import run_typst_worker
 
-            return run_typst_worker(no_cache=args.no_cache, default_weight=args.weight)
+            return run_typst_worker(
+                extra_preamble_path=args.preamble,
+                no_cache=args.no_cache,
+                default_weight=args.weight,
+            )
 
         from ltx_cli.worker_proxy import run_worker_proxy
 
@@ -230,6 +280,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             is_light=eff_light,
             no_cache=args.no_cache,
             typst_mode=args.typst,
+            typst_preamble=typst_preamble_text,
         )
 
         tm = get_term_metrics(force_kitty=args.force or args.overlay)
@@ -263,6 +314,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 auto_copy=args.copy, card=args.card, width=args.width,
                 ai_mode=args.ai, ai_cmd=args.ai_cmd,
                 ai_continue=args.ai_continue, ai_resume=args.ai_resume,
+                explicit_dpi=args.dpi,
             )
 
         if is_md:
@@ -272,6 +324,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 prog, args.inputs, renderer, tm, inline_dpi, display_dpi, bg, args.indent, args.center, args.width,
                 copy=args.copy, card=args.card, theme=theme,
                 watch=args.watch, pager=args.pager, out_path=args.out,
+                scale=scale, explicit_dpi=args.dpi,
             )
 
         if is_filter or (not args.inputs and not sys.stdin.isatty()):
@@ -284,6 +337,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 strict=args.strict, tex_mode=args.tex,
                 copy=args.copy, card=args.card, theme=theme,
                 watch=args.watch, pager=args.pager, out_path=args.out,
+                scale=scale, explicit_dpi=args.dpi,
             )
 
         from ltx_cli.modes.direct import run_direct

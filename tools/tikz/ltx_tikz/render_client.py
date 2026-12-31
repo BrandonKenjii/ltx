@@ -37,10 +37,8 @@ class SlotGlyph:
 
 @dataclass(frozen=True)
 class FontSelection:
-    name: str
     preamble: str
     replaces_amssymb: bool
-    weight: float
     formatted: str
 
 
@@ -66,11 +64,13 @@ def find_render_bin() -> str | None:
         if _is_exec(cand):
             return str(cand)
 
-    if sys.argv and sys.argv[0]:
+    if sys.argv and sys.argv[0] and (os.sep in sys.argv[0] or (os.altsep and os.altsep in sys.argv[0])):
         try:
-            sib = Path(sys.argv[0]).parent / "ltx-render"
-            if _is_exec(sib):
-                return str(sib)
+            argv_p = Path(sys.argv[0])
+            if argv_p.is_file():
+                sib = argv_p.resolve().parent / "ltx-render"
+                if _is_exec(sib):
+                    return str(sib)
         except OSError:
             pass
 
@@ -90,8 +90,10 @@ class TikzRenderClient:
         self._closed = False
         atexit.register(self.close)
 
-    def _fail_all_pending(self, reason: str) -> None:
+    def _fail_all_pending(self, reason: str, *, only_for: subprocess.Popen[bytes] | None = None) -> None:
         with self._lock:
+            if only_for is not None and self._proc is not only_for:
+                return
             items = list(self._pending.values())
             self._pending.clear()
         for ev, box in items:
@@ -121,26 +123,65 @@ class TikzRenderClient:
                     box.append(msg)
                     ev.set()
         finally:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
             rc = proc.poll()
-            detail = " | ".join(self._stderr_lines[-4:]).strip()
+            with self._lock:
+                detail = " | ".join(self._stderr_lines[-4:]).strip()
             msg_err = f"ltx-render exited (code {rc})" + (f": {detail}" if detail else "")
-            self._fail_all_pending(msg_err)
+            self._fail_all_pending(msg_err, only_for=proc)
 
     def _stderr_reader(self, proc: subprocess.Popen[bytes]) -> None:
         assert proc.stderr is not None
-        for raw_line in proc.stderr:
-            text = raw_line.decode("utf-8", errors="replace").strip()
-            if text:
-                self._stderr_lines.append(text)
-                if len(self._stderr_lines) > 20:
-                    del self._stderr_lines[:-20]
+        try:
+            for raw_line in proc.stderr:
+                text = raw_line.decode("utf-8", errors="replace").strip()
+                if text:
+                    with self._lock:
+                        self._stderr_lines.append(text)
+                        if len(self._stderr_lines) > 20:
+                            del self._stderr_lines[:-20]
+        finally:
+            try:
+                proc.stderr.close()
+            except OSError:
+                pass
+
+    def _reap(self, proc: subprocess.Popen[bytes]) -> None:
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        for st in (proc.stdout, proc.stderr):
+            if st is not None:
+                try:
+                    st.close()
+                except OSError:
+                    pass
 
     def _ensure_started(self) -> subprocess.Popen[bytes]:
+        old_proc: subprocess.Popen[bytes] | None = None
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
                 return self._proc
             if self._closed:
                 raise RuntimeError("ltx-render client is closed")
+            old_proc = self._proc
             exe = find_render_bin()
             if exe is None:
                 raise RuntimeError("ltx-render executable not found (install ltx-render or set LTX_RENDER_BIN)")
@@ -154,7 +195,9 @@ class TikzRenderClient:
             self._proc = proc
             threading.Thread(target=self._stdout_reader, args=(proc,), name="tikz-ltx-render-out", daemon=True).start()
             threading.Thread(target=self._stderr_reader, args=(proc,), name="tikz-ltx-render-err", daemon=True).start()
-            return proc
+        if old_proc is not None:
+            self._reap(old_proc)
+        return proc
 
     def request(self, op: str, args: dict[str, object], timeout: float = 30.0) -> dict[str, Any]:
         try:
@@ -173,7 +216,7 @@ class TikzRenderClient:
                 assert proc.stdin is not None
                 proc.stdin.write(line)
                 proc.stdin.flush()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             with self._lock:
                 self._pending.pop(rid, None)
             return {"ok": False, "error": f"failed writing to ltx-render: {exc}"}
@@ -201,10 +244,8 @@ class TikzRenderClient:
         res = reply.get("result") or {}
         f = res.get("font") or {}
         return FontSelection(
-            name=str(f.get("name", "cm")),
             preamble=str(f.get("preamble", "")),
             replaces_amssymb=bool(f.get("replaces_amssymb", False)),
-            weight=float(res.get("weight", 1.0)),
             formatted=str(res.get("formatted", "")),
         ), None
 
@@ -232,23 +273,26 @@ class TikzRenderClient:
         if not isinstance(raw_results, list) or len(raw_results) != len(unique_reqs):
             return None
         out: dict[tuple[str, int, str, str], SlotGlyph] = {}
-        for req, item in zip(unique_reqs, raw_results):
-            if not isinstance(item, dict) or not item.get("ok"):
-                return None
-            glyph = RenderedGlyph(
-                png_path=Path(str(item["path"])),
-                w=int(item["w"]),
-                h=int(item["h"]),
-                depth=int(item["depth"]),
-                height=int(item["height"]),
-                has_baseline=bool(item["has_baseline"]),
-            )
-            out[req] = SlotGlyph(
-                glyph=glyph,
-                w_pt=float(item["w_pt"]),
-                h_pt=float(item["h_pt"]),
-                d_pt=float(item["d_pt"]),
-            )
+        try:
+            for req, item in zip(unique_reqs, raw_results):
+                if not isinstance(item, dict) or not item.get("ok"):
+                    return None
+                glyph = RenderedGlyph(
+                    png_path=Path(str(item["path"])),
+                    w=int(item["w"]),
+                    h=int(item["h"]),
+                    depth=int(item["depth"]),
+                    height=int(item["height"]),
+                    has_baseline=bool(item["has_baseline"]),
+                )
+                out[req] = SlotGlyph(
+                    glyph=glyph,
+                    w_pt=float(item["w_pt"]),
+                    h_pt=float(item["h_pt"]),
+                    d_pt=float(item["d_pt"]),
+                )
+        except (KeyError, TypeError, ValueError):
+            return None
         return out
 
     def close(self) -> None:
@@ -256,21 +300,8 @@ class TikzRenderClient:
             self._closed = True
             proc = self._proc
             self._proc = None
-        if proc is None:
-            return
-        try:
-            if proc.stdin is not None:
-                proc.stdin.close()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            proc.terminate()
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        if proc is not None:
+            self._reap(proc)
 
 
 _shared_lock = threading.Lock()

@@ -20,6 +20,15 @@ function M.apply_level(st, buf)
           vim.wo[win].conceallevel = 2
         end)
       end
+      local cur_cc = vim.wo[win].concealcursor or ""
+      if cur_cc == "" then
+        if st.saved_concealcursor[win] == nil then
+          st.saved_concealcursor[win] = cur_cc
+        end
+        pcall(function()
+          vim.wo[win].concealcursor = "n"
+        end)
+      end
     end
   end
 end
@@ -39,6 +48,18 @@ function M.restore_level(st, only_detached_buf)
       st.saved_conceal[win] = nil
     end
   end
+  for win, prev in pairs(st.saved_concealcursor) do
+    if not vim.api.nvim_win_is_valid(win) then
+      st.saved_concealcursor[win] = nil
+    elseif not only_detached_buf or vim.api.nvim_win_get_buf(win) ~= only_detached_buf then
+      if vim.wo[win].concealcursor == "n" then
+        pcall(function()
+          vim.wo[win].concealcursor = prev
+        end)
+      end
+      st.saved_concealcursor[win] = nil
+    end
+  end
 end
 
 ---@param buf integer
@@ -48,7 +69,7 @@ function M.cursor_range(buf)
     return -1, -1, -1, false, false
   end
   local mode = vim.fn.mode()
-  if mode:find("^[vV\22]") then
+  if mode:find("^[vV\22sS\19]") then
     local a, b = vim.fn.line("v"), vim.fn.line(".")
     return math.min(a, b), math.max(a, b), -1, true, true
   end

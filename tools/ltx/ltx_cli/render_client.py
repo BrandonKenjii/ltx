@@ -141,8 +141,13 @@ def _parse_optical(data: dict[str, Any]) -> OpticalInfo:
     )
 
 
-class RenderClient:
-    """Thread-safe persistent NDJSON subprocess client for `ltx-render --worker`."""
+class _NdjsonWorkerClient:
+    """Shared thread-safe persistent NDJSON subprocess client base for companion workers."""
+
+    _tool_name: str = ""
+    _env_var: str = ""
+    _repo_rel: str = ""
+    _label: str = "worker"
 
     def __init__(
         self,
@@ -165,16 +170,17 @@ class RenderClient:
         self._write_lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._next_id = 0
-        self._pending: dict[int, tuple[threading.Event, list[dict[str, Any]]]] = {}
+        self._pending: dict[int, tuple[subprocess.Popen[bytes], threading.Event, list[dict[str, Any]]]] = {}
         self._stderr_lines: list[str] = []
         self._closed = False
-        self._tikz_client: TikzClient | None = None
         atexit.register(self.close)
 
     def _build_cmd(self) -> list[str]:
-        exe = find_tool_bin("ltx-render", "LTX_RENDER_BIN", "ltx-render/bin/ltx-render")
+        exe = find_tool_bin(self._tool_name, self._env_var, self._repo_rel)
         if exe is None:
-            raise RuntimeError("ltx-render executable not found (install ltx-render or set LTX_RENDER_BIN)")
+            raise RuntimeError(
+                f"{self._tool_name} executable not found (install {self._tool_name} or set {self._env_var})"
+            )
         cmd = [exe, "--worker"]
         if self._preamble_path is not None:
             cmd.extend(["--preamble", str(self._preamble_path)])
@@ -190,11 +196,15 @@ class RenderClient:
             cmd.append("--no-optical")
         return cmd
 
-    def _fail_all_pending(self, reason: str) -> None:
+    def _fail_pending_for(self, proc: subprocess.Popen[bytes], reason: str) -> None:
+        to_fail: list[tuple[threading.Event, list[dict[str, Any]]]] = []
         with self._lock:
-            items = list(self._pending.values())
-            self._pending.clear()
-        for ev, box in items:
+            for rid in [k for k, v in self._pending.items() if v[0] is proc]:
+                _, ev, box = self._pending.pop(rid)
+                to_fail.append((ev, box))
+            if self._proc is proc:
+                self._proc = None
+        for ev, box in to_fail:
             box.append({"ok": False, "error": reason})
             ev.set()
 
@@ -215,32 +225,65 @@ class RenderClient:
                 if not isinstance(rid, int):
                     continue
                 with self._lock:
-                    entry = self._pending.pop(rid, None)
+                    entry = self._pending.get(rid)
+                    if entry is not None and entry[0] is proc:
+                        self._pending.pop(rid, None)
+                    else:
+                        entry = None
                 if entry is not None:
-                    ev, box = entry
+                    _, ev, box = entry
                     box.append(msg)
                     ev.set()
         finally:
-            rc = proc.poll()
-            detail = " | ".join(self._stderr_lines[-4:]).strip()
-            msg_err = f"ltx-render exited (code {rc})" + (f": {detail}" if detail else "")
-            self._fail_all_pending(msg_err)
+            try:
+                rc = proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                rc = proc.poll()
+            with self._lock:
+                detail = " | ".join(self._stderr_lines[-4:]).strip()
+            msg_err = f"{self._label} exited (code {rc})" + (f": {detail}" if detail else "")
+            self._fail_pending_for(proc, msg_err)
 
     def _stderr_reader(self, proc: subprocess.Popen[bytes]) -> None:
         assert proc.stderr is not None
         for raw_line in proc.stderr:
             text = raw_line.decode("utf-8", errors="replace").strip()
             if text:
-                self._stderr_lines.append(text)
-                if len(self._stderr_lines) > 20:
-                    del self._stderr_lines[:-20]
+                with self._lock:
+                    if self._proc is proc or self._proc is None:
+                        self._stderr_lines.append(text)
+                        if len(self._stderr_lines) > 20:
+                            del self._stderr_lines[:-20]
+
+    def _reap_proc(self, proc: subprocess.Popen[bytes]) -> None:
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
 
     def _ensure_started(self) -> subprocess.Popen[bytes]:
+        old_proc: subprocess.Popen[bytes] | None = None
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
-                return self._proc
+            if self._proc is not None:
+                if self._proc.poll() is None:
+                    return self._proc
+                old_proc = self._proc
+                self._proc = None
             if self._closed:
-                raise RuntimeError("ltx-render client is closed")
+                raise RuntimeError(f"{self._label} client is closed")
             cmd = self._build_cmd()
             self._stderr_lines.clear()
             proc = subprocess.Popen(
@@ -250,22 +293,28 @@ class RenderClient:
                 stderr=subprocess.PIPE,
             )
             self._proc = proc
-            threading.Thread(target=self._stdout_reader, args=(proc,), name="ltx-render-stdout", daemon=True).start()
-            threading.Thread(target=self._stderr_reader, args=(proc,), name="ltx-render-stderr", daemon=True).start()
-            return proc
+            threading.Thread(
+                target=self._stdout_reader, args=(proc,), name=f"ltx-{self._tool_name}-stdout", daemon=True,
+            ).start()
+            threading.Thread(
+                target=self._stderr_reader, args=(proc,), name=f"ltx-{self._tool_name}-stderr", daemon=True,
+            ).start()
+        if old_proc is not None:
+            self._reap_proc(old_proc)
+        return proc
 
-    def request(self, op: str, args: dict[str, object] | None = None, timeout: float = 120.0) -> dict[str, Any]:
+    def _submit(self, op: str, args: dict[str, object]) -> tuple[int | None, threading.Event | None, list[dict[str, Any]]]:
         try:
             proc = self._ensure_started()
         except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+            return None, None, [{"ok": False, "error": str(exc)}]
         ev = threading.Event()
         box: list[dict[str, Any]] = []
         with self._lock:
             self._next_id += 1
             rid = self._next_id
-            self._pending[rid] = (ev, box)
-        payload = {"id": rid, "op": op, "args": args or {}}
+            self._pending[rid] = (proc, ev, box)
+        payload = {"id": rid, "op": op, "args": args}
         line = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         try:
             with self._write_lock:
@@ -275,13 +324,64 @@ class RenderClient:
         except OSError as exc:
             with self._lock:
                 self._pending.pop(rid, None)
-            return {"ok": False, "error": f"failed writing to ltx-render: {exc}"}
+            return None, None, [{"ok": False, "error": f"failed writing to {self._label}: {exc}"}]
+        return rid, ev, box
 
+    def _await(
+        self,
+        rid: int | None,
+        ev: threading.Event | None,
+        box: list[dict[str, Any]],
+        timeout: float,
+    ) -> dict[str, Any]:
+        if ev is None or rid is None:
+            return box[0] if box else {"ok": False, "error": f"failed to submit {self._label} request"}
         if not ev.wait(timeout):
             with self._lock:
                 self._pending.pop(rid, None)
-            return {"ok": False, "error": f"ltx-render timed out after {timeout:g}s"}
-        return box[0] if box else {"ok": False, "error": "empty reply from ltx-render"}
+            return {"ok": False, "error": f"{self._label} timed out after {timeout:g}s"}
+        return box[0] if box else {"ok": False, "error": f"empty reply from {self._label}"}
+
+    def request(self, op: str, args: dict[str, object] | None = None, timeout: float = 120.0) -> dict[str, Any]:
+        rid, ev, box = self._submit(op, args or {})
+        return self._await(rid, ev, box, timeout)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            proc = self._proc
+            self._proc = None
+        if proc is not None:
+            self._reap_proc(proc)
+
+
+class RenderClient(_NdjsonWorkerClient):
+    """Thread-safe persistent NDJSON subprocess client for `ltx-render --worker`."""
+
+    _tool_name = "ltx-render"
+    _env_var = "LTX_RENDER_BIN"
+    _repo_rel = "ltx-render/bin/ltx-render"
+    _label = "ltx-render"
+
+    def __init__(
+        self,
+        *,
+        preamble_path: Path | None = None,
+        no_cache: bool = False,
+        rebuild_fmt: bool = False,
+        default_font: str = "auto",
+        default_weight: float | None = None,
+        default_optical: bool = True,
+    ) -> None:
+        super().__init__(
+            preamble_path=preamble_path,
+            no_cache=no_cache,
+            rebuild_fmt=rebuild_fmt,
+            default_font=default_font,
+            default_weight=default_weight,
+            default_optical=default_optical,
+        )
+        self._tikz_client: TikzClient | None = None
 
     def font_info(
         self,
@@ -342,8 +442,9 @@ class RenderClient:
         raw_results = (reply.get("result") or {}).get("results") or []
         glyphs: dict[str, RenderedGlyph] = {}
         errors: dict[str, str] = {}
-        for s, item in zip(specs, raw_results):
+        for idx, s in enumerate(specs):
             key = spec_key(s)
+            item = raw_results[idx] if idx < len(raw_results) else None
             if isinstance(item, dict) and item.get("ok"):
                 glyphs[key] = RenderedGlyph(
                     png_path=Path(str(item["path"])),
@@ -354,7 +455,10 @@ class RenderClient:
                     has_baseline=bool(item["has_baseline"]),
                 )
             else:
-                msg = str(item.get("error") if isinstance(item, dict) else "render failed")
+                msg = str(
+                    item.get("error") if isinstance(item, dict) and item.get("error")
+                    else "missing batch result from ltx-render"
+                )
                 errors[key] = msg
         return glyphs, errors
 
@@ -371,6 +475,7 @@ class RenderClient:
         weight: float | None = None,
         font: str = "auto",
         optical: bool = True,
+        is_light: bool = False,
         preamble: str = "",
         no_cache: bool = False,
     ) -> tuple[Path | None, str | None]:
@@ -384,6 +489,7 @@ class RenderClient:
             "card": card,
             "font": font,
             "optical": optical,
+            "is_light": is_light,
             "no_cache": no_cache,
             "raw_glyph": False,
         }
@@ -426,13 +532,6 @@ class RenderClient:
             str(res["rich_fmt"]) if res.get("rich_fmt") else None,
             None,
         )
-
-    def clear_cache(self) -> tuple[str | None, str | None]:
-        reply = self.request("clear_cache", {})
-        if not reply.get("ok"):
-            return None, str(reply.get("error") or "failed to clear cache")
-        res = reply.get("result") or {}
-        return str(res.get("cache_dir") or ""), None
 
     def has_tikz(self) -> bool:
         return find_tool_bin("tikz", "LTX_TIKZ_BIN", "tikz/bin/tikz") is not None
@@ -512,28 +611,11 @@ class RenderClient:
 
     def close(self) -> None:
         with self._lock:
-            self._closed = True
-            proc = self._proc
-            self._proc = None
             tikz_client = self._tikz_client
             self._tikz_client = None
         if tikz_client is not None:
             tikz_client.close()
-        if proc is None:
-            return
-        try:
-            if proc.stdin is not None:
-                proc.stdin.close()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            proc.terminate()
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        super().close()
 
 
 def _glyph_from_png(path: Path, fallback_w: int = 0, fallback_h: int = 0) -> RenderedGlyph | None:
@@ -577,156 +659,13 @@ def _parse_tikz_reply(reply: dict[str, Any]) -> tuple[list[RenderedGlyph], str |
     return glyphs, None
 
 
-class TikzClient:
+class TikzClient(_NdjsonWorkerClient):
     """Thread-safe persistent NDJSON subprocess client for standalone `tikz --worker`."""
 
-    def __init__(
-        self,
-        *,
-        preamble_path: Path | None = None,
-        no_cache: bool = False,
-        rebuild_fmt: bool = False,
-        default_font: str = "auto",
-        default_weight: float | None = None,
-        default_optical: bool = True,
-    ) -> None:
-        self._preamble_path = preamble_path
-        self._no_cache = no_cache
-        self._rebuild_fmt = rebuild_fmt
-        self._default_font = default_font
-        self._default_weight = default_weight
-        self._default_optical = default_optical
-
-        self._lock = threading.Lock()
-        self._write_lock = threading.Lock()
-        self._proc: subprocess.Popen[bytes] | None = None
-        self._next_id = 0
-        self._pending: dict[int, tuple[threading.Event, list[dict[str, Any]]]] = {}
-        self._stderr_lines: list[str] = []
-        self._closed = False
-        atexit.register(self.close)
-
-    def _build_cmd(self) -> list[str]:
-        exe = find_tool_bin("tikz", "LTX_TIKZ_BIN", "tikz/bin/tikz")
-        if exe is None:
-            raise RuntimeError("tikz executable not found (install tikz or set LTX_TIKZ_BIN)")
-        cmd = [exe, "--worker"]
-        if self._preamble_path is not None:
-            cmd.extend(["--preamble", str(self._preamble_path)])
-        if self._no_cache:
-            cmd.append("--no-cache")
-        if self._rebuild_fmt:
-            cmd.append("--rebuild-fmt")
-        if self._default_font and self._default_font != "auto":
-            cmd.extend(["--font", self._default_font])
-        if self._default_weight is not None:
-            cmd.extend(["--weight", str(self._default_weight)])
-        if not self._default_optical:
-            cmd.append("--no-optical")
-        return cmd
-
-    def _fail_all_pending(self, reason: str) -> None:
-        with self._lock:
-            items = list(self._pending.values())
-            self._pending.clear()
-        for ev, box in items:
-            box.append({"ok": False, "error": reason})
-            ev.set()
-
-    def _stdout_reader(self, proc: subprocess.Popen[bytes]) -> None:
-        assert proc.stdout is not None
-        try:
-            for raw_line in proc.stdout:
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                try:
-                    msg = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(msg, dict):
-                    continue
-                rid = msg.get("id")
-                if not isinstance(rid, int):
-                    continue
-                with self._lock:
-                    entry = self._pending.pop(rid, None)
-                if entry is not None:
-                    ev, box = entry
-                    box.append(msg)
-                    ev.set()
-        finally:
-            rc = proc.poll()
-            detail = " | ".join(self._stderr_lines[-4:]).strip()
-            msg_err = f"tikz worker exited (code {rc})" + (f": {detail}" if detail else "")
-            self._fail_all_pending(msg_err)
-
-    def _stderr_reader(self, proc: subprocess.Popen[bytes]) -> None:
-        assert proc.stderr is not None
-        for raw_line in proc.stderr:
-            text = raw_line.decode("utf-8", errors="replace").strip()
-            if text:
-                self._stderr_lines.append(text)
-                if len(self._stderr_lines) > 20:
-                    del self._stderr_lines[:-20]
-
-    def _ensure_started(self) -> subprocess.Popen[bytes]:
-        with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
-                return self._proc
-            if self._closed:
-                raise RuntimeError("tikz client is closed")
-            cmd = self._build_cmd()
-            self._stderr_lines.clear()
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            self._proc = proc
-            threading.Thread(target=self._stdout_reader, args=(proc,), name="ltx-tikz-stdout", daemon=True).start()
-            threading.Thread(target=self._stderr_reader, args=(proc,), name="ltx-tikz-stderr", daemon=True).start()
-            return proc
-
-    def _submit(self, op: str, args: dict[str, object]) -> tuple[int | None, threading.Event | None, list[dict[str, Any]]]:
-        try:
-            proc = self._ensure_started()
-        except Exception as exc:
-            return None, None, [{"ok": False, "error": str(exc)}]
-        ev = threading.Event()
-        box: list[dict[str, Any]] = []
-        with self._lock:
-            self._next_id += 1
-            rid = self._next_id
-            self._pending[rid] = (ev, box)
-        payload = {"id": rid, "op": op, "args": args}
-        line = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-        try:
-            with self._write_lock:
-                assert proc.stdin is not None
-                proc.stdin.write(line)
-                proc.stdin.flush()
-        except OSError as exc:
-            with self._lock:
-                self._pending.pop(rid, None)
-            return None, None, [{"ok": False, "error": f"failed writing to tikz worker: {exc}"}]
-        return rid, ev, box
-
-    def _await(
-        self,
-        rid: int | None,
-        ev: threading.Event | None,
-        box: list[dict[str, Any]],
-        timeout: float,
-    ) -> dict[str, Any]:
-        if ev is None or rid is None:
-            return box[0] if box else {"ok": False, "error": "failed to submit tikz request"}
-        if not ev.wait(timeout):
-            with self._lock:
-                self._pending.pop(rid, None)
-            return {"ok": False, "error": f"tikz worker timed out after {timeout:g}s"}
-        return box[0] if box else {"ok": False, "error": "empty reply from tikz worker"}
+    _tool_name = "tikz"
+    _env_var = "LTX_TIKZ_BIN"
+    _repo_rel = "tikz/bin/tikz"
+    _label = "tikz worker"
 
     def _build_tikz_args(
         self,
@@ -845,27 +784,6 @@ class TikzClient:
                 glyphs[idx] = res_glyphs
         return glyphs, errors
 
-    def close(self) -> None:
-        with self._lock:
-            self._closed = True
-            proc = self._proc
-            self._proc = None
-        if proc is None:
-            return
-        try:
-            if proc.stdin is not None:
-                proc.stdin.close()
-        except OSError:
-            pass
-        try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            proc.terminate()
-            try:
-                proc.wait(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-
 
 class RemoteRenderer:
     """Renderer facade used by CLI modes, delegating all LaTeX -> PNG work to `ltx-render`."""
@@ -882,6 +800,7 @@ class RemoteRenderer:
         preamble: str = "",
         no_cache: bool = False,
         typst_mode: bool = False,
+        typst_preamble: str = "",
     ) -> None:
         self.client = client
         self.fg = fg
@@ -892,6 +811,7 @@ class RemoteRenderer:
         self.preamble = preamble.strip()
         self.no_cache = no_cache
         self.typst_mode = typst_mode
+        self.typst_preamble = typst_preamble.strip()
         self.baseline_ratio = optical.baseline_ratio
         self.weight = optical.weight
         self.inline_dpi_factor = optical.inline_dpi_factor
@@ -914,6 +834,7 @@ class RemoteRenderer:
             preamble=combined,
             no_cache=self.no_cache,
             typst_mode=self.typst_mode,
+            typst_preamble=self.typst_preamble,
         )
 
     def with_typst(self, enabled: bool = True) -> RemoteRenderer:
@@ -927,6 +848,7 @@ class RemoteRenderer:
             preamble=self.preamble,
             no_cache=self.no_cache,
             typst_mode=enabled,
+            typst_preamble=self.typst_preamble,
         )
 
     def render_batch(self, specs: Sequence[RenderSpec]) -> tuple[dict[str, RenderedGlyph], dict[str, str]]:
@@ -1045,6 +967,7 @@ class RemoteRenderer:
             weight=weight,
             font=self.font_arg,
             optical=self.optical.enabled,
+            is_light=self.is_light,
             preamble=self.preamble,
             no_cache=self.no_cache,
         )

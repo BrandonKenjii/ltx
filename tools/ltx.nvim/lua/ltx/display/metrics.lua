@@ -21,6 +21,7 @@ local ffi_ready = false
 
 function M.reset()
   cached_size = nil
+  csi16_probed = false
 end
 
 local function probe_csi16()

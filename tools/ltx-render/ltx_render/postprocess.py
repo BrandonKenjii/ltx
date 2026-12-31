@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import io
 import math
-import os
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +12,7 @@ from ltx_render.constants import BASELINE_RATIO, DEFAULT_BORDER, MAX_INLINE_HEIG
 from ltx_render.optical import apply_stroke_weight
 from ltx_render.theme import hex_to_rgb, is_dark_hex, load_theme
 from ltx_render.types import RenderedGlyph
-from ltx_render.util import atomic_tmp, get_pil, png_size_bytes, png_size_file
+from ltx_render.util import atomic_write_bytes, get_pil, png_size_bytes, png_size_file
 
 
 def _bg_rgba(bg_hex: str | None) -> tuple[int, int, int, int]:
@@ -137,6 +136,37 @@ def render_export_png(
         return _encode_png(out_im)
 
 
+def render_postprocessed_png(
+    glyph: RenderedGlyph,
+    bg_hex: str | None,
+    card: bool,
+    theme: dict[str, str],
+    *,
+    pad: int | None = None,
+    crop: bool | None = None,
+    weight: float = 1.0,
+    cell_width: float | None = None,
+    cell_height: float | None = None,
+    baseline_ratio: float | None = None,
+) -> bytes:
+    """Build final post-processed PNG bytes (inline baseline canvas when requested, else export PNG)."""
+    if (
+        not card
+        and cell_width is not None
+        and cell_height is not None
+        and cell_width > 0
+        and cell_height >= 8
+    ):
+        br = BASELINE_RATIO if baseline_ratio is None else baseline_ratio
+        res = layout_inline_cell_png(
+            glyph, float(cell_width), float(cell_height),
+            bg_hex=bg_hex, baseline_ratio=br, weight=weight,
+        )
+        if res is not None:
+            return res[0]
+    return render_export_png(glyph, bg_hex=bg_hex, card=card, theme=theme, pad=pad, crop=crop, weight=weight)
+
+
 def write_render_png(
     glyph: RenderedGlyph,
     bg_hex: str | None,
@@ -188,26 +218,25 @@ def write_render_png(
 
     if not no_cache and out_path.is_file():
         sz = png_size_file(out_path)
-        if sz is None:
+        if sz is not None:
+            return out_path, sz
+        try:
             img_mod, _ = get_pil()
             with img_mod.open(out_path) as im:
                 sz = im.size
-        return out_path, sz
+            if sz[0] > 0 and sz[1] > 0:
+                return out_path, sz
+        except Exception:
+            out_path.unlink(missing_ok=True)
 
-    built: bytes | None = None
-    if use_cell_inline:
-        br = BASELINE_RATIO if baseline_ratio is None else baseline_ratio
-        res = layout_inline_cell_png(
-            glyph, float(cell_width or 0), float(cell_height or 0),
-            bg_hex=bg_hex, baseline_ratio=br, weight=weight,
-        )
-        if res is not None:
-            built = res[0]
-    if built is None:
-        built = render_export_png(glyph, bg_hex=bg_hex, card=card, theme=theme, pad=pad, crop=crop, weight=weight)
-    tmp = atomic_tmp(RENDER_DIR, key, "png")
-    tmp.write_bytes(built)
-    os.replace(tmp, out_path)
+    built = render_postprocessed_png(
+        glyph, bg_hex, card, theme,
+        pad=pad, crop=crop, weight=weight,
+        cell_width=cell_width if use_cell_inline else None,
+        cell_height=cell_height if use_cell_inline else None,
+        baseline_ratio=baseline_ratio,
+    )
+    atomic_write_bytes(out_path, built, stem=key, ext="png")
 
     sz = png_size_bytes(built)
     if sz is None:

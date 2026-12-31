@@ -13,6 +13,8 @@ local setup_augroup = nil ---@type integer?
 ---@param opts? table
 function M.setup(opts)
   local cfg = config.setup(opts)
+  display.reset_env()
+  client.clear_cache()
 
   if setup_augroup then
     pcall(vim.api.nvim_del_augroup_by_id, setup_augroup)
@@ -48,7 +50,7 @@ end
 ---@param opts? { title?: string, pin?: boolean, center?: boolean, enter?: boolean }
 function M.preview_file(path, opts)
   opts = opts or {}
-  local resolved = vim.fs.normalize(vim.fn.expand(path))
+  local resolved = vim.fs.normalize(path)
   if vim.fn.filereadable(resolved) ~= 1 then
     vim.notify("ltx.nvim: file not found: " .. resolved, vim.log.levels.ERROR)
     return
@@ -97,8 +99,6 @@ local function render_and_preview(kind, source, opts)
       kind = kind,
       width = res.width,
       height = res.height,
-      dpi = res.dpi,
-      source = trimmed,
     }, {
       seq = seq,
       pin = opts.pin,
@@ -156,7 +156,15 @@ end
 ---@param opts? table
 function M.render_typst(source, opts)
   opts = opts or {}
-  render_and_preview("typst", source, opts)
+  local req_opts = opts
+  if opts.preamble == nil then
+    local buf = split.resolve_src_buf(opts.buf or 0)
+    local pre = scan.typst_preamble_for_buf(buf)
+    if pre ~= "" then
+      req_opts = vim.tbl_extend("force", opts, { preamble = pre })
+    end
+  end
+  render_and_preview("typst", source, req_opts)
 end
 
 ---@param source string
@@ -169,23 +177,27 @@ end
 ---@param opts? table
 function M.preview_cursor(opts)
   opts = opts or {}
-  local buf = vim.api.nvim_get_current_buf()
+  local cur_buf = vim.api.nvim_get_current_buf()
+  local buf = split.resolve_src_buf(cur_buf)
   local pos = vim.api.nvim_win_get_cursor(0)
   local span = scan.at_cursor(buf, pos[1], pos[2])
   if not span then
-    vim.notify("ltx.nvim: no LaTeX, TikZ, or PNG image under cursor", vim.log.levels.INFO)
+    vim.notify("ltx.nvim: no LaTeX, Typst, TikZ, or PNG image under cursor", vim.log.levels.INFO)
     return
   end
   if span.kind == "image" then
-    M.preview_file(span.text, { title = span.title, pin = opts.pin, center = opts.center })
+    M.preview_file(span.text, { title = span.title, pin = opts.pin, center = opts.center, enter = opts.enter })
     return
   end
+  local req_opts = vim.tbl_extend("force", opts, { display = span.display, snippet = span.snippet, title = span.title })
+  if span.kind == "typst" and req_opts.preamble == nil then
+    local pre = scan.typst_preamble_for_buf(buf)
+    if pre ~= "" then
+      req_opts.preamble = pre
+    end
+  end
   local src = span.kind == "tikz" and scan.with_tex_preamble(span.text, buf) or span.text
-  render_and_preview(
-    span.kind,
-    src,
-    vim.tbl_extend("force", opts, { display = span.display, snippet = span.snippet, title = span.title })
-  )
+  render_and_preview(span.kind, src, req_opts)
 end
 
 ---@param kind? "latex"|"tikz"|"typst"
@@ -193,8 +205,10 @@ end
 ---@param line2? integer
 ---@param opts? table
 function M.preview_range(kind, line1, line2, opts)
-  local buf = vim.api.nvim_get_current_buf()
-  local text = vim.trim(scan.get_range_text(buf, line1, line2))
+  opts = opts or {}
+  local cur_buf = vim.api.nvim_get_current_buf()
+  local buf = split.resolve_src_buf(cur_buf)
+  local text = vim.trim(scan.get_range_text(cur_buf, line1, line2))
   if text == "" then
     vim.notify("ltx.nvim: selection is empty", vim.log.levels.WARN)
     return
@@ -207,30 +221,41 @@ function M.preview_range(kind, line1, line2, opts)
       chosen = scan.is_diagram(text) and "tikz" or "latex"
     end
   end
+  local req_opts = opts
   if chosen == "tikz" then
     text = scan.with_tex_preamble(text, buf)
+  elseif chosen == "typst" and opts.preamble == nil then
+    local pre = scan.typst_preamble_for_buf(buf)
+    if pre ~= "" then
+      req_opts = vim.tbl_extend("force", opts, { preamble = pre })
+    end
   end
-  render_and_preview(chosen, text, opts)
+  render_and_preview(chosen, text, req_opts)
 end
 
 ---@param buf? integer
 function M.inline_enable(buf)
-  split.close(buf)
-  inline.enable(buf)
+  local target = split.resolve_src_buf(buf)
+  split.close(target)
+  inline.enable(target)
 end
 
 ---@param buf? integer
 function M.inline_disable(buf)
-  inline.disable(buf)
+  inline.disable(split.resolve_src_buf(buf))
 end
 
 ---@param buf? integer
 function M.inline_toggle(buf)
-  if not inline.is_enabled(buf) then
-    split.close(buf)
+  local target = split.resolve_src_buf(buf)
+  local was_on = inline.is_enabled(target)
+  if not was_on then
+    split.close(target)
   end
-  local on = inline.toggle(buf)
-  vim.notify("ltx inline rendering: " .. (on and "ON" or "OFF"), vim.log.levels.INFO)
+  local on = inline.toggle(target)
+  if on or was_on then
+    vim.notify("ltx inline rendering: " .. (on and "ON" or "OFF"), vim.log.levels.INFO)
+  end
 end
 
 ---@param buf? integer
@@ -247,28 +272,33 @@ end
 ---@param buf? integer
 ---@param opts? { position?: "right"|"below", focus?: boolean }
 function M.split_toggle(buf, opts)
-  local on = split.toggle(buf, opts)
-  vim.notify("ltx side-by-side: " .. (on and "ON" or "OFF"), vim.log.levels.INFO)
+  local target = split.resolve_src_buf(buf)
+  local was_on = split.is_enabled(target)
+  local on = split.toggle(target, opts)
+  if on or was_on then
+    vim.notify("ltx side-by-side: " .. (on and "ON" or "OFF"), vim.log.levels.INFO)
+  end
 end
 
 ---@param mode "inline"|"split"|"side-by-side"|"off"
 ---@param buf? integer
 ---@param opts? { position?: "right"|"below", focus?: boolean }
 function M.set_mode(mode, buf, opts)
+  local target = split.resolve_src_buf(buf)
   local m = (mode or ""):lower()
   if m == "inline" then
-    split.close(buf)
-    if inline.enable(buf) then
+    split.close(target)
+    if inline.enable(target) then
       vim.notify("ltx mode: inline", vim.log.levels.INFO)
     end
   elseif m == "split" or m == "side-by-side" then
-    inline.disable(buf)
-    if split.open(buf, opts) then
+    inline.disable(target)
+    if split.open(target, opts) then
       vim.notify("ltx mode: side-by-side", vim.log.levels.INFO)
     end
   elseif m == "off" then
-    split.close(buf)
-    inline.disable(buf)
+    split.close(target)
+    inline.disable(target)
     vim.notify("ltx mode: off", vim.log.levels.INFO)
   else
     vim.notify("ltx.nvim: invalid mode (use inline, split, or off)", vim.log.levels.ERROR)
@@ -279,11 +309,13 @@ end
 ---@param all? boolean
 function M.clear(buf, all)
   if all then
+    ui.close_preview()
     split.close_all()
     inline.clear_all()
   else
-    split.close(buf)
-    inline.disable(buf)
+    local target = split.resolve_src_buf(buf)
+    split.close(target)
+    inline.disable(target)
   end
 end
 

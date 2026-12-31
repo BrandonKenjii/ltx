@@ -22,20 +22,23 @@ from ltx_tikz.constants import (
     DEFAULT_TIKZ_LIBS,
     FMT_DIR,
     IMG_CACHE_DIR,
+    PGFPLOTS_ENVS,
     PRELOADED_RICH_PACKAGES,
     RICH_VERSION,
 )
 from ltx_tikz.render_client import RenderedGlyph
-from ltx_tikz.util import atomic_tmp, named_lock, safe_tex_env
+from ltx_tikz.util import atomic_copy, atomic_tmp, keyed_lock, safe_tex_env
 
 ADDON_FMT_PKGS = frozenset({"pgfplots", "circuitikz", "forest"})
-_USEPKG_LINE_RE = re.compile(r"^\\usepackage(?:\[[^\]]*\])?\{([^{}]+)\}$")
+_USEPKG_LINE_RE = re.compile(r"^\\usepackage\{([^{}]+)\}$")
 _LINE_ERR_RE = re.compile(r"^l\.(\d+)\b(.*)$")
+_PGFPLOTS_ENVS_ALT = "|".join(sorted(PGFPLOTS_ENVS))
+_STALE_FMT_TOKENS = ("stymied", "fatal format file error", "can't find the format file")
 
 _AUTODETECT_PKG_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
-            r"\\begin\{(?:axis|semilogxaxis|semilogyaxis|loglogaxis|polaraxis|groupplot)\}|"
+            rf"\\begin\{{(?:{_PGFPLOTS_ENVS_ALT})\}}|"
             r"\\(?:addplot|pgfplotsset|usepgfplotslibrary)\b"
         ),
         "pgfplots",
@@ -45,14 +48,19 @@ _AUTODETECT_PKG_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\\tdplot[A-Za-z]*\b"), "tikz-3dplot"),
     (re.compile(r"\\tkz[A-Z][A-Za-z]*\b"), "tkz-euclide"),
     (re.compile(r"\\chemfig\b"), "chemfig"),
-    (re.compile(r"\\Tree\b"), "tikz-qtree"),
+    (re.compile(r"\\Tree(?![A-Za-z])"), "tikz-qtree"),
 )
 
 _fmt_locks_guard = threading.Lock()
-_fmt_locks: dict[str, threading.Lock] = {}
+_fmt_locks: dict[str, tuple[threading.Lock, int]] = {}
 _addon_guard = threading.Lock()
 _addon_inflight: set[str] = set()
 _addon_failed: set[str] = set()
+
+
+def clear_addon_state() -> None:
+    with _addon_guard:
+        _addon_failed.clear()
 
 
 def save_cache_entry(key: str, im: Any, depth: int, height: int, has_baseline: bool) -> RenderedGlyph:
@@ -61,11 +69,16 @@ def save_cache_entry(key: str, im: Any, depth: int, height: int, has_baseline: b
     meta_path = IMG_CACHE_DIR / f"{key}.json"
     tmp_png = atomic_tmp(IMG_CACHE_DIR, key, "png")
     tmp_meta = atomic_tmp(IMG_CACHE_DIR, key, "json")
-    im.save(tmp_png, format="PNG", compress_level=1, optimize=False)
-    meta = {"w": im.width, "h": im.height, "depth": depth, "height": height, "has_baseline": has_baseline}
-    tmp_meta.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
-    os.replace(tmp_png, png_path)
-    os.replace(tmp_meta, meta_path)
+    try:
+        im.save(tmp_png, format="PNG", compress_level=1, optimize=False)
+        meta = {"w": im.width, "h": im.height, "depth": depth, "height": height, "has_baseline": has_baseline}
+        tmp_meta.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp_png, png_path)
+        os.replace(tmp_meta, meta_path)
+    except BaseException:
+        tmp_png.unlink(missing_ok=True)
+        tmp_meta.unlink(missing_ok=True)
+        raise
     return RenderedGlyph(png_path=png_path, **meta)
 
 
@@ -75,11 +88,17 @@ def load_cache_entry(key: str) -> RenderedGlyph | None:
     if not (png_path.is_file() and meta_path.is_file()):
         return None
     try:
+        if png_path.stat().st_size <= 0:
+            return None
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        w = int(meta["w"])
+        h = int(meta["h"])
+        if w <= 0 or h <= 0:
+            return None
         return RenderedGlyph(
             png_path=png_path,
-            w=int(meta["w"]),
-            h=int(meta["h"]),
+            w=w,
+            h=h,
             depth=int(meta["depth"]),
             height=int(meta["height"]),
             has_baseline=bool(meta["has_baseline"]),
@@ -97,37 +116,43 @@ def _build_format_cached(
     timeout: int,
     tmp_prefix: str,
 ) -> Path | None:
-    FMT_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        FMT_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
     fmt_path = FMT_DIR / f"{fmt_name}.fmt"
     if fmt_path.is_file() and not rebuild:
         return fmt_path
 
-    tlock = named_lock(_fmt_locks, _fmt_locks_guard, fmt_name)
     lock_path = FMT_DIR / f"{fmt_name}.lock"
-    with tlock, open(lock_path, "w") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
-        if fmt_path.is_file() and not rebuild:
-            return fmt_path
-        with tempfile.TemporaryDirectory(prefix=tmp_prefix) as td:
-            tp = Path(td)
-            (tp / "fmt.tex").write_text(src, encoding="utf-8")
-            try:
-                res = subprocess.run(
-                    [engine, "-no-shell-escape", "-ini", f"-jobname={fmt_name}", f"&{engine}", r"\input{fmt.tex}"],
-                    cwd=td,
-                    env=safe_tex_env(),
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                )
-            except (OSError, subprocess.TimeoutExpired):
-                return None
-            built = tp / f"{fmt_name}.fmt"
-            if res.returncode == 0 and built.is_file():
-                tmp_dst = atomic_tmp(FMT_DIR, fmt_name, "fmt")
-                shutil.copy2(built, tmp_dst)
-                os.replace(tmp_dst, fmt_path)
-                return fmt_path
+    with keyed_lock(_fmt_locks, _fmt_locks_guard, fmt_name):
+        try:
+            with open(lock_path, "w") as lf:
+                fcntl.flock(lf, fcntl.LOCK_EX)
+                if fmt_path.is_file() and not rebuild:
+                    return fmt_path
+                if rebuild:
+                    fmt_path.unlink(missing_ok=True)
+                with tempfile.TemporaryDirectory(prefix=tmp_prefix) as td:
+                    tp = Path(td)
+                    (tp / "fmt.tex").write_text(src, encoding="utf-8")
+                    try:
+                        res = subprocess.run(
+                            [engine, "-no-shell-escape", "-ini", f"-jobname={fmt_name}", f"&{engine}", r"\input{fmt.tex}"],
+                            cwd=td,
+                            env=safe_tex_env(),
+                            capture_output=True,
+                            text=True,
+                            timeout=timeout,
+                        )
+                    except (OSError, subprocess.TimeoutExpired):
+                        return None
+                    built = tp / f"{fmt_name}.fmt"
+                    if res.returncode == 0 and built.is_file():
+                        atomic_copy(built, fmt_path, stem=fmt_name, ext="fmt")
+                        return fmt_path
+        except OSError:
+            return None
     return None
 
 
@@ -143,12 +168,24 @@ def ensure_rich_format(rebuild: bool = False, addon_pkg: str | None = None) -> P
     src = (
         "\\documentclass[border=4pt,12pt]{standalone}\n"
         "\\usepackage[dvipsnames,svgnames]{xcolor}\n"
-        f"\\usepackage{{{BASE_PACKAGES},cancel,tikz,tikz-cd}}\n"
+        f"\\usepackage{{{BASE_PACKAGES},varwidth,cancel,tikz,tikz-cd}}\n"
         f"\\usetikzlibrary{{{libs}}}\n"
         f"{extra}"
         "\\dump\n"
     )
     return _build_format_cached("pdflatex", fmt_name, src, rebuild=rebuild, timeout=60, tmp_prefix="ltxrichfmt-")
+
+
+def rebuild_existing_addon_fmts() -> list[Path]:
+    clear_addon_state()
+    rebuilt: list[Path] = []
+    for pkg in sorted(ADDON_FMT_PKGS):
+        addon_path = FMT_DIR / f"ltxrich-v{RICH_VERSION}-{pkg}.fmt"
+        if addon_path.is_file():
+            res = ensure_rich_format(rebuild=True, addon_pkg=pkg)
+            if res is not None:
+                rebuilt.append(res)
+    return rebuilt
 
 
 def schedule_addon_fmt_build(pkg: str) -> None:
@@ -183,9 +220,8 @@ def select_rich_fmt(
     lines = preamble_lines.splitlines()
     found_addons: list[str] = []
     for ln in lines:
-        st = ln.strip()
-        m = _USEPKG_LINE_RE.match(st)
-        if not m or "[" in st:
+        m = _USEPKG_LINE_RE.match(ln.strip())
+        if not m:
             continue
         for p in (x.strip() for x in m.group(1).split(",") if x.strip()):
             if p in ADDON_FMT_PKGS and p not in found_addons:
@@ -197,9 +233,8 @@ def select_rich_fmt(
         if addon_path.is_file():
             kept: list[str] = []
             for ln in lines:
-                st = ln.strip()
-                m = _USEPKG_LINE_RE.match(st)
-                if m and "[" not in st:
+                m = _USEPKG_LINE_RE.match(ln.strip())
+                if m:
                     pkgs = [p.strip() for p in m.group(1).split(",") if p.strip() and p.strip() != pkg]
                     if pkgs:
                         kept.append(f"\\usepackage{{{','.join(pkgs)}}}")
@@ -211,9 +246,9 @@ def select_rich_fmt(
     return base_fmt, preamble_lines
 
 
-def extract_pdflatex_error(stdout: str, body_offset: int = 0) -> str:
+def extract_pdflatex_error(output: str, body_offset: int = 0) -> str:
     picked: list[str] = []
-    for ln in stdout.splitlines():
+    for ln in output.splitlines():
         st = ln.strip()
         if not st:
             continue
@@ -249,10 +284,11 @@ def _run_converter(cmd: list[str], cwd: str, out_path: Path, fallback_err: str) 
         return str(exc)
     if r.returncode == 0 and out_path.is_file():
         return None
-    return r.stderr.strip() or fallback_err
+    return r.stderr.strip() or r.stdout.strip() or fallback_err
 
 
 def rasterize_pdf(pdf_path: Path, png_path: Path, dpi: int, cwd: str) -> str | None:
+    gs_err: str | None = None
     if shutil.which("gs"):
         cmd = [
             "gs", "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER",
@@ -260,14 +296,20 @@ def rasterize_pdf(pdf_path: Path, png_path: Path, dpi: int, cwd: str) -> str | N
             "-dTextAlphaBits=4", "-dGraphicsAlphaBits=4",
             f"-sOutputFile={png_path.name}", pdf_path.name,
         ]
-        return _run_converter(cmd, cwd, png_path, "gs failed")
+        gs_err = _run_converter(cmd, cwd, png_path, "gs failed")
+        if gs_err is None:
+            return None
+        png_path.unlink(missing_ok=True)
 
     if shutil.which("pdftocairo"):
         stem = png_path.with_suffix("").name
         cmd = ["pdftocairo", "-png", "-transp", "-r", str(dpi), "-singlefile", pdf_path.name, stem]
-        return _run_converter(cmd, cwd, png_path, "pdftocairo failed")
+        cairo_err = _run_converter(cmd, cwd, png_path, "pdftocairo failed")
+        if cairo_err is None:
+            return None
+        return gs_err or cairo_err
 
-    return "neither gs nor pdftocairo is installed"
+    return gs_err or "neither gs nor pdftocairo is installed"
 
 
 def pdf_to_svg(pdf_path: Path, svg_path: Path, cwd: str) -> str | None:
@@ -318,7 +360,7 @@ def _build_rich_tex_doc(
 
     border_str = f"{max(0.0, border):g}pt"
     compress_line = "" if compress_pdf else "\\pdfcompresslevel=0\\pdfobjcompresslevel=0\n"
-    if fmt_path is not None:
+    if fmt_path is not None and fmt_path.is_file():
         header = f"\\standaloneconfig{{border={border_str}}}\n" if abs(border - 4.0) > 1e-6 else ""
         cmd = ["pdflatex", "-no-shell-escape", f"-fmt={fmt_path}", "-interaction=nonstopmode", "-halt-on-error", "doc.tex"]
     else:
@@ -326,7 +368,7 @@ def _build_rich_tex_doc(
         header = (
             f"\\documentclass[border={border_str},12pt]{{standalone}}\n"
             "\\usepackage[dvipsnames,svgnames]{xcolor}\n"
-            f"\\usepackage{{{base_packages},cancel,tikz,tikz-cd}}\n"
+            f"\\usepackage{{{base_packages},varwidth,cancel,tikz,tikz-cd}}\n"
             f"\\usetikzlibrary{{{libs}}}\n"
         )
         cmd = ["pdflatex", "-no-shell-escape", "-interaction=nonstopmode", "-halt-on-error", "doc.tex"]
@@ -339,7 +381,7 @@ def _build_rich_tex_doc(
             doc_setup += "\\colorlet{white}{ltxbg}\n"
 
     pre = (preamble_lines.rstrip() + "\n") if preamble_lines.strip() else ""
-    prefix = f"{header}{compress_line}{pre}{colors}\\begin{{document}}\n{doc_setup}"
+    prefix = f"{header}{compress_line}{colors}{pre}\\begin{{document}}\n{doc_setup}"
     return f"{prefix}{body}\n\\end{{document}}\n", prefix.count("\n"), cmd
 
 
@@ -362,8 +404,9 @@ def compile_rich_pdf(
 ) -> tuple[Path | None, str]:
     """Compile a standalone TikZ document to doc.pdf inside td."""
     orig_preamble = _fallback_preamble if _fallback_preamble is not None else preamble_lines
-    if fmt_path is not None and _fallback_preamble is None:
-        fmt_path, preamble_lines = select_rich_fmt(preamble_lines, fmt_path, warm_addon=warm_addon_fmt)
+    eff_fmt = fmt_path if (fmt_path is not None and fmt_path.is_file()) else None
+    if eff_fmt is not None and _fallback_preamble is None:
+        eff_fmt, preamble_lines = select_rich_fmt(preamble_lines, eff_fmt, warm_addon=warm_addon_fmt)
 
     tp = Path(td)
     src, body_offset, cmd = _build_rich_tex_doc(
@@ -371,7 +414,7 @@ def compile_rich_pdf(
         preamble_lines,
         fg_hex,
         border,
-        fmt_path,
+        eff_fmt,
         theme=theme,
         adapt_dark=adapt_dark,
         map_white=map_white,
@@ -386,11 +429,10 @@ def compile_rich_pdf(
     except (OSError, subprocess.TimeoutExpired) as exc:
         return None, str(exc)
 
-    if fmt_path is not None and r1.returncode != 0 and any(
-        tok in r1.stdout.lower() for tok in ("stymied", "fatal format file error")
-    ):
+    combined = r1.stdout + "\n" + r1.stderr
+    if eff_fmt is not None and r1.returncode != 0 and any(tok in combined.lower() for tok in _STALE_FMT_TOKENS):
         try:
-            fmt_path.unlink(missing_ok=True)
+            eff_fmt.unlink(missing_ok=True)
         except OSError:
             pass
         return compile_rich_pdf(
@@ -414,10 +456,11 @@ def compile_rich_pdf(
     if r1.returncode == 0 and ("Rerun to get" in r1.stdout or "Please rerun" in r1.stdout):
         try:
             r1 = subprocess.run(cmd, cwd=td, env=safe_tex_env(), capture_output=True, text=True, timeout=timeout)
+            combined = r1.stdout + "\n" + r1.stderr
         except (OSError, subprocess.TimeoutExpired) as exc:
             return None, str(exc)
 
     pdf = tp / "doc.pdf"
     if r1.returncode != 0 or not pdf.is_file():
-        return None, extract_pdflatex_error(r1.stdout, body_offset=body_offset)
+        return None, extract_pdflatex_error(combined, body_offset=body_offset)
     return pdf, ""

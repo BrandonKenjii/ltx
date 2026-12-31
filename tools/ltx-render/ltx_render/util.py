@@ -1,14 +1,24 @@
-"""Low-level helpers for ltx-render: lazy Pillow import, locks, PNG probes, and TeX guards."""
+"""Low-level helpers for ltx-render: lazy Pillow import, locks, atomic IO, PNG probes, and TeX guards."""
 
 from __future__ import annotations
 
 import os
+import shutil
 import struct
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ltx_render.constants import ALL_DIAGRAM_ENVS, ENV_BEGIN_RE, RICH_TEX_RE, UNICODE_MATH_MAP, UNSAFE_TEX_RE
+from ltx_render.constants import (
+    ALL_DIAGRAM_ENVS,
+    ENV_BEGIN_RE,
+    RICH_TEX_RE,
+    UNICODE_MATH_MAP,
+    UNSAFE_PREAMBLE_RE,
+    UNSAFE_TEX_RE,
+)
 
 if TYPE_CHECKING:
     from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +26,15 @@ if TYPE_CHECKING:
 _image_mod: Any = None
 _image_draw_mod: Any = None
 _pil_lock = threading.Lock()
+
+_UNSAFE_TEX_ENV_VARS = (
+    "TEXMFCNF",
+    "TEXINPUTS",
+    "TEXMFOUTPUT",
+    "TEXMF_OUTPUT_DIRECTORY",
+    "shell_escape",
+    "shell_escape_commands",
+)
 
 
 def new_pool(max_workers: int, prefix: str = "ltx-render") -> ThreadPoolExecutor:
@@ -57,7 +76,7 @@ def png_size_file(path: Path) -> tuple[int, int] | None:
 
 def compile_workers(task_count: int = 8) -> int:
     env_val = os.environ.get("LTX_WORKERS", "").strip()
-    if env_val.isdigit() and int(env_val) > 0:
+    if env_val.isascii() and env_val.isdigit() and int(env_val) > 0:
         cap = int(env_val)
     else:
         cap = min(8, os.cpu_count() or 1)
@@ -76,26 +95,70 @@ def clamp(val: float, lo: float, hi: float) -> float:
     return lo if val < lo else (hi if val > hi else val)
 
 
-def named_lock(table: dict[str, threading.Lock], guard: threading.Lock, name: str) -> threading.Lock:
-    """Return a per-key lock, pruning idle entries once the table grows past 512."""
+@contextmanager
+def keyed_lock(
+    table: dict[str, tuple[threading.Lock, int]],
+    guard: threading.Lock,
+    name: str,
+) -> Iterator[None]:
+    """Acquire a reference-counted per-key lock that safely evicts when unreferenced."""
     with guard:
-        lk = table.get(name)
-        if lk is None:
-            if len(table) > 512:
-                for k in list(table):
-                    if not table[k].locked():
-                        del table[k]
+        entry = table.get(name)
+        if entry is None:
             lk = threading.Lock()
-            table[name] = lk
-        return lk
+            table[name] = (lk, 1)
+        else:
+            lk, count = entry
+            table[name] = (lk, count + 1)
+    lk.acquire()
+    try:
+        yield
+    finally:
+        lk.release()
+        with guard:
+            cur = table.get(name)
+            if cur is not None:
+                cur_lk, count = cur
+                if count <= 1:
+                    table.pop(name, None)
+                else:
+                    table[name] = (cur_lk, count - 1)
 
 
 def atomic_tmp(directory: Path, stem: str, ext: str) -> Path:
     return directory / f".{stem}.{os.getpid()}.{threading.get_ident()}.{ext}"
 
 
+def atomic_write_bytes(path: Path, data: bytes, stem: str | None = None, ext: str | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = atomic_tmp(path.parent, stem or path.stem, ext or (path.suffix.lstrip(".") or "tmp"))
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def atomic_write_text(path: Path, text: str, stem: str | None = None, ext: str | None = None) -> None:
+    atomic_write_bytes(path, text.encode("utf-8"), stem=stem, ext=ext)
+
+
+def atomic_copy(src: Path, dst: Path, stem: str | None = None, ext: str | None = None) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = atomic_tmp(dst.parent, stem or dst.stem, ext or (dst.suffix.lstrip(".") or "tmp"))
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def safe_tex_env() -> dict[str, str]:
     env = os.environ.copy()
+    for var in _UNSAFE_TEX_ENV_VARS:
+        env.pop(var, None)
     env["openout_any"] = "p"
     env["openin_any"] = "p"
     env["max_print_line"] = "10000"
@@ -120,9 +183,14 @@ def check_unsafe(expr: str) -> str | None:
     return None
 
 
-def needs_rich_engine(expr: str, is_env: bool) -> bool:
-    if is_env:
-        em = ENV_BEGIN_RE.match(expr)
-        if em and em.group(1) in ALL_DIAGRAM_ENVS:
-            return True
+def check_unsafe_preamble(preamble: str) -> str | None:
+    if not preamble:
+        return None
+    m = UNSAFE_PREAMBLE_RE.search(preamble)
+    if m:
+        return f"blocked unsafe preamble command: {m.group(0)}"
+    return None
+
+
+def needs_rich_engine(expr: str) -> bool:
     return bool(RICH_TEX_RE.search(expr))

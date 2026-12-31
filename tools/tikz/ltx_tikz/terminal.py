@@ -16,8 +16,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from ltx_tikz.constants import CACHE_DIR
-
 
 @dataclass(frozen=True)
 class TermMetrics:
@@ -112,6 +110,25 @@ _KITTY_DIACRITICS: tuple[str, ...] = tuple(
 _KITTY_MAX_GRID = len(_KITTY_DIACRITICS)
 
 
+def _kitty_apc_chunks(png_bytes: bytes, first_header: str) -> str:
+    b64 = base64.b64encode(png_bytes).decode("ascii")
+    chunk_size = 4096
+    parts: list[str] = []
+    total = len(b64)
+    offset = 0
+    first = True
+    while offset < total:
+        chunk = b64[offset : offset + chunk_size]
+        offset += chunk_size
+        more = 1 if offset < total else 0
+        if first:
+            parts.append(f"\x1b_G{first_header},m={more};{chunk}\x1b\\")
+            first = False
+        else:
+            parts.append(f"\x1b_Gm={more};{chunk}\x1b\\")
+    return "".join(parts)
+
+
 def kitty_image_seq(
     png_bytes: bytes,
     cols: int,
@@ -121,68 +138,40 @@ def kitty_image_seq(
     use_placeholders: bool | None = None,
 ) -> str:
     """Encode PNG bytes for Kitty (direct `a=T` for multi-row scrollback, `U=1` for 1-row/tmux)."""
+    if not png_bytes:
+        return ""
     c_max = max(1, min(_KITTY_MAX_GRID, cols))
     r_max = max(1, min(_KITTY_MAX_GRID, rows))
     if use_placeholders is None:
         use_placeholders = r_max == 1 or bool(os.environ.get("TMUX"))
 
+    pad = " " * max(0, pad_cols)
     if not use_placeholders:
-        pad = " " * max(0, pad_cols)
-        b64 = base64.b64encode(png_bytes).decode("ascii")
-        chunk_size = 4096
-        parts: list[str] = []
-        total = len(b64)
-        offset = 0
-        first = True
-        while offset < total:
-            chunk = b64[offset : offset + chunk_size]
-            offset += chunk_size
-            more = 1 if offset < total else 0
-            if first:
-                parts.append(f"\x1b_Ga=T,f=100,t=d,q=2,c={c_max},r={r_max},m={more};{chunk}\x1b\\")
-                first = False
-            else:
-                parts.append(f"\x1b_Gm={more};{chunk}\x1b\\")
-        return f"{pad}{''.join(parts)}"
+        hdr = f"a=T,f=100,t=d,q=2,c={c_max},r={r_max}"
+        return f"{pad}{_kitty_apc_chunks(png_bytes, hdr)}"
 
     digest = hashlib.blake2b(png_bytes + f":{c_max}x{r_max}".encode("ascii"), digest_size=3).digest()
     low24 = int.from_bytes(digest, "big") or 1
     full_id = (_KITTY_ID_MSB << 24) | low24
 
-    b64 = base64.b64encode(png_bytes).decode("ascii")
-    chunk_size = 4096
-    parts = []
-    total = len(b64)
-    offset = 0
-    first = True
-    while offset < total:
-        chunk = b64[offset : offset + chunk_size]
-        offset += chunk_size
-        more = 1 if offset < total else 0
-        if first:
-            parts.append(
-                f"\x1b_Ga=T,U=1,C=1,f=100,t=d,q=2,i={full_id},c={c_max},r={r_max},m={more};{chunk}\x1b\\"
-            )
-            first = False
-        else:
-            parts.append(f"\x1b_Gm={more};{chunk}\x1b\\")
+    hdr = f"a=T,U=1,C=1,f=100,t=d,q=2,i={full_id},c={c_max},r={r_max}"
+    tx = _kitty_apc_chunks(png_bytes, hdr)
 
     r_c = (low24 >> 16) & 0xFF
     g_c = (low24 >> 8) & 0xFF
     b_c = low24 & 0xFF
     msb_d = _KITTY_DIACRITICS[_KITTY_ID_MSB]
     fg_seq = f"\x1b[38;2;{r_c};{g_c};{b_c}m"
-    pad = " " * max(0, pad_cols)
     out_rows: list[str] = []
     for row in range(r_max):
         rd = _KITTY_DIACRITICS[row]
         cells = "".join(f"{_KITTY_PLACEHOLDER}{rd}{_KITTY_DIACRITICS[col]}{msb_d}" for col in range(c_max))
         out_rows.append(f"{pad}{fg_seq}{cells}\x1b[39m")
-    return "".join(parts) + "\n".join(out_rows)
+    return tx + "\n".join(out_rows)
 
 
 def copy_png_to_clipboard(png_bytes: bytes) -> bool:
-    wl_copy = shutil.which("wl-copy")
+    wl_copy = shutil.which("wl-copy") if os.environ.get("WAYLAND_DISPLAY") else None
     if wl_copy:
         try:
             res = subprocess.run(
@@ -192,9 +181,10 @@ def copy_png_to_clipboard(png_bytes: bytes) -> bool:
                 stderr=subprocess.DEVNULL,
                 timeout=5,
             )
-            return res.returncode == 0
+            if res.returncode == 0:
+                return True
         except (OSError, subprocess.TimeoutExpired):
-            return False
+            pass
     xclip = shutil.which("xclip")
     if xclip:
         try:
@@ -216,7 +206,7 @@ def readline_history(history_file: Path, max_entries: int = 500) -> Iterator[Non
     try:
         import readline
 
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        history_file.parent.mkdir(parents=True, exist_ok=True)
         if history_file.is_file():
             readline.read_history_file(history_file)
         readline.set_history_length(max_entries)

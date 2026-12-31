@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import shutil
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ltx_render import __version__
 from ltx_render.constants import CACHE_DIR, DEFAULT_LIGHT_BG, DEFAULT_LIGHT_FG, MATH_FONT_NAMES
+
+if TYPE_CHECKING:
+    from ltx_render.engine import LatexRenderer
 
 
 def build_parser(prog: str) -> argparse.ArgumentParser:
@@ -46,7 +51,7 @@ def build_parser(prog: str) -> argparse.ArgumentParser:
     p.add_argument("--bg", help="Background hex color (default: transparent)")
     p.add_argument("--light", action="store_true", help="Use light background and dark foreground defaults")
     p.add_argument("--card", action="store_true", help="Render on a rounded theme-colored card")
-    p.add_argument("--pad", type=int, help="Explicit padding in pixels around rendered PNG")
+    p.add_argument("--pad", type=int, help="Explicit padding in pixels around rendered PNG (0–256)")
     crop_grp = p.add_mutually_exclusive_group()
     crop_grp.add_argument("--crop", dest="crop", action="store_true", default=None, help="Tightly crop vertical margins")
     crop_grp.add_argument("--no-crop", dest="crop", action="store_false", help="Preserve dvipng baseline vertical margins")
@@ -69,11 +74,25 @@ def build_parser(prog: str) -> argparse.ArgumentParser:
     return p
 
 
-def _rebuild_formats_only(prog: str, renderer: object) -> int:
-    from ltx_render.engine import LatexRenderer
-    from ltx_render.formats import ensure_rich_format
+def _validate_numeric_args(args: argparse.Namespace) -> str | None:
+    if args.weight is not None and (not math.isfinite(args.weight) or args.weight < 0.7 or args.weight > 2.0):
+        return "weight must be between 0.7 and 2.0"
+    if not math.isfinite(args.scale) or args.scale <= 0:
+        return "scale must be a positive finite number"
+    if args.pad is not None and (args.pad < 0 or args.pad > 256):
+        return "pad must be between 0 and 256"
+    if args.cell_width is not None and (not math.isfinite(args.cell_width) or args.cell_width < 2.0 or args.cell_width > 256.0):
+        return "cell-width must be between 2 and 256"
+    if args.cell_height is not None and (not math.isfinite(args.cell_height) or args.cell_height < 8.0 or args.cell_height > 256.0):
+        return "cell-height must be between 8 and 256"
+    if args.dpi is not None and (args.dpi < 36 or args.dpi > 600):
+        return "dpi must be between 36 and 600"
+    return None
 
-    assert isinstance(renderer, LatexRenderer)
+
+def _rebuild_formats_only(prog: str, renderer: LatexRenderer) -> int:
+    from ltx_render.formats import ensure_rich_format, rebuild_existing_addon_fmts
+
     fmt = renderer.get_fmt()
     if fmt is None:
         sys.stderr.write(f"{prog}: failed to build precompiled LaTeX format\n")
@@ -82,6 +101,8 @@ def _rebuild_formats_only(prog: str, renderer: object) -> int:
     rfmt = ensure_rich_format(rebuild=True)
     if rfmt is not None:
         print(f"Built {rfmt}")
+    for afmt in rebuild_existing_addon_fmts():
+        print(f"Built {afmt}")
     return 0
 
 
@@ -97,16 +118,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     prog = Path(sys.argv[0]).name if sys.argv else "ltx-render"
     args = build_parser(prog).parse_args(argv)
 
-    if args.clear_cache:
-        if CACHE_DIR.exists():
-            shutil.rmtree(CACHE_DIR, ignore_errors=True)
-        print(f"Cleared {CACHE_DIR}", file=sys.stderr if (args.worker or args.batch or args.json) else sys.stdout)
-        if not args.expr and not args.rebuild_fmt and not args.worker and not args.batch and not args.font_info:
-            return 0
+    num_err = _validate_numeric_args(args)
+    if num_err is not None:
+        sys.stderr.write(f"{prog}: {num_err}\n")
+        return 2
 
     if args.preamble is not None and not args.preamble.is_file():
         sys.stderr.write(f"{prog}: preamble not found: {args.preamble}\n")
         return 2
+
+    if args.clear_cache:
+        if CACHE_DIR.exists():
+            shutil.rmtree(CACHE_DIR, ignore_errors=True)
+        quiet_stdout = args.worker or args.batch or args.json or args.out == "-" or not sys.stdout.isatty()
+        print(f"Cleared {CACHE_DIR}", file=sys.stderr if quiet_stdout else sys.stdout)
+        if not args.expr and sys.stdin.isatty() and not args.rebuild_fmt and not args.worker and not args.batch and not args.font_info:
+            return 0
 
     from ltx_render.theme import is_dark_hex, load_theme, normalize_hex
 
@@ -166,13 +193,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     from ltx_render.engine import LatexRenderer
+    from ltx_render.util import check_unsafe_preamble
     from ltx_render.worker import load_preamble
+
+    if args.preamble_text:
+        pre_err = check_unsafe_preamble(args.preamble_text)
+        if pre_err is not None:
+            sys.stderr.write(f"{prog}: {pre_err}\n")
+            return 2
 
     base_pre = load_preamble(args.preamble, include_user=not args.no_user_preamble)
     full_pre = "\n".join(p for p in (base_pre.strip(), args.preamble_text.strip()) if p)
-    renderer = LatexRenderer(fg=fg, preamble=full_pre, no_cache=args.no_cache, rebuild_fmt=args.rebuild_fmt, optical=opt)
+    renderer = LatexRenderer(preamble=full_pre, no_cache=args.no_cache, rebuild_fmt=args.rebuild_fmt, optical=opt)
 
-    if args.rebuild_fmt and not args.expr:
+    if args.rebuild_fmt and not args.expr and sys.stdin.isatty():
         return _rebuild_formats_only(prog, renderer)
 
     raw_text = " ".join(args.expr).strip()
@@ -183,14 +217,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stderr.write(f"{prog}: no LaTeX expression provided\n")
             return 2
 
-    from ltx_render.postprocess import render_export_png, write_render_png
+    from ltx_render.postprocess import render_postprocessed_png, write_render_png
     from ltx_render.types import RenderSpec, spec_key, strip_outer_delims
-    from ltx_render.util import is_diagram_expr
+    from ltx_render.util import is_diagram_expr, png_size_bytes
 
     if args.raw_expr:
         inner, forced_disp, detected_env = raw_text, None, False
     else:
         inner, forced_disp, detected_env = strip_outer_delims(raw_text)
+    if not inner:
+        sys.stderr.write(f"{prog}: LaTeX expression is empty\n")
+        return 2
 
     is_env = True if args.env else detected_env
     if args.inline:
@@ -205,7 +242,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     scale = max(0.3, min(4.0, args.scale))
     if args.dpi is not None:
-        dpi = max(36, min(600, args.dpi))
+        dpi = args.dpi
     elif args.cell_height is not None:
         dpi = opt.display_dpi(args.cell_height, scale) if is_disp_like else opt.inline_dpi(args.cell_height, scale)
     else:
@@ -237,27 +274,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             and args.cell_height is not None
         )
         if args.out and args.out != "-":
-            from ltx_render.postprocess import layout_inline_cell_png
-
-            png_bytes = None
-            if align_inline:
-                res = layout_inline_cell_png(
-                    glyph, float(args.cell_width), float(args.cell_height),
-                    bg_hex=bg, baseline_ratio=opt.baseline_ratio, weight=eff_weight,
-                )
-                if res is not None:
-                    png_bytes = res[0]
-            if png_bytes is None:
-                png_bytes = render_export_png(
-                    glyph, bg_hex=bg, card=args.card, theme=theme,
-                    pad=args.pad, crop=args.crop, weight=eff_weight,
-                )
+            png_bytes = render_postprocessed_png(
+                glyph, bg, args.card, theme,
+                pad=args.pad, crop=args.crop, weight=eff_weight,
+                cell_width=args.cell_width if align_inline else None,
+                cell_height=args.cell_height if align_inline else None,
+                baseline_ratio=opt.baseline_ratio if align_inline else None,
+            )
             dest = Path(args.out)
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(png_bytes)
             out_path = dest
-            from ltx_render.util import png_size_bytes
-
             sz = png_size_bytes(png_bytes) or (glyph.w, glyph.h)
             w, h = sz
         else:

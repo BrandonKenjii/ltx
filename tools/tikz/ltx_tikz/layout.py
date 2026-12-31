@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import io
 import math
-import os
 import threading
 from pathlib import Path
 from typing import Any
@@ -14,7 +13,7 @@ from ltx_tikz.constants import DEFAULT_BORDER, RENDER_DIR, RICH_VERSION
 from ltx_tikz.render_client import RenderedGlyph
 from ltx_tikz.terminal import TermMetrics
 from ltx_tikz.theme import hex_to_rgb, is_dark_hex, load_theme
-from ltx_tikz.util import atomic_tmp, clamp, get_pil, png_size_bytes, png_size_file
+from ltx_tikz.util import atomic_write_bytes, clamp, get_pil, png_size_bytes, png_size_file
 
 _lut_lock = threading.Lock()
 _weight_luts: dict[int, list[int]] = {}
@@ -109,20 +108,14 @@ def render_export_png(
     theme: dict[str, str] | None = None,
     *,
     pad: int | None = None,
-    crop: bool | None = None,
     weight: float = 1.0,
 ) -> bytes:
-    if not card and not bg_hex and pad == 0 and abs(weight - 1.0) < 0.01 and (crop is False or not glyph.has_baseline):
+    if not card and not bg_hex and pad == 0 and abs(weight - 1.0) < 0.01:
         return glyph.png_path.read_bytes()
     img_mod, draw_mod = get_pil()
     with img_mod.open(glyph.png_path) as raw_im:
         im = raw_im.convert("RGBA") if raw_im.mode != "RGBA" else raw_im
         im.load()
-        should_crop = glyph.has_baseline if crop is None else crop
-        if should_crop:
-            bbox = im.getbbox()
-            if bbox:
-                im = im.crop(bbox)
         im = apply_stroke_weight(im, weight)
         if card:
             out_im = _make_card(img_mod, draw_mod, im, bg_hex, theme)
@@ -158,7 +151,7 @@ def write_render_png(
     RENDER_DIR.mkdir(parents=True, exist_ok=True)
     extra_parts: list[str] = []
     if pad is not None:
-        extra_parts.append(f"{pad}|None")
+        extra_parts.append(f"p={pad}")
     if abs(weight - 1.0) >= 0.01:
         extra_parts.append(f"w={weight:.3f}")
     extra = ("|" + "|".join(extra_parts)) if extra_parts else ""
@@ -170,16 +163,19 @@ def write_render_png(
 
     if not no_cache and out_path.is_file():
         sz = png_size_file(out_path)
-        if sz is None:
+        if sz is not None:
+            return out_path, sz
+        try:
             img_mod, _ = get_pil()
             with img_mod.open(out_path) as im:
                 sz = im.size
-        return out_path, sz
+            if sz[0] > 0 and sz[1] > 0:
+                return out_path, sz
+        except Exception:
+            out_path.unlink(missing_ok=True)
 
     built = render_export_png(glyph, bg_hex=bg_hex, card=card, theme=theme, pad=pad, weight=weight)
-    tmp = atomic_tmp(RENDER_DIR, key, "png")
-    tmp.write_bytes(built)
-    os.replace(tmp, out_path)
+    atomic_write_bytes(out_path, built, stem=key, ext="png")
 
     sz = png_size_bytes(built)
     if sz is None:

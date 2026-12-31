@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import math
 import shutil
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
 from ltx_tikz import __version__
-from ltx_tikz.constants import BASE_PACKAGES, BASE_PACKAGES_NO_AMSSYMB, CACHE_DIR, MATH_FONT_NAMES, USER_PREAMBLE
+from ltx_tikz.constants import BASE_PACKAGES, BASE_PACKAGES_NO_AMSSYMB, CACHE_DIR, MATH_FONT_NAMES
 from ltx_tikz.render_client import close_shared_render_client, get_shared_render_client
+from ltx_tikz.util import load_preamble_files
 
 
 def build_parser(prog: str) -> argparse.ArgumentParser:
@@ -63,16 +65,18 @@ def build_parser(prog: str) -> argparse.ArgumentParser:
     return p
 
 
-def _load_base_preamble(prog: str, extra: Path | None) -> str | None:
-    parts: list[str] = []
-    if USER_PREAMBLE.is_file():
-        parts.append(USER_PREAMBLE.read_text(encoding="utf-8", errors="ignore"))
-    if extra is not None:
-        if not extra.is_file():
-            sys.stderr.write(f"{prog}: preamble not found: {extra}\n")
-            return None
-        parts.append(extra.read_text(encoding="utf-8", errors="ignore"))
-    return "\n".join(p.strip() for p in parts if p.strip())
+def _validate_args(args: argparse.Namespace) -> str | None:
+    if args.weight is not None and (not math.isfinite(args.weight) or args.weight < 0.7 or args.weight > 2.0):
+        return "weight must be between 0.7 and 2.0"
+    if args.border is not None and (not math.isfinite(args.border) or args.border < 0.0 or args.border > 72.0):
+        return "border must be between 0 and 72 pt"
+    if not math.isfinite(args.scale) or args.scale <= 0:
+        return "scale must be a positive finite number"
+    if args.dpi is not None and (args.dpi < 36 or args.dpi > 600):
+        return "dpi must be between 36 and 600"
+    if args.indent < 0:
+        return "indent must be >= 0"
+    return None
 
 
 def run() -> None:
@@ -87,16 +91,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     prog = Path(sys.argv[0]).name if sys.argv else "tikz"
     args = build_parser(prog).parse_args(argv)
 
-    if args.clear_cache:
-        if CACHE_DIR.exists():
-            shutil.rmtree(CACHE_DIR, ignore_errors=True)
-        print(f"Cleared {CACHE_DIR}", file=sys.stderr if args.worker else sys.stdout)
-        if not args.inputs and not args.rebuild_fmt and not args.worker and not args.font_info:
-            return 0
+    arg_err = _validate_args(args)
+    if arg_err is not None:
+        sys.stderr.write(f"{prog}: {arg_err}\n")
+        return 2
 
     if args.preamble is not None and not args.preamble.is_file():
         sys.stderr.write(f"{prog}: preamble not found: {args.preamble}\n")
         return 2
+
+    if args.clear_cache:
+        if CACHE_DIR.exists():
+            shutil.rmtree(CACHE_DIR, ignore_errors=True)
+        print(f"Cleared {CACHE_DIR}", file=sys.stderr if args.worker else sys.stdout)
+        if not args.inputs and not args.rebuild_fmt and not args.worker and not args.font_info and not args.repl and not args.watch:
+            return 0
+
+    if args.rebuild_fmt and not args.inputs and not args.repl and not args.watch and not args.worker and not args.font_info:
+        from ltx_tikz.pdf_compile import ensure_rich_format, rebuild_existing_addon_fmts
+
+        rfmt = ensure_rich_format(rebuild=True)
+        if rfmt is None:
+            sys.stderr.write(f"{prog}: failed to build precompiled TikZ format\n")
+            return 1
+        print(f"Built {rfmt}")
+        for afmt in rebuild_existing_addon_fmts():
+            print(f"Built {afmt}")
+        return 0
 
     from ltx_tikz.theme import is_dark_hex, load_theme, normalize_hex
 
@@ -136,21 +157,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(font_sel.formatted)
             return 0
 
-        if args.rebuild_fmt and not args.inputs and not args.repl and not args.watch:
-            from ltx_tikz.pdf_compile import ensure_rich_format
-
-            rfmt = ensure_rich_format(rebuild=True)
-            if rfmt is None:
-                sys.stderr.write(f"{prog}: failed to build precompiled TikZ format\n")
-                return 1
-            print(f"Built {rfmt}")
-            return 0
-
-        base_preamble = _load_base_preamble(prog, args.preamble)
-        if base_preamble is None:
-            return 2
-
-        tikz_pre = (font_sel.preamble + "\n" + base_preamble).strip() if font_sel.preamble else base_preamble
+        tikz_pre = load_preamble_files(args.preamble, font_preamble=font_sel.preamble)
         tikz_base_pkgs = BASE_PACKAGES_NO_AMSSYMB if font_sel.replaces_amssymb else BASE_PACKAGES
         tikz_weight = args.weight if args.weight is not None else 1.0
         scale = max(0.3, min(4.0, args.scale))
@@ -176,7 +183,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 theme, tikz_pre, cli_libs=args.lib, fg_arg=fg_arg, bg_arg=bg,
                 light=args.light, raw_colors=args.raw_colors,
                 border=args.border if args.border is not None else 4.0,
-                scale=scale, indent=args.indent, center=args.center,
+                scale=scale, dpi_arg=args.dpi, indent=args.indent, center=args.center,
                 force_kitty=args.force, no_cache=args.no_cache, rebuild_fmt=args.rebuild_fmt,
                 base_packages=tikz_base_pkgs, replaces_amssymb=font_sel.replaces_amssymb,
                 weight=tikz_weight,

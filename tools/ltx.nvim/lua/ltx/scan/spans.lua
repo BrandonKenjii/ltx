@@ -120,27 +120,211 @@ local function slice_lines(lines, start_l, start_col1, end_l, end_col1)
   return vim.trim(table.concat(parts, "\n"))
 end
 
+---@param line string
+---@param pos integer 1-indexed
+---@return boolean
+local function is_in_tex_comment(line, pos)
+  for k = 1, pos - 1 do
+    if line:byte(k) == 37 and not M.is_escaped(line, k) then -- '%'
+      return true
+    end
+  end
+  return false
+end
+
+---Advance past a Typst `#let`/`#import`/`#show`/`#set` statement starting at `start_l`,
+---balancing `()[]{}` while ignoring strings, raw spans, and line/nested block comments.
+---@param lines string[]
+---@param start_l integer
+---@param limit? integer
+---@return integer end_l Inclusive last line of the statement
+function M.typst_preamble_end_line(lines, start_l, limit)
+  local max_l = math.min(#lines, limit or #lines)
+  local balance = 0
+  local comment_depth = 0
+  local in_string = false
+  local lidx = start_l
+  while lidx <= max_l do
+    local line = lines[lidx]
+    local i, len = 1, #line
+    while i <= len do
+      if comment_depth > 0 then
+        local o = line:find("/*", i, true)
+        local c = line:find("*/", i, true)
+        if o and (not c or o < c) then
+          comment_depth = comment_depth + 1
+          i = o + 2
+        elseif c then
+          comment_depth = comment_depth - 1
+          i = c + 2
+        else
+          break
+        end
+      elseif in_string then
+        local ch = line:sub(i, i)
+        if ch == "\\" then
+          i = i + 2
+        elseif ch == '"' then
+          in_string = false
+          i = i + 1
+        else
+          i = i + 1
+        end
+      else
+        local two = line:sub(i, i + 1)
+        if two == "//" then
+          break
+        elseif two == "/*" then
+          comment_depth = 1
+          i = i + 2
+        else
+          local ch = line:sub(i, i)
+          if ch == '"' then
+            in_string = true
+            i = i + 1
+          elseif ch == "`" and not M.is_escaped(line, i) then
+            local j = i
+            while j <= len and line:sub(j, j) == "`" do
+              j = j + 1
+            end
+            local ticks = line:sub(i, j - 1)
+            local close = line:find(ticks, j, true)
+            i = close and (close + #ticks) or j
+          elseif ch == "(" or ch == "{" or ch == "[" then
+            balance = balance + 1
+            i = i + 1
+          elseif ch == ")" or ch == "}" or ch == "]" then
+            balance = math.max(0, balance - 1)
+            i = i + 1
+          else
+            i = i + 1
+          end
+        end
+      end
+    end
+    if balance <= 0 and comment_depth == 0 and not in_string then
+      return lidx
+    end
+    lidx = lidx + 1
+  end
+  return max_l
+end
+
 ---@param lines string[]
 ---@param start_l integer
 ---@param max_l integer
 ---@param search_from integer
 ---@param token string
 ---@param reject_next_dollar? boolean
+---@param skip_tex_comments? boolean
 ---@return integer? end_l, integer? end_pos
-local function find_closing_token(lines, start_l, max_l, search_from, token, reject_next_dollar)
+local function find_closing_token(lines, start_l, max_l, search_from, token, reject_next_dollar, skip_tex_comments)
   local end_l = start_l
   local tlen = #token
   while end_l <= max_l do
     local cur = lines[end_l]
     local k = cur:find(token, search_from, true)
-    while k and (M.is_escaped(cur, k) or (reject_next_dollar and cur:sub(k + tlen, k + tlen) == "$")) do
+    while k do
+      local bad = M.is_escaped(cur, k)
+        or (reject_next_dollar and cur:sub(k + tlen, k + tlen) == "$")
+        or (skip_tex_comments and is_in_tex_comment(cur, k))
+      if not bad then
+        return end_l, k + tlen - 1
+      end
       k = cur:find(token, k + 1, true)
-    end
-    if k then
-      return end_l, k + tlen - 1
     end
     end_l = end_l + 1
     search_from = 1
+  end
+  return nil, nil
+end
+
+---@param lines string[]
+---@param start_l integer
+---@param search_from integer
+---@param env string
+---@param skip_tex_comments boolean
+---@return integer? end_l, integer? end_pos
+local function find_closing_env(lines, start_l, search_from, env, skip_tex_comments)
+  local begin_tok = "\\begin{" .. env .. "}"
+  local end_tok = "\\end{" .. env .. "}"
+  local blen, elen = #begin_tok, #end_tok
+  local depth = 1
+  local lidx = start_l
+  local max_l = #lines
+  local pos = search_from
+  while lidx <= max_l do
+    local cur = lines[lidx]
+    local len = #cur
+    while pos <= len do
+      local nb = cur:find(begin_tok, pos, true)
+      while nb and (M.is_escaped(cur, nb) or (skip_tex_comments and is_in_tex_comment(cur, nb))) do
+        nb = cur:find(begin_tok, nb + 1, true)
+      end
+      local ne = cur:find(end_tok, pos, true)
+      while ne and (M.is_escaped(cur, ne) or (skip_tex_comments and is_in_tex_comment(cur, ne))) do
+        ne = cur:find(end_tok, ne + 1, true)
+      end
+      if not nb and not ne then
+        break
+      end
+      if nb and (not ne or nb < ne) then
+        depth = depth + 1
+        pos = nb + blen
+      elseif ne then
+        depth = depth - 1
+        if depth == 0 then
+          return lidx, ne + elen - 1
+        end
+        pos = ne + elen
+      end
+    end
+    lidx = lidx + 1
+    pos = 1
+  end
+  return nil, nil
+end
+
+---Find closing `$` for Typst block math `$ ... $`, stopping at blank lines, code fences, or comments.
+---@param lines string[]
+---@param start_l integer
+---@param search_from integer
+---@return integer? end_l, integer? end_pos
+local function find_typst_block_close(lines, start_l, search_from)
+  local max_l = #lines
+  local lidx = start_l
+  while lidx <= max_l do
+    local cur = lines[lidx]
+    if lidx > start_l then
+      if cur:match("^%s*$") then
+        return nil, nil
+      end
+      local fm, fi = cur:match("^%s*(```+)%s*(.*)$")
+      if fm and not fi:find("`", 1, true) then
+        return nil, nil
+      end
+    end
+    local pos = (lidx == start_l) and search_from or 1
+    local len = #cur
+    while pos <= len do
+      local two = cur:sub(pos, pos + 1)
+      if two == "//" or two == "/*" then
+        break
+      end
+      local ch = cur:sub(pos, pos)
+      if ch == "`" and not M.is_escaped(cur, pos) then
+        break
+      end
+      if ch == "$" and not M.is_escaped(cur, pos) then
+        if cur:sub(pos + 1, pos + 1) ~= "$" then
+          return lidx, pos
+        end
+        pos = pos + 2
+      else
+        pos = pos + 1
+      end
+    end
+    lidx = lidx + 1
   end
   return nil, nil
 end
@@ -218,14 +402,14 @@ end
 ---@param lidx integer
 ---@param i integer
 ---@param ctx table
----@return integer next_i, integer? jumped_to
+---@return integer next_i, integer? jumped_lidx
 local function scan_backslash_span(lines, lidx, i, ctx)
   local line = lines[lidx]
   local row = lidx + ctx.offset
   local next_ch = line:sub(i + 1, i + 1)
   local env = line:match("^\\begin%{([%w%*]+)%}", i)
   if env and MATH_ENVS[env] then
-    local end_l, end_pos = find_closing_token(lines, lidx, #lines, i + #env + 8, "\\end{" .. env .. "}")
+    local end_l, end_pos = find_closing_env(lines, lidx, i + #env + 8, env, ctx.is_tex_ft)
     if not end_l or not end_pos then
       return i + 1, nil
     end
@@ -245,12 +429,20 @@ local function scan_backslash_span(lines, lidx, i, ctx)
     if end_l == lidx then
       return end_pos + 1, nil
     end
-    return i, end_l + 1
+    return end_pos + 1, end_l
   end
 
   if next_ch == "[" or next_ch == "(" then
     local is_disp = (next_ch == "[")
-    local end_l, end_pos = find_closing_token(lines, lidx, is_disp and #lines or lidx, i + 2, is_disp and "\\]" or "\\)")
+    local end_l, end_pos = find_closing_token(
+      lines,
+      lidx,
+      is_disp and #lines or lidx,
+      i + 2,
+      is_disp and "\\]" or "\\)",
+      false,
+      ctx.is_tex_ft
+    )
     if not end_l or not end_pos then
       return i + 2, nil
     end
@@ -272,7 +464,7 @@ local function scan_backslash_span(lines, lidx, i, ctx)
     if end_l == lidx then
       return end_pos + 1, nil
     end
-    return i, end_l + 1
+    return end_pos + 1, end_l
   end
 
   return i + 1, nil
@@ -340,14 +532,66 @@ local function has_math_after_num(inner)
   return false
 end
 
+---@param line string
+---@param i integer
+---@param row integer
+---@param ctx table
+---@param kind "latex"|"typst"
+---@return integer next_i
+local function scan_inline_dollar(line, i, row, ctx, kind)
+  local len = #line
+  local is_curr = (not ctx.is_tex_ft) and is_currency_token(line:sub(i + 1))
+  local found = nil ---@type integer?
+  for k = i + 1, len do
+    local kc = line:sub(k, k)
+    if kc == "`" and not ctx.is_tex_ft then
+      break
+    end
+    if kc == "$" and not M.is_escaped(line, k) then
+      local before_close = line:sub(k - 1, k - 1)
+      local after_close = line:sub(k + 1, k + 1)
+      if before_close:match("%s") or after_close == "$" or after_close:match("%d") then
+        break
+      end
+      found = k
+      break
+    end
+  end
+  if found and found > i + 1 then
+    local inner = line:sub(i + 1, found - 1)
+    if
+      inner:match("%S")
+      and (ctx.is_tex_ft or (not is_numeric_only(inner) and (not is_curr or has_math_after_num(inner))))
+    then
+      if row >= ctx.from_row and row <= ctx.to_row then
+        local span = {
+          kind = kind,
+          text = inner,
+          start_row = row,
+          start_col = i - 1,
+          end_row = row,
+          end_col = found,
+          display = false,
+        }
+        if kind == "typst" then
+          span.snippet = false
+          span.title = "Typst"
+        end
+        ctx.spans[#ctx.spans + 1] = span
+      end
+    end
+    return found + 1
+  end
+  return i + 1
+end
+
 ---@param lines string[]
 ---@param lidx integer
 ---@param i integer
 ---@param ctx table
----@return integer next_i, integer? jumped_to
+---@return integer next_i, integer? jumped_lidx
 local function scan_typst_dollar_span(lines, lidx, i, ctx)
   local line = lines[lidx]
-  local len = #line
   local row = lidx + ctx.offset
 
   if line:sub(i + 1, i + 1) == "$" then
@@ -355,11 +599,10 @@ local function scan_typst_dollar_span(lines, lidx, i, ctx)
   end
   local after_open = line:sub(i + 1, i + 1)
   local starts_ws = (after_open == "") or (after_open:match("%s") ~= nil)
-  local is_curr = (not starts_ws) and is_currency_token(line:sub(i + 1))
 
   if starts_ws then
-    -- Typst block/display math: `$ ... $` (may span multiple lines)
-    local end_l, end_pos = find_closing_token(lines, lidx, #lines, i + 1, "$", true)
+    -- Typst block/display math: `$ ... $` (may span multiple lines, capped at blank lines/fences/comments)
+    local end_l, end_pos = find_typst_block_close(lines, lidx, i + 1)
     if not end_l or not end_pos then
       return i + 1, nil
     end
@@ -390,53 +633,17 @@ local function scan_typst_dollar_span(lines, lidx, i, ctx)
     if end_l == lidx then
       return end_pos + 1, nil
     end
-    return i, end_l + 1
+    return end_pos + 1, end_l
   end
 
-  -- Single-line Typst inline math `$...$`
-  local found = nil ---@type integer?
-  for k = i + 1, len do
-    local kc = line:sub(k, k)
-    if kc == "`" then
-      break
-    end
-    if kc == "$" and not M.is_escaped(line, k) then
-      local before_close = line:sub(k - 1, k - 1)
-      local after_close = line:sub(k + 1, k + 1)
-      if before_close:match("%s") or after_close == "$" or after_close:match("%d") then
-        break
-      end
-      found = k
-      break
-    end
-  end
-  if found and found > i + 1 then
-    local inner = line:sub(i + 1, found - 1)
-    if inner:match("%S") and not is_numeric_only(inner) and (not is_curr or has_math_after_num(inner)) then
-      if row >= ctx.from_row and row <= ctx.to_row then
-        ctx.spans[#ctx.spans + 1] = {
-          kind = "typst",
-          text = inner,
-          start_row = row,
-          start_col = i - 1,
-          end_row = row,
-          end_col = found,
-          display = false,
-          snippet = false,
-          title = "Typst",
-        }
-      end
-    end
-    return found + 1, nil
-  end
-  return i + 1, nil
+  return scan_inline_dollar(line, i, row, ctx, "typst"), nil
 end
 
 ---@param lines string[]
 ---@param lidx integer
 ---@param i integer
 ---@param ctx table
----@return integer next_i, integer? jumped_to
+---@return integer next_i, integer? jumped_lidx
 local function scan_dollar_span(lines, lidx, i, ctx)
   local line = lines[lidx]
   local len = #line
@@ -449,7 +656,7 @@ local function scan_dollar_span(lines, lidx, i, ctx)
       end
       return i, nil
     end
-    local end_l, end_pos = find_closing_token(lines, lidx, #lines, i + 2, "$$", true)
+    local end_l, end_pos = find_closing_token(lines, lidx, #lines, i + 2, "$$", true, ctx.is_tex_ft)
     if not end_l or not end_pos then
       return i + 2, nil
     end
@@ -471,49 +678,14 @@ local function scan_dollar_span(lines, lidx, i, ctx)
     if end_l == lidx then
       return end_pos + 1, nil
     end
-    return i, end_l + 1
+    return end_pos + 1, end_l
   end
 
-  -- Single-line inline $...$ (Pandoc/GitHub-style rules matching ltx)
   local after_open = line:sub(i + 1, i + 1)
   if after_open == "" or after_open:match("%s") then
     return i + 1, nil
   end
-  local is_curr = (not ctx.is_tex_ft) and is_currency_token(line:sub(i + 1))
-  local found = nil ---@type integer?
-  for k = i + 1, len do
-    local kc = line:sub(k, k)
-    if kc == "`" and not ctx.is_tex_ft then
-      break
-    end
-    if kc == "$" and not M.is_escaped(line, k) then
-      local before_close = line:sub(k - 1, k - 1)
-      local after_close = line:sub(k + 1, k + 1)
-      if before_close:match("%s") or after_close == "$" or after_close:match("%d") then
-        break
-      end
-      found = k
-      break
-    end
-  end
-  if found and found > i + 1 then
-    local inner = line:sub(i + 1, found - 1)
-    if inner:match("%S") and (ctx.is_tex_ft or (not is_numeric_only(inner) and (not is_curr or has_math_after_num(inner)))) then
-      if row >= ctx.from_row and row <= ctx.to_row then
-        ctx.spans[#ctx.spans + 1] = {
-          kind = "latex",
-          text = inner,
-          start_row = row,
-          start_col = i - 1,
-          end_row = row,
-          end_col = found,
-          display = false,
-        }
-      end
-    end
-    return found + 1, nil
-  end
-  return i + 1, nil
+  return scan_inline_dollar(line, i, row, ctx, "latex"), nil
 end
 
 ---Scan lines for math, TikZ, Typst, and fenced latex/tikz/typst blocks.
@@ -535,72 +707,69 @@ function M.find_spans(lines, opts)
     spans = {},
   }
 
-  local in_block_comment = false
+  local comment_depth = 0
   local n = #lines
   local lidx = 1
+  local resume_col = 1
   while lidx <= n do
     local line = lines[lidx]
-    if is_tex_ft and M.is_tex_comment(line) then
+    local start_col = resume_col
+    resume_col = 1
+    if start_col == 1 and is_tex_ft and M.is_tex_comment(line) then
       lidx = lidx + 1
-    elseif is_typst_ft and not in_block_comment and (
-      line:match("^%s*#let%s+")
-      or line:match("^%s*#import%s+")
-      or line:match("^%s*#show%s+")
-      or line:match("^%s*#set%s+math%.")
-    ) then
-      local balance = 0
-      for _, ch in ipairs({ "(", "{", "[" }) do
-        local _, o = line:gsub("%" .. ch, "")
-        balance = balance + o
-      end
-      for _, ch in ipairs({ ")", "}", "]" }) do
-        local _, c = line:gsub("%" .. ch, "")
-        balance = balance - c
-      end
-      lidx = lidx + 1
-      while balance > 0 and lidx <= n do
-        local nxt = lines[lidx]
-        for _, ch in ipairs({ "(", "{", "[" }) do
-          local _, o = nxt:gsub("%" .. ch, "")
-          balance = balance + o
-        end
-        for _, ch in ipairs({ ")", "}", "]" }) do
-          local _, c = nxt:gsub("%" .. ch, "")
-          balance = balance - c
-        end
-        lidx = lidx + 1
-      end
+    elseif
+      start_col == 1
+      and is_typst_ft
+      and comment_depth == 0
+      and (
+        line:match("^%s*#let%s+")
+        or line:match("^%s*#import%s+")
+        or line:match("^%s*#show%s+")
+        or line:match("^%s*#set%s+math%.")
+      )
+    then
+      lidx = M.typst_preamble_end_line(lines, lidx) + 1
     else
       local fence_marks, fence_info = nil, nil
-      if not in_block_comment then
-        fence_marks, fence_info = line:match("^%s*(```+)%s*(.*)$")
-        if not fence_marks then
+      if start_col == 1 and comment_depth == 0 then
+        local bm, bi = line:match("^%s*(```+)%s*(.*)$")
+        if bm and not bi:find("`", 1, true) then
+          fence_marks, fence_info = bm, bi
+        elseif not is_tex_ft then
           fence_marks, fence_info = line:match("^%s*(~~~+)%s*(.*)$")
         end
       end
       if fence_marks then
         lidx = scan_fenced_block(lines, lidx, fence_marks, fence_info, ctx)
       else
-        local i, len = 1, #line
-        local jumped_to = nil ---@type integer?
+        local i, len = start_col, #line
+        local jumped_lidx = nil ---@type integer?
+        local jumped_col = 1
         while i <= len do
           if is_typst_ft then
-            if in_block_comment then
-              local close = line:find("*/", i, true)
-              if close then
-                in_block_comment = false
-                i = close + 2
+            if comment_depth > 0 then
+              local o = line:find("/*", i, true)
+              local c = line:find("*/", i, true)
+              if o and (not c or o < c) then
+                comment_depth = comment_depth + 1
+                i = o + 2
+              elseif c then
+                comment_depth = comment_depth - 1
+                i = c + 2
               else
                 break
               end
+              goto continue_char
             elseif line:sub(i, i + 1) == "/*" then
-              in_block_comment = true
+              comment_depth = 1
               i = i + 2
+              goto continue_char
             elseif line:sub(i, i + 1) == "//" then
               break
             end
           end
-          if not in_block_comment and i <= len then
+
+          do
             local ch = line:sub(i, i)
             if ch == "`" and not is_tex_ft and not M.is_escaped(line, i) then
               local j = i
@@ -613,25 +782,41 @@ function M.find_spans(lines, opts)
             elseif ch == "%" and is_tex_ft and not M.is_escaped(line, i) then
               break
             elseif ch == "\\" and not is_typst_ft and not M.is_escaped(line, i) then
-              i, jumped_to = scan_backslash_span(lines, lidx, i, ctx)
-              if jumped_to then
+              local next_i, jl = scan_backslash_span(lines, lidx, i, ctx)
+              if jl then
+                jumped_lidx, jumped_col = jl, next_i
                 break
               end
+              i = next_i
             elseif ch == "$" and not M.is_escaped(line, i) then
+              local next_i, jl
               if is_typst_ft then
-                i, jumped_to = scan_typst_dollar_span(lines, lidx, i, ctx)
+                next_i, jl = scan_typst_dollar_span(lines, lidx, i, ctx)
               else
-                i, jumped_to = scan_dollar_span(lines, lidx, i, ctx)
+                next_i, jl = scan_dollar_span(lines, lidx, i, ctx)
               end
-              if jumped_to then
+              if jl then
+                jumped_lidx, jumped_col = jl, next_i
                 break
               end
+              i = next_i
             else
               i = i + 1
             end
           end
+
+          ::continue_char::
         end
-        lidx = jumped_to or (lidx + 1)
+        if jumped_lidx then
+          if jumped_col <= #(lines[jumped_lidx] or "") then
+            lidx = jumped_lidx
+            resume_col = jumped_col
+          else
+            lidx = jumped_lidx + 1
+          end
+        else
+          lidx = lidx + 1
+        end
       end
     end
   end

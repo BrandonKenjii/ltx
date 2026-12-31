@@ -224,7 +224,7 @@ Install with [`lazy.nvim`](https://github.com/folke/lazy.nvim):
   dir = vim.fn.expand("~/Projects/ltx/tools/ltx.nvim"), -- or ~/Projects/ltx
   name = "ltx.nvim",
   main = "ltx",
-  cmd = { "Ltx", "LtxTikz", "LtxToggle", "LtxSplit", "LtxSplitToggle", "LtxSplitStop", "LtxMode", "LtxClear", "LtxClose", "LtxRestart" },
+  cmd = { "Ltx", "LtxTikz", "LtxTypst", "LtxToggle", "LtxSplit", "LtxSplitToggle", "LtxSplitStop", "LtxMode", "LtxClear", "LtxClose", "LtxRestart" },
   opts = {
     -- render_cmd = { "ltx-render", "--worker" },
     -- tikz_cmd = { "tikz", "--worker" },

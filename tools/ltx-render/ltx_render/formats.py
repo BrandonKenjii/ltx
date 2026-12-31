@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fcntl
-import os
 import re
 import shutil
 import subprocess
@@ -12,16 +11,34 @@ import threading
 from pathlib import Path
 
 from ltx_render.constants import BASE_PACKAGES, DEFAULT_TIKZ_LIBS, FMT_DIR, RICH_VERSION, VERSION
-from ltx_render.util import atomic_tmp, named_lock, safe_tex_env
+from ltx_render.util import atomic_copy, keyed_lock, safe_tex_env
 
 ADDON_FMT_PKGS = frozenset({"pgfplots", "circuitikz", "forest"})
-_USEPKG_LINE_RE = re.compile(r"^\\usepackage(?:\[[^\]]*\])?\{([^{}]+)\}$")
+_USEPKG_LINE_RE = re.compile(r"^\\usepackage\{([^{}]+)\}$")
 
 _fmt_locks_guard = threading.Lock()
-_fmt_locks: dict[str, threading.Lock] = {}
+_fmt_locks: dict[str, tuple[threading.Lock, int]] = {}
 _addon_guard = threading.Lock()
 _addon_inflight: set[str] = set()
 _addon_failed: set[str] = set()
+
+
+def clear_addon_state() -> None:
+    with _addon_guard:
+        _addon_failed.clear()
+
+
+def build_fast_preamble(base_packages: str, preamble: str) -> str:
+    """Return the shared fast-path LaTeX document header (used by formats, fast, and slots)."""
+    pre = (preamble.rstrip() + "\n") if preamble.strip() else ""
+    return (
+        "\\documentclass[12pt]{article}\n"
+        f"\\usepackage{{{base_packages}}}\n"
+        "\\usepackage[active,tightpage]{preview}\n"
+        "\\usepackage{varwidth}\n"
+        "\\pagestyle{empty}\n"
+        f"{pre}"
+    )
 
 
 def _build_format_cached(
@@ -33,37 +50,43 @@ def _build_format_cached(
     timeout: int,
     tmp_prefix: str,
 ) -> Path | None:
-    FMT_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        FMT_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
     fmt_path = FMT_DIR / f"{fmt_name}.fmt"
     if fmt_path.is_file() and not rebuild:
         return fmt_path
 
-    tlock = named_lock(_fmt_locks, _fmt_locks_guard, fmt_name)
     lock_path = FMT_DIR / f"{fmt_name}.lock"
-    with tlock, open(lock_path, "w") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
-        if fmt_path.is_file() and not rebuild:
-            return fmt_path
-        with tempfile.TemporaryDirectory(prefix=tmp_prefix) as td:
-            tp = Path(td)
-            (tp / "fmt.tex").write_text(src, encoding="utf-8")
-            try:
-                res = subprocess.run(
-                    [engine, "-no-shell-escape", "-ini", f"-jobname={fmt_name}", f"&{engine}", r"\input{fmt.tex}"],
-                    cwd=td,
-                    env=safe_tex_env(),
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                )
-            except (OSError, subprocess.TimeoutExpired):
-                return None
-            built = tp / f"{fmt_name}.fmt"
-            if res.returncode == 0 and built.is_file():
-                tmp_dst = atomic_tmp(FMT_DIR, fmt_name, "fmt")
-                shutil.copy2(built, tmp_dst)
-                os.replace(tmp_dst, fmt_path)
-                return fmt_path
+    with keyed_lock(_fmt_locks, _fmt_locks_guard, fmt_name):
+        try:
+            with open(lock_path, "w") as lf:
+                fcntl.flock(lf, fcntl.LOCK_EX)
+                if fmt_path.is_file() and not rebuild:
+                    return fmt_path
+                if rebuild:
+                    fmt_path.unlink(missing_ok=True)
+                with tempfile.TemporaryDirectory(prefix=tmp_prefix) as td:
+                    tp = Path(td)
+                    (tp / "fmt.tex").write_text(src, encoding="utf-8")
+                    try:
+                        res = subprocess.run(
+                            [engine, "-no-shell-escape", "-ini", f"-jobname={fmt_name}", f"&{engine}", r"\input{fmt.tex}"],
+                            cwd=td,
+                            env=safe_tex_env(),
+                            capture_output=True,
+                            text=True,
+                            timeout=timeout,
+                        )
+                    except (OSError, subprocess.TimeoutExpired):
+                        return None
+                    built = tp / f"{fmt_name}.fmt"
+                    if res.returncode == 0 and built.is_file():
+                        atomic_copy(built, fmt_path, stem=fmt_name, ext="fmt")
+                        return fmt_path
+        except OSError:
+            return None
     return None
 
 
@@ -75,15 +98,7 @@ def ensure_format(
 ) -> Path | None:
     """Build or reuse a precompiled LaTeX .fmt file for fast batch compilation."""
     fmt_name = f"ltxfmt-v{VERSION}-{preamble_hash[:12]}"
-    src = (
-        "\\documentclass[12pt]{article}\n"
-        f"\\usepackage{{{base_packages}}}\n"
-        "\\usepackage[active,tightpage]{preview}\n"
-        "\\usepackage{varwidth}\n"
-        "\\pagestyle{empty}\n"
-        f"{preamble}\n"
-        "\\dump\n"
-    )
+    src = build_fast_preamble(base_packages, preamble) + "\\dump\n"
     return _build_format_cached("latex", fmt_name, src, rebuild=rebuild, timeout=30, tmp_prefix="ltxfmt-")
 
 
@@ -99,12 +114,25 @@ def ensure_rich_format(rebuild: bool = False, addon_pkg: str | None = None) -> P
     src = (
         "\\documentclass[border=4pt,12pt]{standalone}\n"
         "\\usepackage[dvipsnames,svgnames]{xcolor}\n"
-        f"\\usepackage{{{BASE_PACKAGES},cancel,tikz,tikz-cd}}\n"
+        f"\\usepackage{{{BASE_PACKAGES},varwidth,cancel,tikz,tikz-cd}}\n"
         f"\\usetikzlibrary{{{libs}}}\n"
         f"{extra}"
         "\\dump\n"
     )
     return _build_format_cached("pdflatex", fmt_name, src, rebuild=rebuild, timeout=60, tmp_prefix="ltxrichfmt-")
+
+
+def rebuild_existing_addon_fmts() -> list[Path]:
+    """Rebuild any already-cached single-package addon `.fmt` files and reset failure state."""
+    clear_addon_state()
+    rebuilt: list[Path] = []
+    for pkg in sorted(ADDON_FMT_PKGS):
+        addon_path = FMT_DIR / f"ltxrich-v{RICH_VERSION}-{pkg}.fmt"
+        if addon_path.is_file():
+            res = ensure_rich_format(rebuild=True, addon_pkg=pkg)
+            if res is not None:
+                rebuilt.append(res)
+    return rebuilt
 
 
 def schedule_addon_fmt_build(pkg: str) -> None:
@@ -141,9 +169,8 @@ def select_rich_fmt(
     lines = preamble_lines.splitlines()
     found_addons: list[str] = []
     for ln in lines:
-        st = ln.strip()
-        m = _USEPKG_LINE_RE.match(st)
-        if not m or "[" in st:
+        m = _USEPKG_LINE_RE.match(ln.strip())
+        if not m:
             continue
         for p in (x.strip() for x in m.group(1).split(",") if x.strip()):
             if p in ADDON_FMT_PKGS and p not in found_addons:
@@ -155,9 +182,8 @@ def select_rich_fmt(
         if addon_path.is_file():
             kept: list[str] = []
             for ln in lines:
-                st = ln.strip()
-                m = _USEPKG_LINE_RE.match(st)
-                if m and "[" not in st:
+                m = _USEPKG_LINE_RE.match(ln.strip())
+                if m:
                     pkgs = [p.strip() for p in m.group(1).split(",") if p.strip() and p.strip() != pkg]
                     if pkgs:
                         kept.append(f"\\usepackage{{{','.join(pkgs)}}}")

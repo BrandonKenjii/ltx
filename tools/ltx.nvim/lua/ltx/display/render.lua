@@ -17,11 +17,8 @@ local INLINE_PRIORITY = 1000
 ---@field img_id integer
 ---@field img_key string
 ---@field buf integer
----@field path string
 ---@field cols integer
 ---@field rows integer
----@field px_w integer
----@field px_h integer
 ---@field hl string
 ---@field mode "buffer"|"inline"
 ---@field eids integer[]
@@ -30,10 +27,12 @@ local INLINE_PRIORITY = 1000
 ---@field opts table
 ---@field grid string[]
 ---@field _placeholders boolean
+---@field _concealed boolean
 ---@field close fun(self: LtxPlacement)
 ---@field hide fun(self: LtxPlacement)
 ---@field show fun(self: LtxPlacement)
 ---@field reposition fun(self: LtxPlacement, new_opts: table)
+---@field sync_conceal fun(self: LtxPlacement)
 
 local next_pid = 0
 local buf_placements = {} ---@type table<integer, table<integer, LtxPlacement>>
@@ -84,10 +83,8 @@ end
 
 ---@param p LtxPlacement
 local function render_buffer_extmarks(p)
-  local pad = p.opts.pad_left and string.rep(" ", p.opts.pad_left) or ""
-  local top_pad = p.opts.pad_top or 0
   local lines = {} ---@type string[]
-  for _ = 1, top_pad + #p.grid do
+  for _ = 1, #p.grid do
     lines[#lines + 1] = ""
   end
   local was_mod = vim.bo[p.buf].modifiable
@@ -95,9 +92,8 @@ local function render_buffer_extmarks(p)
   vim.api.nvim_buf_set_lines(p.buf, 0, -1, false, lines)
   vim.bo[p.buf].modifiable = was_mod
   for r, row_text in ipairs(p.grid) do
-    local virt = pad ~= "" and { { pad }, { row_text, p.hl } } or { { row_text, p.hl } }
-    p.eids[#p.eids + 1] = vim.api.nvim_buf_set_extmark(p.buf, ns, top_pad + r - 1, 0, {
-      virt_text = virt,
+    p.eids[#p.eids + 1] = vim.api.nvim_buf_set_extmark(p.buf, ns, r - 1, 0, {
+      virt_text = { { row_text, p.hl } },
       virt_text_pos = "overlay",
       undo_restore = false,
       strict = false,
@@ -180,12 +176,15 @@ local function render_extmarks(p)
   local end_col = math.max(0, p.opts.end_col or 0)
   local can_conceal = (p.opts.conceal == true) and buf_can_conceal(p.buf)
   local indent = (p.opts.indent and p.opts.indent > 0) and string.rep(" ", p.opts.indent) or ""
+  p._concealed = false
 
   if p.rows == 1 and start_row == end_row and p.opts.inline_single and can_conceal then
+    p._concealed = true
     render_inline_single(p, start_row, start_col, end_row, end_col)
     return
   end
   if p.opts.standalone and can_conceal and (start_row == end_row or HAS_CONCEAL_LINES) then
+    p._concealed = true
     render_standalone_conceal(p, start_row, start_col, end_row, end_col, indent)
     return
   end
@@ -210,8 +209,8 @@ local function render_direct(p)
       local pos = vim.api.nvim_win_get_position(win)
       local wcfg = vim.api.nvim_win_get_config(win)
       local border = (wcfg.border and wcfg.border ~= "none") and 1 or 0
-      local row = pos[1] + 1 + border + (p.opts.pad_top or 0)
-      local col = pos[2] + 1 + border + (p.opts.pad_left or 0)
+      local row = pos[1] + 1 + border
+      local col = pos[2] + 1 + border
       protocol.write_raw(("\27[s\27[%d;%dH"):format(row, col))
       protocol.kitty_cmd({ a = "p", i = p.img_id, p = p.id, C = 1, c = p.cols, r = p.rows, q = 2 })
       protocol.write_raw("\27[u")
@@ -262,6 +261,21 @@ function Placement:reposition(new_opts)
   end
   self.opts = vim.tbl_extend("force", self.opts, new_opts or {})
   if not self.hidden and env.get().placeholders then
+    render_extmarks(self)
+  end
+end
+
+function Placement:sync_conceal()
+  if self.closed or self.hidden or self.mode ~= "inline" or not env.get().placeholders then
+    return
+  end
+  local can_conceal = (self.opts.conceal == true) and buf_can_conceal(self.buf)
+  local want_conceal = can_conceal
+    and (
+      (self.rows == 1 and self.opts.start_row == self.opts.end_row and self.opts.inline_single == true)
+      or (self.opts.standalone == true and (self.opts.start_row == self.opts.end_row or HAS_CONCEAL_LINES))
+    )
+  if want_conceal ~= self._concealed then
     render_extmarks(self)
   end
 end
@@ -329,11 +343,8 @@ function M.place(buf, path, opts)
     img_id = img.id,
     img_key = img.key,
     buf = buf,
-    path = path,
     cols = cols,
     rows = rows,
-    px_w = img.px_w,
-    px_h = img.px_h,
     hl = hl,
     mode = mode,
     eids = {},
@@ -342,6 +353,7 @@ function M.place(buf, path, opts)
     opts = opts,
     grid = grid,
     _placeholders = e.placeholders,
+    _concealed = false,
   }, Placement)
 
   buf_placements[buf] = buf_placements[buf] or {}

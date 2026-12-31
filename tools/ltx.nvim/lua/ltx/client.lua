@@ -6,6 +6,11 @@ local M = {}
 
 local augroup_created = false
 
+local function clear_all_cache()
+  cache.clear()
+  tools.invalidate_inflight()
+end
+
 local function ensure_cleanup_autocmd()
   if augroup_created then
     return
@@ -20,36 +25,21 @@ local function ensure_cleanup_autocmd()
   })
   vim.api.nvim_create_autocmd("ColorScheme", {
     group = group,
-    callback = function()
-      cache.clear()
-    end,
+    callback = clear_all_cache,
   })
 end
 
 process.configure({
-  on_stop = cache.clear,
+  on_stop = clear_all_cache,
   ensure_autocmds = ensure_cleanup_autocmd,
 })
 
-M.clear_cache = cache.clear
-M.pid = process.pid
+M.clear_cache = clear_all_cache
 M.stop = process.stop
 M.restart = process.restart
 M.status = process.status
-
-function M.render_latex(latex, opts, cb)
-  ensure_cleanup_autocmd()
-  return tools.render_latex(latex, opts, cb)
-end
-
-function M.render_tikz(code, opts, cb)
-  ensure_cleanup_autocmd()
-  return tools.render_tikz(code, opts, cb)
-end
-
-function M.render_typst(code, opts, cb)
-  ensure_cleanup_autocmd()
-  return tools.render_typst(code, opts, cb)
-end
+M.render_latex = tools.render_latex
+M.render_tikz = tools.render_tikz
+M.render_typst = tools.render_typst
 
 return M

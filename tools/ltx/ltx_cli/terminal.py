@@ -7,17 +7,19 @@ import fcntl
 import hashlib
 import os
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 import termios
+import tty
 import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
 
-from ltx_cli.constants import ANSI_RE, CACHE_DIR, SGR_RE
+from ltx_cli.constants import ANSI_RE, SGR_RE
 
 
 @dataclass(frozen=True)
@@ -127,11 +129,63 @@ def _advance_plain_col(seg: str, col: int, term_cols: int) -> int:
             col = 0
         elif ch == "\t":
             col = ((col // 8) + 1) * 8
+            if term_cols > 0 and col >= term_cols:
+                col %= term_cols
         else:
-            col += char_display_width(ch)
-        if col >= term_cols and term_cols > 0:
-            col %= term_cols
+            dw = char_display_width(ch)
+            if term_cols > 0 and dw > 0 and col + dw > term_cols:
+                col = dw if dw < term_cols else 0
+            else:
+                col += dw
+                if term_cols > 0 and col >= term_cols:
+                    col %= term_cols
     return col
+
+
+def clip_ansi_line(line: str, max_cols: int) -> str:
+    """Clip an ANSI-styled line to at most `max_cols` visible cells, preserving escapes."""
+    if max_cols <= 0 or not line:
+        return ""
+    out: list[str] = []
+    col = 0
+    pos = 0
+    clipped = False
+    n = len(line)
+    while pos < n:
+        m = ANSI_RE.search(line, pos)
+        text_end = m.start() if m else n
+        if text_end > pos:
+            for ch in line[pos:text_end]:
+                if ch in ("\r", "\n"):
+                    continue
+                if ch == "\t":
+                    step = 8 - (col % 8)
+                    if col + step > max_cols:
+                        clipped = True
+                        break
+                    out.append(" " * step)
+                    col += step
+                    continue
+                dw = char_display_width(ch)
+                if dw == 0:
+                    if not clipped and col > 0:
+                        out.append(ch)
+                    continue
+                if col + dw > max_cols:
+                    clipped = True
+                    break
+                out.append(ch)
+                col += dw
+            if clipped:
+                break
+        if m is None:
+            break
+        out.append(m.group(0))
+        pos = m.end()
+    res = "".join(out)
+    if clipped and "\x1b[" in res:
+        res += "\x1b[0m"
+    return res
 
 
 def advance_col(raw: str, col: int, term_cols: int) -> int:
@@ -257,6 +311,26 @@ def kitty_placeholder_grid(
     return "\n".join(out_rows)
 
 
+def _encode_kitty_chunks(png_bytes: bytes, first_header: str) -> str:
+    """Chunk base64-encoded PNG data into Kitty graphics APC escape sequences."""
+    b64 = base64.b64encode(png_bytes).decode("ascii")
+    chunk_size = 4096
+    parts: list[str] = []
+    total = len(b64)
+    offset = 0
+    first = True
+    while offset < total:
+        chunk = b64[offset : offset + chunk_size]
+        offset += chunk_size
+        more = 1 if offset < total else 0
+        if first:
+            parts.append(f"\x1b_G{first_header},m={more};{chunk}\x1b\\")
+            first = False
+        else:
+            parts.append(f"\x1b_Gm={more};{chunk}\x1b\\")
+    return "".join(parts)
+
+
 def kitty_image_seq(
     png_bytes: bytes,
     cols: int,
@@ -280,44 +354,16 @@ def kitty_image_seq(
 
     if not use_placeholders:
         pad = " " * max(0, pad_cols)
-        b64 = base64.b64encode(png_bytes).decode("ascii")
-        chunk_size = 4096
-        parts: list[str] = []
-        total = len(b64)
-        offset = 0
-        first = True
-        while offset < total:
-            chunk = b64[offset : offset + chunk_size]
-            offset += chunk_size
-            more = 1 if offset < total else 0
-            if first:
-                parts.append(f"\x1b_Ga=T,f=100,t=d,q=2,c={c_max},r={r_max},m={more};{chunk}\x1b\\")
-                first = False
-            else:
-                parts.append(f"\x1b_Gm={more};{chunk}\x1b\\")
-        return f"{pad}{''.join(parts)}"
+        seq = _encode_kitty_chunks(png_bytes, f"a=T,f=100,t=d,q=2,c={c_max},r={r_max}")
+        return f"{pad}{seq}"
 
     full_id, low24 = kitty_image_id(png_bytes, c_max, r_max)
     prefix = ""
     if sent_ids is None or full_id not in sent_ids:
-        b64 = base64.b64encode(png_bytes).decode("ascii")
-        chunk_size = 4096
-        parts = []
-        total = len(b64)
-        offset = 0
-        first = True
-        while offset < total:
-            chunk = b64[offset : offset + chunk_size]
-            offset += chunk_size
-            more = 1 if offset < total else 0
-            if first:
-                parts.append(
-                    f"\x1b_Ga=T,U=1,C=1,f=100,t=d,q=2,i={full_id},c={c_max},r={r_max},m={more};{chunk}\x1b\\"
-                )
-                first = False
-            else:
-                parts.append(f"\x1b_Gm={more};{chunk}\x1b\\")
-        prefix = "".join(parts)
+        prefix = _encode_kitty_chunks(
+            png_bytes,
+            f"a=T,U=1,C=1,f=100,t=d,q=2,i={full_id},c={c_max},r={r_max}",
+        )
         if sent_ids is not None:
             sent_ids.add(full_id)
     grid = kitty_placeholder_grid(low24, c_max, r_max, pad_cols=pad_cols, restore_fg=restore_fg)
@@ -325,19 +371,21 @@ def kitty_image_seq(
 
 
 def copy_png_to_clipboard(png_bytes: bytes) -> bool:
-    wl_copy = shutil.which("wl-copy")
-    if wl_copy:
-        try:
-            res = subprocess.run(
-                [wl_copy, "-t", "image/png"],
-                input=png_bytes,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=5,
-            )
-            return res.returncode == 0
-        except (OSError, subprocess.TimeoutExpired):
-            return False
+    if os.environ.get("WAYLAND_DISPLAY"):
+        wl_copy = shutil.which("wl-copy")
+        if wl_copy:
+            try:
+                res = subprocess.run(
+                    [wl_copy, "-t", "image/png"],
+                    input=png_bytes,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+                if res.returncode == 0:
+                    return True
+            except (OSError, subprocess.TimeoutExpired):
+                pass
     xclip = shutil.which("xclip")
     if xclip:
         try:
@@ -348,10 +396,54 @@ def copy_png_to_clipboard(png_bytes: bytes) -> bool:
                 stderr=subprocess.DEVNULL,
                 timeout=5,
             )
-            return res.returncode == 0
+            if res.returncode == 0:
+                return True
         except (OSError, subprocess.TimeoutExpired):
-            return False
+            pass
     return False
+
+
+@contextmanager
+def cbreak_tty_with_winch(*, watch_winch: bool = True) -> Iterator[tuple[int, int]]:
+    """Open `/dev/tty` in cbreak mode with an optional non-blocking SIGWINCH wakeup pipe."""
+    tfd = os.open("/dev/tty", os.O_RDONLY)
+    old_attrs: list[object] | None = None
+    r_pipe = w_pipe = -1
+    prev_handler = None
+    try:
+        old_attrs = termios.tcgetattr(tfd)
+        if watch_winch:
+            r_pipe, w_pipe = os.pipe()
+            os.set_blocking(r_pipe, False)
+            os.set_blocking(w_pipe, False)
+
+            def _on_winch(_signum: int, _frame: object) -> None:
+                try:
+                    os.write(w_pipe, b"\x01")
+                except OSError:
+                    pass
+
+            prev_handler = signal.signal(signal.SIGWINCH, _on_winch)
+        tty.setcbreak(tfd)
+        yield tfd, r_pipe
+    finally:
+        if prev_handler is not None:
+            signal.signal(signal.SIGWINCH, prev_handler)
+        for fd in (r_pipe, w_pipe):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if old_attrs is not None:
+            try:
+                termios.tcsetattr(tfd, termios.TCSADRAIN, old_attrs)
+            except termios.error:
+                pass
+        try:
+            os.close(tfd)
+        except OSError:
+            pass
 
 
 @contextmanager
@@ -360,7 +452,7 @@ def readline_history(history_file: Path, max_entries: int = 500) -> Iterator[Non
     try:
         import readline
 
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        history_file.parent.mkdir(parents=True, exist_ok=True)
         if history_file.is_file():
             readline.read_history_file(history_file)
         readline.set_history_length(max_entries)

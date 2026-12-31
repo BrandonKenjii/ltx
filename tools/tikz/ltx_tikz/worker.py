@@ -6,77 +6,83 @@ import json
 import math
 import sys
 import threading
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ltx_tikz.compiler import compile_tikz_diagram, resolve_tikz_colors, tikz_cache_key
-from ltx_tikz.constants import BASE_PACKAGES, BASE_PACKAGES_NO_AMSSYMB, RENDER_DIR, USER_PREAMBLE
+from ltx_tikz.constants import BASE_PACKAGES, BASE_PACKAGES_NO_AMSSYMB, RENDER_DIR
 from ltx_tikz.layout import write_render_png
 from ltx_tikz.parser import parse_tikz_source
 from ltx_tikz.pdf_compile import ensure_rich_format
-from ltx_tikz.render_client import RenderedGlyph, close_shared_render_client, get_shared_render_client
-from ltx_tikz.theme import load_theme, normalize_hex
-from ltx_tikz.util import compile_workers, new_pool, stat_sig
+from ltx_tikz.render_client import FontSelection, RenderedGlyph, close_shared_render_client, get_shared_render_client
+from ltx_tikz.theme import is_dark_hex, load_theme, normalize_hex
+from ltx_tikz.util import compile_workers, load_preamble_files, new_pool
 
 if TYPE_CHECKING:
     from concurrent.futures import ThreadPoolExecutor
 
 MAX_SOURCE_LEN = 50_000
 
-_preamble_lock = threading.Lock()
-_preamble_sig: tuple[object, ...] | None = None
-_preamble_val = ""
+
+@dataclass
+class _WorkerState:
+    rebuild_rich: bool = False
+    default_font: str = "auto"
+    default_weight: float | None = None
+    default_optical: bool = True
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    fmt_build_lock: threading.Lock = field(default_factory=threading.Lock)
+    rich_fmt_checked: bool = False
+    rich_fmt: Path | None = None
+    tikz_mem: dict[str, RenderedGlyph] = field(default_factory=dict)
+    font_cache: dict[tuple[str, float | None, bool, bool], FontSelection] = field(default_factory=dict)
 
 
-def _load_preamble(extra_preamble_path: Path | None) -> str:
-    global _preamble_sig, _preamble_val
-    sig = (
-        stat_sig(USER_PREAMBLE),
-        extra_preamble_path,
-        stat_sig(extra_preamble_path) if extra_preamble_path is not None else None,
+def _get_rich_fmt(state: _WorkerState) -> Path | None:
+    with state.lock:
+        if state.rich_fmt_checked and not state.rebuild_rich:
+            if state.rich_fmt is None or state.rich_fmt.is_file():
+                return state.rich_fmt
+            state.rich_fmt_checked = False
+            state.rich_fmt = None
+    with state.fmt_build_lock:
+        with state.lock:
+            if state.rich_fmt_checked and not state.rebuild_rich:
+                if state.rich_fmt is None or state.rich_fmt.is_file():
+                    return state.rich_fmt
+            rebuild = state.rebuild_rich
+        fmt_path = ensure_rich_format(rebuild=rebuild)
+        with state.lock:
+            state.rich_fmt = fmt_path
+            state.rich_fmt_checked = True
+            state.rebuild_rich = False
+            return fmt_path
+
+
+def _get_font_selection(
+    state: _WorkerState,
+    font_arg: str,
+    weight: float | None,
+    *,
+    optical: bool,
+    is_light: bool,
+) -> tuple[FontSelection | None, str | None]:
+    fkey = (font_arg, weight, optical, is_light)
+    with state.lock:
+        cached = state.font_cache.get(fkey)
+    if cached is not None:
+        return cached, None
+    font_sel, ferr = get_shared_render_client().font_info(
+        font_arg, weight, optical=optical, is_light=is_light,
     )
-    with _preamble_lock:
-        if _preamble_sig == sig:
-            return _preamble_val
-    parts: list[str] = []
-    if sig[0] is not None:
-        try:
-            parts.append(USER_PREAMBLE.read_text(encoding="utf-8", errors="ignore"))
-        except OSError:
-            pass
-    if extra_preamble_path is not None and sig[2] is not None:
-        try:
-            parts.append(extra_preamble_path.read_text(encoding="utf-8", errors="ignore"))
-        except OSError:
-            pass
-    val = "\n".join(p.strip() for p in parts if p.strip())
-    with _preamble_lock:
-        _preamble_sig = sig
-        _preamble_val = val
-    return val
-
-
-def _state_lock(state: dict[str, object]) -> threading.Lock:
-    lk = state.get("_lock")
-    if isinstance(lk, threading.Lock):
-        return lk
-    lk = threading.Lock()
-    state["_lock"] = lk
-    return lk
-
-
-def _get_rich_fmt(state: dict[str, object]) -> Path | None:
-    lk = _state_lock(state)
-    with lk:
-        if state.get("rich_fmt_checked") and not state.get("rebuild_rich"):
-            return state.get("rich_fmt")  # type: ignore[return-value]
-        rebuild = bool(state.get("rebuild_rich"))
-        state["rebuild_rich"] = False
-    fmt_path = ensure_rich_format(rebuild=rebuild)
-    with lk:
-        state["rich_fmt"] = fmt_path
-        state["rich_fmt_checked"] = True
-        return fmt_path
+    if ferr or font_sel is None:
+        return None, ferr or "invalid font configuration"
+    with state.lock:
+        if len(state.font_cache) > 64:
+            state.font_cache.clear()
+        state.font_cache[fkey] = font_sel
+    return font_sel, None
 
 
 def _ok(result: dict[str, object]) -> dict[str, object]:
@@ -132,7 +138,7 @@ def handle_render_tikz(
     args: dict[str, object],
     extra_preamble_path: Path | None,
     no_cache: bool,
-    state: dict[str, object],
+    state: _WorkerState,
 ) -> dict[str, object]:
     raw = args.get("code")
     if not isinstance(raw, str) or not raw.strip():
@@ -148,12 +154,14 @@ def handle_render_tikz(
         border = _opt_float(args, "border", 0.0, 72.0)
         fg_arg = _opt_hex(args, "fg")
         bg_arg = _opt_hex(args, "bg")
-        optical_flag = _opt_bool(args, "optical", bool(state.get("default_optical", True)))
+        optical_flag = _opt_bool(args, "optical", state.default_optical)
         explicit_weight = _opt_float(args, "weight", 0.7, 2.0)
+        if explicit_weight is None:
+            explicit_weight = state.default_weight
         font_raw = args.get("font")
         if font_raw is not None and not isinstance(font_raw, str):
             raise ValueError("font must be a string")
-        font_arg = font_raw if font_raw is not None else str(state.get("default_font") or "auto")
+        font_arg = font_raw if font_raw is not None else state.default_font
     except ValueError as exc:
         return _err(str(exc))
 
@@ -171,63 +179,65 @@ def handle_render_tikz(
         return _err("format must be one of: png, svg, pdf")
 
     theme = load_theme()
-    preamble = _load_preamble(extra_preamble_path)
+    for_display = (not card) and (bg_arg is None) and (not light)
+    fg, bg, adapt_dark, map_white, page_bg = resolve_tikz_colors(
+        theme, fg_arg, bg_arg, light, raw_colors, for_display=for_display, card=card,
+    )
+    eff_light = light or (bg is not None and not is_dark_hex(bg)) or (fg_arg is not None and is_dark_hex(fg))
 
-    font_sel, ferr = get_shared_render_client().font_info(
-        font_arg, explicit_weight, optical=optical_flag, is_light=light,
+    font_sel, ferr = _get_font_selection(
+        state, font_arg, explicit_weight, optical=optical_flag, is_light=eff_light,
     )
     if ferr or font_sel is None:
         return _err(ferr or "invalid font configuration")
 
+    preamble = load_preamble_files(extra_preamble_path, font_preamble=font_sel.preamble, cached=True)
     tikz_base_pkgs = BASE_PACKAGES_NO_AMSSYMB if font_sel.replaces_amssymb else BASE_PACKAGES
-    if font_sel.preamble:
-        preamble = (font_sel.preamble + "\n" + preamble).strip() if preamble else font_sel.preamble
     job, perr = parse_tikz_source(raw, cli_libs=cli_libs, base_preamble=preamble, border_override=border)
     if perr or job is None:
         return _err(perr or "failed to parse TikZ source")
 
     fmt_path = None if font_sel.replaces_amssymb else _get_rich_fmt(state)
-    for_display = (not card) and (bg_arg is None) and (not light)
-    fg, bg, adapt_dark, map_white, page_bg = resolve_tikz_colors(
-        theme, fg_arg, bg_arg, light, raw_colors, for_display=for_display, card=card,
-    )
     RENDER_DIR.mkdir(parents=True, exist_ok=True)
-    lk = _state_lock(state)
-    with lk:
-        tikz_mem: dict[str, RenderedGlyph] = state.setdefault("tikz_mem", {})  # type: ignore[assignment]
 
     def _compile_one(idx: int, body: str) -> tuple[Path | None, RenderedGlyph | None, str]:
         diag_pre = job.preamble_for(idx)
         eff_page_bg = page_bg
         vec_path: Path | None = None
+        need_vec = False
         if fmt_name in ("svg", "pdf"):
-            vkey = tikz_cache_key(body, diag_pre, 0, fg, job.border, theme, adapt_dark, map_white, bg)
+            vkey = tikz_cache_key(
+                body, diag_pre, 0, fg, job.border, theme, adapt_dark, map_white, bg, tikz_base_pkgs
+            )
             vec_path = RENDER_DIR / f"{vkey[:24]}.{fmt_name}"
+            need_vec = no_cache or not vec_path.is_file()
             if bg:
                 eff_page_bg = bg
-        tkey = tikz_cache_key(body, diag_pre, dpi, fg, job.border, theme, adapt_dark, map_white, eff_page_bg)
-        if not no_cache and vec_path is None:
-            with lk:
-                hit = tikz_mem.get(tkey)
+        tkey = tikz_cache_key(
+            body, diag_pre, dpi, fg, job.border, theme, adapt_dark, map_white, eff_page_bg, tikz_base_pkgs
+        )
+        if not no_cache and not need_vec:
+            with state.lock:
+                hit = state.tikz_mem.get(tkey)
             if hit is not None and hit.png_path.is_file():
-                return None, hit, ""
+                return vec_path, hit, ""
         glyph, err = compile_tikz_diagram(
             body, diag_pre, dpi, fg, job.border, theme, fmt_path,
             adapt_dark=adapt_dark, map_white=map_white, page_bg=eff_page_bg,
-            no_cache=no_cache, need_glyph=True, vector_out=vec_path,
+            no_cache=no_cache, need_glyph=True, vector_out=(vec_path if need_vec else None),
             fallback_preamble=job.preamble, warm_addon_fmt=True, base_packages=tikz_base_pkgs,
         )
-        if glyph is not None and not no_cache and vec_path is None:
-            with lk:
-                if len(tikz_mem) > 512:
-                    tikz_mem.clear()
-                tikz_mem[tkey] = glyph
+        if glyph is not None and not no_cache:
+            with state.lock:
+                if len(state.tikz_mem) > 512:
+                    state.tikz_mem.clear()
+                state.tikz_mem[tkey] = glyph
         return vec_path, glyph, err
 
     if len(job.diagrams) <= 1:
         compiled = [_compile_one(0, job.diagrams[0])]
     else:
-        with new_pool(compile_workers(len(job.diagrams))) as pool:
+        with new_pool(compile_workers(min(4, len(job.diagrams))), prefix="tikz-multi") as pool:
             futs = [pool.submit(_compile_one, i, b) for i, b in enumerate(job.diagrams)]
             compiled = [f.result() for f in futs]
 
@@ -293,13 +303,12 @@ def run_worker(
     """Serve TikZ render requests concurrently over NDJSON stdio."""
     out_stream = sys.stdout.buffer
     orig_stdout = sys.stdout
-    state: dict[str, object] = {
-        "rebuild_rich": rebuild_fmt,
-        "default_font": default_font,
-        "default_weight": default_weight,
-        "default_optical": default_optical,
-        "_lock": threading.Lock(),
-    }
+    state = _WorkerState(
+        rebuild_rich=rebuild_fmt,
+        default_font=default_font,
+        default_weight=default_weight,
+        default_optical=default_optical,
+    )
     send_lock = threading.Lock()
     closed = threading.Event()
     pool: ThreadPoolExecutor | None = None
@@ -320,7 +329,7 @@ def run_worker(
             try:
                 out_stream.write(line)
                 out_stream.flush()
-            except BrokenPipeError:
+            except OSError:
                 closed.set()
 
     def run_tikz_one(req_id: object, args: dict[str, object]) -> None:

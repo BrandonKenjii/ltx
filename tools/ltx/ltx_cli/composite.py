@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import io
 import math
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Union
@@ -17,7 +17,7 @@ from ltx_cli.constants import (
     SGR_RE,
     TARGET_COMPOSITE_CELL_PX,
 )
-from ltx_cli.layout import _baseline_paste_y, _bg_rgba, _make_card, apply_stroke_weight, get_pil
+from ltx_cli.layout import _baseline_paste_y, _bg_rgba, _encode_png, _make_card, apply_stroke_weight, get_pil
 from ltx_cli.render_client import RenderedGlyph, RenderSpec, spec_key
 from ltx_cli.terminal import TermMetrics, char_display_width, copy_png_to_clipboard, strip_ansi_with_map
 from ltx_cli.theme import hex_to_rgb, is_dark_hex
@@ -247,20 +247,17 @@ def _apply_sgr_state(
     return fg, bg, bold, dim
 
 
-def parse_ansi_runs(
+def _parse_ansi_runs_stateful(
     text: str,
     default_fg: tuple[int, int, int],
     base_bg: tuple[int, int, int],
+    state: tuple[tuple[int, int, int], tuple[int, int, int] | None, bool, bool],
     *,
     dark_bg: bool = True,
-) -> list[StyledRun]:
-    """Parse ANSI SGR sequences in `text` into flat styled runs."""
+) -> tuple[list[StyledRun], tuple[tuple[int, int, int], tuple[int, int, int] | None, bool, bool]]:
     palette16 = _ANSI_16_DARK if dark_bg else _ANSI_16_LIGHT
     runs: list[StyledRun] = []
-    fg = default_fg
-    bg: tuple[int, int, int] | None = None
-    bold = False
-    dim = False
+    fg, bg, bold, dim = state
     pos = 0
     for m in ANSI_RE.finditer(text):
         s, e = m.span()
@@ -274,6 +271,18 @@ def parse_ansi_runs(
     if pos < len(text):
         eff_fg = _blend(fg, base_bg, 0.55) if dim else fg
         runs.append(StyledRun(text[pos:], eff_fg, bg, bold, dim))
+    return runs, (fg, bg, bold, dim)
+
+
+def parse_ansi_runs(
+    text: str,
+    default_fg: tuple[int, int, int],
+    base_bg: tuple[int, int, int],
+    *,
+    dark_bg: bool = True,
+) -> list[StyledRun]:
+    """Parse ANSI SGR sequences in `text` into flat styled runs."""
+    runs, _ = _parse_ansi_runs_stateful(text, default_fg, base_bg, (default_fg, None, False, False), dark_bg=dark_bg)
     return runs
 
 
@@ -500,7 +509,7 @@ def _scene_has_bold(scene: DocumentScene) -> bool:
     for r in scene.items:
         if isinstance(r, InlineRow):
             for it in r.items:
-                if isinstance(it, str) and ("\x1b[1m" in it or "\x1b[1;" in it or ";1m" in it):
+                if isinstance(it, str) and ("\x1b[1m" in it or "\x1b[1;" in it or ";1m" in it or ";1;" in it):
                     return True
     return False
 
@@ -537,22 +546,23 @@ def _inline_row_cols(
 
 
 def _draw_styled_text(
-    canvas: Any,
     draw: Any,
     text: str,
     x_start: int,
+    row_x_origin: int,
+    col: int,
     y_top: int,
     cw: int,
     ch: int,
     baseline_y: int,
     default_fg: tuple[int, int, int],
     base_bg: tuple[int, int, int],
+    sgr_state: tuple[tuple[int, int, int], tuple[int, int, int] | None, bool, bool],
     dark_bg: bool,
     reg_font: Any,
     bold_font: Any,
-) -> int:
-    runs = parse_ansi_runs(text, default_fg, base_bg, dark_bg=dark_bg)
-    col = 0
+) -> tuple[int, int, tuple[tuple[int, int, int], tuple[int, int, int] | None, bool, bool]]:
+    runs, next_state = _parse_ansi_runs_stateful(text, default_fg, base_bg, sgr_state, dark_bg=dark_bg)
     x = x_start
     for run in runs:
         font = bold_font if run.bold else reg_font
@@ -560,7 +570,7 @@ def _draw_styled_text(
             if ch_s == "\t":
                 step = 8 - (col % 8)
                 if run.bg is not None:
-                    draw.rectangle((x, y_top, x + step * cw, y_top + ch), fill=(*run.bg, 255))
+                    draw.rectangle((x, y_top, x + step * cw - 1, y_top + ch - 1), fill=(*run.bg, 255))
                 col += step
                 x += step * cw
             elif ch_s in ("\r", "\n"):
@@ -568,16 +578,16 @@ def _draw_styled_text(
             else:
                 dw = char_display_width(ch_s)
                 if dw <= 0:
-                    if x > x_start:
+                    if x > row_x_origin:
                         draw.text((x - cw, y_top + baseline_y), ch_s, font=font, fill=(*run.fg, 255), anchor="ls")
                     continue
                 if run.bg is not None:
-                    draw.rectangle((x, y_top, x + dw * cw, y_top + ch), fill=(*run.bg, 255))
+                    draw.rectangle((x, y_top, x + dw * cw - 1, y_top + ch - 1), fill=(*run.bg, 255))
                 if ch_s != " ":
                     draw.text((x, y_top + baseline_y), ch_s, font=font, fill=(*run.fg, 255), anchor="ls")
                 col += dw
                 x += dw * cw
-    return x
+    return x, col, next_state
 
 
 def _draw_inline_row(
@@ -599,11 +609,13 @@ def _draw_inline_row(
     upgraded_glyphs: dict[int, RenderedGlyph] | None = None,
 ) -> None:
     x = x_start
+    col = 0
+    sgr_state: tuple[tuple[int, int, int], tuple[int, int, int] | None, bool, bool] = (default_fg, None, False, False)
     for it in row.items:
         if isinstance(it, str):
-            x = _draw_styled_text(
-                canvas, draw, it, x, y_top, cw, ch, text_baseline_y,
-                default_fg, base_bg, dark_bg, reg_font, bold_font,
+            x, col, sgr_state = _draw_styled_text(
+                draw, it, x, x_start, col, y_top, cw, ch, text_baseline_y,
+                default_fg, base_bg, sgr_state, dark_bg, reg_font, bold_font,
             )
         else:
             key = id(it)
@@ -611,11 +623,14 @@ def _draw_inline_row(
             gl = upgraded_glyphs.get(key, it.glyph) if upgraded_glyphs else it.glyph
             cell_w = gcols * cw
             if it.bg_hex:
-                draw.rectangle((x, y_top, x + cell_w, y_top + ch), fill=_bg_rgba(it.bg_hex))
+                draw.rectangle((x, y_top, x + cell_w - 1, y_top + ch - 1), fill=_bg_rgba(it.bg_hex))
+            elif sgr_state[1] is not None:
+                draw.rectangle((x, y_top, x + cell_w - 1, y_top + ch - 1), fill=(*sgr_state[1], 255))
             px = x + max(0, (cell_w - im.width) // 2)
             py = y_top + _baseline_paste_y(ch, im.height, gl, gheight, glyph_br, ch)
             canvas.alpha_composite(im, (px, py))
             x += cell_w
+            col += gcols
 
 
 def _draw_display_row(
@@ -635,7 +650,7 @@ def _draw_display_row(
     lead_cols = max(0, (avail_cols - ic) // 2) if row.center else row.indent
     bx = x_col + lead_cols * cw
     if row.bg_hex:
-        draw.rectangle((bx, y_top, bx + box_w, y_top + box_h), fill=_bg_rgba(row.bg_hex))
+        draw.rectangle((bx, y_top, bx + box_w - 1, y_top + box_h - 1), fill=_bg_rgba(row.bg_hex))
     px = bx + max(0, (box_w - im.width) // 2)
     py = y_top + max(0, (box_h - im.height) // 2)
     canvas.alpha_composite(im, (px, py))
@@ -668,9 +683,9 @@ def render_scene_png(
     est_cols, est_rows = _estimate_scene_cells(items)
     hi_scale = max(2.0, min(3.0, TARGET_COMPOSITE_CELL_PX / base_ch)) if scale is None else max(1.0, float(scale))
     base_pad_x, base_pad_y = (0, 0) if card else (24, 20)
-    card_margin_x, card_margin_y = (64, 48) if card else (0, 0)
-    max_scale_w = (MAX_COMPOSITE_WIDTH - card_margin_x) / max(1, est_cols * base_cw + base_pad_x * 2)
-    max_scale_h = (MAX_COMPOSITE_HEIGHT - card_margin_y) / max(1, est_rows * base_ch + base_pad_y * 2)
+    card_pad_x, card_pad_y = (64, 48) if card else (0, 0)
+    max_scale_w = MAX_COMPOSITE_WIDTH / max(1, est_cols * base_cw + base_pad_x * 2 + card_pad_x)
+    max_scale_h = MAX_COMPOSITE_HEIGHT / max(1, est_rows * base_ch + base_pad_y * 2 + card_pad_y)
     hi_scale = max(1.0, min(hi_scale, max_scale_w, max_scale_h))
 
     ch = max(14, round(base_ch * hi_scale))
@@ -725,9 +740,11 @@ def render_scene_png(
     content_h = total_rows * ch
     canvas_w = content_w + pad_x * 2
     canvas_h = content_h + pad_y * 2
-    if canvas_w > MAX_COMPOSITE_WIDTH or canvas_h > MAX_COMPOSITE_HEIGHT:
+    out_w = canvas_w + (round(32 * max(1.0, hi_scale)) * 2 if card else 0)
+    out_h = canvas_h + (round(24 * max(1.0, hi_scale)) * 2 if card else 0)
+    if out_w > MAX_COMPOSITE_WIDTH or out_h > MAX_COMPOSITE_HEIGHT:
         raise ValueError(
-            f"composite PNG too large ({canvas_w}x{canvas_h}px; max {MAX_COMPOSITE_WIDTH}x{MAX_COMPOSITE_HEIGHT})"
+            f"composite PNG too large ({out_w}x{out_h}px; max {MAX_COMPOSITE_WIDTH}x{MAX_COMPOSITE_HEIGHT})"
         )
 
     eff_bg_hex = bg_hex if bg_hex is not None else (DEFAULT_LIGHT_BG if is_dark_hex(fg) else theme["BG"])
@@ -753,9 +770,7 @@ def render_scene_png(
             y += ch
 
     out_im = _make_card(img_mod, draw_mod, canvas, eff_bg_hex, theme, scale=hi_scale) if card else canvas
-    buf = io.BytesIO()
-    out_im.save(buf, format="PNG", compress_level=1, optimize=False)
-    return buf.getvalue()
+    return _encode_png(out_im)
 
 
 def copy_scene_to_clipboard(
@@ -789,3 +804,59 @@ def copy_scene_to_clipboard(
     if copy_png_to_clipboard(png):
         return True, "Copied PNG to clipboard"
     return False, "wl-copy/xclip failed"
+
+
+def export_scene(
+    prog: str,
+    scene: DocumentScene,
+    tm: TermMetrics,
+    theme: dict[str, str],
+    *,
+    fg: str,
+    bg_hex: str | None = None,
+    card: bool = False,
+    renderer: RemoteRenderer | None = None,
+    out_path: Path | None = None,
+    copy: bool = False,
+) -> bool:
+    """Render `scene` once and write to `out_path` and/or copy to clipboard. Returns True on error."""
+    if out_path is None and not copy:
+        return False
+    if out_path is not None and out_path.suffix.lower() not in ("", ".png"):
+        sys.stderr.write(f"{prog}: unsupported output format {out_path.suffix!r} (expected .png)\n")
+        return True
+    font_path = renderer.optical.term_path if renderer is not None else None
+    cell_pct = renderer.optical.cell_height_pct if renderer is not None else 100.0
+    baseline_ratio = renderer.baseline_ratio if renderer is not None else None
+    try:
+        png = render_scene_png(
+            scene, tm, theme, fg=fg, bg_hex=bg_hex, card=card,
+            baseline_ratio=baseline_ratio,
+            term_font_path=font_path,
+            cell_height_pct=cell_pct,
+            renderer=renderer,
+        )
+    except ValueError as exc:
+        sys.stderr.write(f"{prog}: {exc}\n")
+        return True
+    if png is None:
+        sys.stderr.write(f"{prog}: nothing to {'save' if out_path is not None else 'copy'}\n")
+        return True
+
+    had_err = False
+    if out_path is not None:
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(png)
+            if not copy:
+                sys.stderr.write(f"Saved {out_path}\n")
+        except OSError as exc:
+            sys.stderr.write(f"{prog}: failed to write {out_path}: {exc}\n")
+            had_err = True
+    if copy:
+        if copy_png_to_clipboard(png):
+            sys.stderr.write("Copied PNG to clipboard\n")
+        else:
+            sys.stderr.write(f"{prog}: wl-copy/xclip failed\n")
+            had_err = True
+    return had_err

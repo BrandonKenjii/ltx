@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 import threading
@@ -12,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ltx_render.constants import CACHE_DIR, FONT_CACHE_VERSION
-from ltx_render.util import atomic_tmp, stat_sig
+from ltx_render.util import atomic_write_text, stat_sig
 
 
 @dataclass(frozen=True)
@@ -50,6 +49,12 @@ _cache_lock = threading.Lock()
 _cache_entry: tuple[object, set[str]] | None = None
 
 
+def clear_font_cache() -> None:
+    global _cache_entry
+    with _cache_lock:
+        _cache_entry = None
+
+
 def _read_font_cache(cache_file: Path, sig_json: list[object]) -> set[str] | None:
     if not cache_file.is_file():
         return None
@@ -70,11 +75,8 @@ def _read_font_cache(cache_file: Path, sig_json: list[object]) -> set[str] | Non
 
 def _write_font_cache(cache_file: Path, sig_json: list[object], avail: set[str]) -> None:
     try:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = atomic_tmp(CACHE_DIR, "fonts", "json")
         payload = {"v": FONT_CACHE_VERSION, "sig": sig_json, "ts": time.time(), "fonts": sorted(avail)}
-        tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-        os.replace(tmp, cache_file)
+        atomic_write_text(cache_file, json.dumps(payload, separators=(",", ":")), stem="fonts", ext="json")
     except OSError:
         pass
 
@@ -97,6 +99,7 @@ def available_math_fonts() -> set[str]:
         return set(cached)
 
     found_files: set[str] = set()
+    probe_ok = True
     if kpse:
         probes = sorted({p for mf in MATH_FONTS.values() for p in mf.probe})
         if probes:
@@ -107,11 +110,12 @@ def available_math_fonts() -> set[str]:
                     if st:
                         found_files.add(Path(st).name)
             except (OSError, subprocess.TimeoutExpired):
-                pass
+                probe_ok = False
 
     avail = {name for name, mf in MATH_FONTS.items() if all(p in found_files for p in mf.probe)}
     avail.add("cm")
-    _write_font_cache(cache_file, sig_json, avail)
-    with _cache_lock:
-        _cache_entry = (sig, avail)
+    if probe_ok:
+        _write_font_cache(cache_file, sig_json, avail)
+        with _cache_lock:
+            _cache_entry = (sig, avail)
     return set(avail)

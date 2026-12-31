@@ -9,13 +9,13 @@ from dataclasses import dataclass
 from ltx_tikz.constants import (
     ALL_DIAGRAM_ENVS,
     DEFAULT_TIKZ_LIBS,
-    ENV_BEGIN_RE,
     PGFPLOTS_ENVS,
     PKG_OPTS_RE,
     PRELOADED_RICH_PACKAGES,
     SAFE_TIKZ_PACKAGES,
 )
 from ltx_tikz.lexer import (
+    find_env_spans,
     parse_lib_list,
     read_braced_args,
     read_delimited,
@@ -23,7 +23,7 @@ from ltx_tikz.lexer import (
     strip_tex_comments,
 )
 from ltx_tikz.pdf_compile import autodetect_tikz_packages
-from ltx_tikz.util import check_unsafe, is_escaped
+from ltx_tikz.util import check_unsafe
 
 _LIB_DIRECTIVES = frozenset({
     "usetikzlibrary", "usepgflibrary", "usepgfplotslibrary", "useforestlibrary",
@@ -43,6 +43,7 @@ _PGFMATH_DIRECTIVES = frozenset({
 })
 _CMD_NAME_RE = re.compile(r"\\([A-Za-z@]+)")
 _BORDER_OPT_RE = re.compile(r"\bborder\s*=\s*([0-9]+(?:\.[0-9]+)?)\s*pt\b")
+_COMPAT_OPT_RE = re.compile(r"\bcompat\s*=")
 _OUTSIDE_WRAP_RE = re.compile(r"\\(?:centering|(?:begin|end)\{(?:figure\*?|center)\}(?:\[[^\]]*\])?)")
 _STANDALONE_CMD_RE = re.compile(r"^\\(?:begin\{|tikz(?![a-zA-Z])|chemfig\b|Tree\b)")
 
@@ -84,7 +85,7 @@ class TikzJob:
 
 def _append_safe_chunk(text: str, start: int, end_pos: int, out: _ParsedDirectives) -> tuple[int, str | None]:
     chunk = text[start:end_pos]
-    unsafe = check_unsafe(chunk)
+    unsafe = check_unsafe(strip_tex_comments(chunk))
     if unsafe:
         return -1, unsafe
     out.lines.append(chunk)
@@ -95,6 +96,18 @@ def _parse_border_opt(raw_opts: str, out: _ParsedDirectives) -> None:
     bm = _BORDER_OPT_RE.search(raw_opts)
     if bm and out.border is None:
         out.border = float(bm.group(1))
+
+
+def _read_cmd_token_or_braced(text: str, pos: int) -> int | None:
+    n = len(text)
+    pos = skip_ws_and_comments(text, pos)
+    if pos < n and text[pos] == "{":
+        nm = read_delimited(text, pos, "{", "}")
+        return nm[1] if nm is not None else None
+    if pos < n and text[pos] == "\\":
+        cm = _CMD_NAME_RE.match(text, pos)
+        return cm.end() if cm else min(n, pos + 2)
+    return None
 
 
 def _parse_documentclass(text: str, _start: int, pos: int, _cmd: str, out: _ParsedDirectives) -> tuple[int, str | None]:
@@ -170,7 +183,8 @@ def _parse_tikzstyle(text: str, start: int, pos: int, _cmd: str, out: _ParsedDir
     br = read_delimited(text, skip_ws_and_comments(text, pos + 1), "[", "]")
     if br is None:
         return -1, "malformed \\tikzstyle directive"
-    end_pos = br[1] + (1 if br[1] < n and text[br[1]] == ";" else 0)
+    semi_pos = skip_ws_and_comments(text, br[1])
+    end_pos = (semi_pos + 1) if (semi_pos < n and text[semi_pos] == ";") else br[1]
     return _append_safe_chunk(text, start, end_pos, out)
 
 
@@ -189,17 +203,10 @@ def _parse_macro_def(text: str, start: int, pos: int, cmd: str, out: _ParsedDire
     n = len(text)
     if pos < n and text[pos] == "*":
         pos += 1
-    pos = skip_ws_and_comments(text, pos)
-    if pos < n and text[pos] == "{":
-        nm = read_delimited(text, pos, "{", "}")
-        if nm is None:
-            return -1, f"malformed \\{cmd} directive"
-        pos = nm[1]
-    elif pos < n and text[pos] == "\\":
-        cm = _CMD_NAME_RE.match(text, pos)
-        pos = cm.end() if cm else pos + 2
-    else:
+    nxt = _read_cmd_token_or_braced(text, pos)
+    if nxt is None:
         return -1, f"malformed \\{cmd} directive"
+    pos = nxt
     for _ in range(2):
         opt = read_delimited(text, skip_ws_and_comments(text, pos), "[", "]")
         if opt is None:
@@ -214,17 +221,20 @@ def _parse_macro_def(text: str, start: int, pos: int, cmd: str, out: _ParsedDire
 def _parse_math_operator(text: str, start: int, pos: int, _cmd: str, out: _ParsedDirectives) -> tuple[int, str | None]:
     if pos < len(text) and text[pos] == "*":
         pos += 1
-    res = read_braced_args(text, pos, 2)
+    nxt = _read_cmd_token_or_braced(text, pos)
+    if nxt is None:
+        return -1, "malformed \\DeclareMathOperator directive"
+    res = read_braced_args(text, nxt, 1)
     if res is None:
         return -1, "malformed \\DeclareMathOperator directive"
     return _append_safe_chunk(text, start, res[1], out)
 
 
 def _parse_paired_delimiter(text: str, start: int, pos: int, cmd: str, out: _ParsedDirectives) -> tuple[int, str | None]:
-    res = read_braced_args(text, pos, 1)
-    if res is None:
+    nxt = _read_cmd_token_or_braced(text, pos)
+    if nxt is None:
         return -1, f"malformed \\{cmd} directive"
-    pos = skip_ws_and_comments(text, res[1])
+    pos = skip_ws_and_comments(text, nxt)
     opt = read_delimited(text, pos, "[", "]")
     if opt is not None:
         pos = opt[1]
@@ -286,8 +296,7 @@ def _parse_tikz_directives(text: str, stop_at_unknown: bool) -> tuple[_ParsedDir
         if not m:
             if stop_at_unknown:
                 break
-            nl = text.find("\n", i)
-            i = n if nl == -1 else nl + 1
+            i += 1
             continue
         cmd, pos = m.group(1), m.end()
         handled = _dispatch_directive(text, start, pos, cmd, out)
@@ -298,8 +307,12 @@ def _parse_tikz_directives(text: str, stop_at_unknown: bool) -> tuple[_ParsedDir
             i = next_i
             continue
         if cmd in _SKIP_SINGLE_DIRECTIVES and not stop_at_unknown:
-            grp = read_delimited(text, skip_ws_and_comments(text, pos), "{", "}")
-            i = grp[1] if grp is not None else pos
+            p = skip_ws_and_comments(text, pos)
+            opt = read_delimited(text, p, "[", "]")
+            if opt is not None:
+                p = skip_ws_and_comments(text, opt[1])
+            grp = read_delimited(text, p, "{", "}")
+            i = grp[1] if grp is not None else p
             continue
         if stop_at_unknown:
             break
@@ -315,66 +328,49 @@ def _parse_tikz_directives(text: str, stop_at_unknown: bool) -> tuple[_ParsedDir
 
 
 def _find_top_level_diagram_envs(text: str) -> list[tuple[int, int, str, str]]:
+    spans = find_env_spans(text)
     found: list[tuple[int, int, str, str]] = []
-    n = len(text)
-    i = 0
-    while i < n:
-        ch = text[i]
-        if ch == "\\" and i + 1 < n and text[i + 1] == "\\":
-            i += 2
-            continue
-        if ch == "%":
-            nl = text.find("\n", i + 1)
-            i = n if nl == -1 else nl + 1
-            continue
-        if ch == "\\" and text.startswith("\\begin{", i) and not is_escaped(text, i):
-            em = ENV_BEGIN_RE.match(text, i)
-            if em and em.group(1) in ALL_DIAGRAM_ENVS:
-                env = em.group(1)
-                begin_tok, end_tok = f"\\begin{{{env}}}", f"\\end{{{env}}}"
-                depth = 1
-                j = em.end()
-                while j < n and depth > 0:
-                    if text[j] == "%":
-                        nl = text.find("\n", j + 1)
-                        j = n if nl == -1 else nl + 1
-                    elif text.startswith(begin_tok, j) and not is_escaped(text, j):
-                        depth += 1
-                        j += len(begin_tok)
-                    elif text.startswith(end_tok, j) and not is_escaped(text, j):
-                        depth -= 1
-                        j += len(end_tok)
-                    else:
-                        j += 1
-                if depth == 0:
-                    found.append((i, j, env, text[i:j].strip()))
-                    i = j
-                    continue
-        i += 1
+    last_end = -1
+    for env, b_start, _b_end, _e_start, e_end in spans:
+        if env in ALL_DIAGRAM_ENVS and b_start >= last_end:
+            found.append((b_start, e_end, env, text[b_start:e_end].strip()))
+            last_end = e_end
     return found
 
 
 def _split_document(raw: str) -> tuple[bool, str, str]:
     if "\\begin{document}" not in strip_tex_comments(raw):
         return False, "", raw
+    n = len(raw)
     pos = 0
     doc_start = -1
-    while pos < len(raw):
+    while pos < n:
         pos = skip_ws_and_comments(raw, pos)
+        if pos >= n:
+            break
         if raw.startswith("\\begin{document}", pos):
             doc_start = pos
             break
+        if raw[pos] == "\\" and pos + 1 < n:
+            pos += 2
+            continue
         pos += 1
     if doc_start == -1:
         return False, "", raw
     head = raw[:doc_start]
     body = raw[doc_start + len("\\begin{document}") :]
+    bn = len(body)
     epos = 0
-    while epos < len(body):
+    while epos < bn:
         epos = skip_ws_and_comments(body, epos)
+        if epos >= bn:
+            break
         if body.startswith("\\end{document}", epos):
             body = body[:epos]
             break
+        if body[epos] == "\\" and epos + 1 < bn:
+            epos += 2
+            continue
         epos += 1
     return True, head, body
 
@@ -392,7 +388,11 @@ def _extract_diagrams(rest: str, has_document: bool) -> list[str]:
     if len(envs) == 1:
         s, e, env, chunk = envs[0]
         outside = _OUTSIDE_WRAP_RE.sub("", strip_tex_comments(rest[:s] + rest[e:])).strip()
-        return [_wrap_env(env, chunk) if not outside else rest]
+        if not outside:
+            return [_wrap_env(env, chunk)]
+        if env in PGFPLOTS_ENVS:
+            return [f"\\begin{{tikzpicture}}\n{rest}\n\\end{{tikzpicture}}"]
+        return [rest]
     stripped = strip_tex_comments(rest).lstrip()
     if _STANDALONE_CMD_RE.match(stripped):
         return [rest]
@@ -414,7 +414,8 @@ def _assemble_preamble(
     *,
     prune: bool,
 ) -> str:
-    needed_heavy = set(autodetect_tikz_packages(scope_bodies + "\n" + shared_scope, set())) if prune else None
+    clean_scope = strip_tex_comments(scope_bodies + "\n" + shared_scope)
+    needed_heavy = set(autodetect_tikz_packages(clean_scope, set())) if prune else None
     pre_parts: list[str] = []
     seen_pkgs: set[str] = set()
     for opts, pkg in packages:
@@ -430,14 +431,15 @@ def _assemble_preamble(
         for ln in extra_lines
         if (owner := _line_owner(ln)) is None or not prune or owner in seen_pkgs or (needed_heavy is not None and owner in needed_heavy)
     ]
-    detect_src = scope_bodies + "\n" + "\n".join(active_extra)
+    detect_src = strip_tex_comments(scope_bodies + "\n" + "\n".join(active_extra))
     if not prune:
         detect_src += "\n" + " ".join(f"\\{c}" for c, _ in all_libs)
     for pkg in autodetect_tikz_packages(detect_src, seen_pkgs):
         seen_pkgs.add(pkg)
         pre_parts.append(f"\\usepackage{{{pkg}}}")
 
-    if "pgfplots" in seen_pkgs and "compat=" not in base_pre_stripped and "compat=" not in "\n".join(active_extra):
+    extra_no_comments = strip_tex_comments(base_pre_stripped + "\n" + "\n".join(active_extra))
+    if "pgfplots" in seen_pkgs and not _COMPAT_OPT_RE.search(extra_no_comments):
         pre_parts.append("\\pgfplotsset{compat=newest}")
 
     grouped_libs: dict[str, list[str]] = {}

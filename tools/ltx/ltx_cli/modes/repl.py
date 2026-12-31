@@ -6,7 +6,14 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from ltx_cli.ai import KNOWN_AI_TOOLS, AiSession, detect_available_tools, parse_ai_tool
+from ltx_cli.ai import (
+    KNOWN_AI_TOOLS,
+    LTX_AI_SYSTEM_INSTRUCTIONS,
+    LTX_TYPST_AI_SYSTEM_INSTRUCTIONS,
+    AiSession,
+    detect_available_tools,
+    parse_ai_tool,
+)
 from ltx_cli.composite import DisplayRow, DocumentScene, copy_scene_to_clipboard, render_scene_png
 from ltx_cli.constants import EXPORT_DPI, HISTORY_FILE
 from ltx_cli.images import load_image_glyph, resolve_image_path, scan_images
@@ -24,6 +31,7 @@ _AI_BADGE_HEX = "#7fbbb3"
 @dataclass
 class _ReplState:
     scale: float
+    explicit_dpi: int | None = None
     display_mode: bool = True
     last_spec: RenderSpec | None = None
     last_scene: DocumentScene | None = None
@@ -35,6 +43,11 @@ class _ReplState:
     ai_cmd: str | None = None
     ai_continue: bool = False
     ai_resume: str | None = None
+    typst_mode: bool = False
+
+
+def _ai_instructions(typst_mode: bool) -> str:
+    return LTX_TYPST_AI_SYSTEM_INSTRUCTIONS if typst_mode else LTX_AI_SYSTEM_INSTRUCTIONS
 
 
 def _ensure_ai_session(st: _ReplState) -> tuple[AiSession | None, str | None]:
@@ -43,7 +56,7 @@ def _ensure_ai_session(st: _ReplState) -> tuple[AiSession | None, str | None]:
     spec, err = parse_ai_tool(st.ai_cmd)
     if err or spec is None:
         return None, err or "failed to configure AI CLI tool"
-    session = AiSession(spec)
+    session = AiSession(spec, system_instructions=_ai_instructions(st.typst_mode))
     if st.ai_resume:
         session.set_session_id(st.ai_resume)
     elif st.ai_continue:
@@ -65,6 +78,7 @@ def _export_last(
     rst: str,
 ) -> None:
     is_card = line == ":card"
+    want_card = is_card or st.card
     if st.last_scene is not None:
         tm = get_term_metrics(force_kitty)
         font_path, cell_pct = _term_font_args(renderer)
@@ -83,12 +97,16 @@ def _export_last(
                 print(f"{dim}nothing rendered yet{rst}")
                 return
             dest = Path(line.split(None, 1)[1]).expanduser()
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(png)
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(png)
+            except OSError as exc:
+                print(f"{red}failed to write {dest}: {exc}{rst}")
+                return
             print(f"{grn}saved {dest}{rst}")
             return
         ok, msg = copy_scene_to_clipboard(
-            st.last_scene, tm, theme, fg=renderer.fg, bg_hex=bg_hex, card=is_card or st.card,
+            st.last_scene, tm, theme, fg=renderer.fg, bg_hex=bg_hex, card=want_card,
             baseline_ratio=renderer.baseline_ratio,
             term_font_path=font_path, cell_height_pct=cell_pct,
             renderer=renderer,
@@ -107,17 +125,25 @@ def _export_last(
         dpi=EXPORT_DPI,
         fg=st.last_spec.fg,
         bg=bg_hex,
-        card=is_card,
+        card=want_card,
         weight=eff_w,
     )
     if exp_path is None:
         print(f"{red}{err or 'export failed'}{rst}")
         return
-    png = exp_path.read_bytes()
+    try:
+        png = exp_path.read_bytes()
+    except OSError as exc:
+        print(f"{red}failed to read rendered PNG: {exc}{rst}")
+        return
     if line.startswith(":save "):
         dest = Path(line.split(None, 1)[1]).expanduser()
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(png)
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(png)
+        except OSError as exc:
+            print(f"{red}failed to write {dest}: {exc}{rst}")
+            return
         print(f"{grn}saved {dest}{rst}")
         return
     if copy_png_to_clipboard(png):
@@ -132,10 +158,11 @@ def _handle_ai_command(
     colors: tuple[str, str, str, str],
 ) -> None:
     dim, red, grn, rst = colors
+    mode_lbl = "Typst" if st.typst_mode else "LaTeX"
     if not arg:
         if st.ai_mode:
             st.ai_mode = False
-            print(f"{dim}ai: off (LaTeX mode){rst}")
+            print(f"{dim}ai: off ({mode_lbl} mode){rst}")
         else:
             session, err = _ensure_ai_session(st)
             if err or session is None:
@@ -161,7 +188,7 @@ def _handle_ai_command(
         print(f"{grn}ai: on{rst} {dim}({session.spec.raw_command}){rst}")
     elif sub == "off":
         st.ai_mode = False
-        print(f"{dim}ai: off (LaTeX mode){rst}")
+        print(f"{dim}ai: off ({mode_lbl} mode){rst}")
     elif sub in ("new", "reset"):
         if st.ai_session is not None:
             st.ai_session.reset()
@@ -215,7 +242,7 @@ def _handle_ai_command(
         st.ai_continue = False
         st.ai_resume = None
         if st.ai_session is None:
-            st.ai_session = AiSession(spec)
+            st.ai_session = AiSession(spec, system_instructions=_ai_instructions(st.typst_mode))
         else:
             st.ai_session.set_tool(spec)
         print(f"{dim}ai tool: {spec.raw_command} (new conversation){rst}")
@@ -248,7 +275,7 @@ def _handle_ai_command(
         st.ai_continue = False
         st.ai_resume = None
         if st.ai_session is None:
-            st.ai_session = AiSession(spec)
+            st.ai_session = AiSession(spec, system_instructions=_ai_instructions(st.typst_mode))
         else:
             st.ai_session.set_tool(spec)
         st.ai_mode = True
@@ -287,32 +314,35 @@ def _handle_command(
     elif line == ":ask":
         print(f"{red}usage: :ask <question>{rst}")
     elif line.startswith(":ask "):
-        q = line[5:].strip()
-        if not q:
-            print(f"{red}usage: :ask <question>{rst}")
-        else:
-            return ("ask", q)
+        return ("ask", line[5:].strip())
+    elif line == ":scale":
+        print(f"{dim}scale: {st.scale} (usage: :scale N){rst}")
     elif line.startswith(":scale "):
         try:
             st.scale = max(0.3, min(4.0, float(line.split(None, 1)[1])))
+            st.explicit_dpi = None
             print(f"{dim}scale: {st.scale}{rst}")
         except ValueError:
             print(f"{red}invalid scale{rst}")
+    elif line == ":fg":
+        print(f"{dim}fg: {renderer.fg} (usage: :fg #hex){rst}")
     elif line.startswith(":fg "):
         try:
             renderer.fg = normalize_hex(line.split(None, 1)[1])
             print(f"{dim}fg: {renderer.fg}{rst}")
         except ValueError as exc:
             print(f"{red}{exc}{rst}")
+    elif line == ":save":
+        print(f"{red}usage: :save FILE{rst}")
     elif line in (":copy", ":card") or line.startswith(":save "):
         _export_last(line, st, renderer, theme, bg_hex, force_kitty, dim, red, grn, rst)
+    elif line in (":save-note", ":append"):
+        print(f"{red}usage: {line} FILE{rst}")
     elif line.startswith(":save-note ") or line.startswith(":append "):
         is_append = line.startswith(":append ")
         target_str = line.split(None, 1)[1].strip()
         if not st.last_ai_raw:
             print(f"{red}no AI response to save yet{rst}")
-        elif not target_str:
-            print(f"{red}usage: {':append' if is_append else ':save-note'} FILE{rst}")
         else:
             out_p = Path(target_str).expanduser()
             try:
@@ -337,7 +367,11 @@ def _handle_command(
             if not np.is_file():
                 print(f"{red}file not found: {np}{rst}")
                 return ("handled", "")
-            note_body = np.read_text(encoding="utf-8", errors="replace")
+            try:
+                note_body = np.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                print(f"{red}failed to read {np}: {exc}{rst}")
+                return ("handled", "")
         elif st.last_ai_raw:
             note_body = st.last_ai_raw
         else:
@@ -367,6 +401,14 @@ def _handle_command(
     return ("handled", "")
 
 
+def _repl_dpis(st: _ReplState, renderer: RemoteRenderer, ch: int) -> tuple[int, int]:
+    if st.explicit_dpi is not None:
+        return st.explicit_dpi, st.explicit_dpi
+    inline_dpi = max(72, min(600, round(renderer.inline_dpi_factor * ch * st.scale)))
+    display_dpi = max(96, min(600, round(renderer.display_dpi_factor * ch * st.scale)))
+    return inline_dpi, display_dpi
+
+
 def _run_ai_turn(
     question: str,
     st: _ReplState,
@@ -384,10 +426,6 @@ def _run_ai_turn(
     if err or session is None:
         print(f"{red}{err}{rst}")
         return
-    if renderer.typst_mode:
-        from ltx_cli.ai import LTX_TYPST_AI_SYSTEM_INSTRUCTIONS
-
-        session.system_instructions = LTX_TYPST_AI_SYSTEM_INSTRUCTIONS
 
     reply = session.ask(question, persistent=True, theme=theme)
     if reply.canceled:
@@ -403,8 +441,7 @@ def _run_ai_turn(
 
     st.last_ai_raw = reply.text
     tm = get_term_metrics(force_kitty)
-    inline_dpi = max(72, min(600, round(renderer.inline_dpi_factor * tm.ch * st.scale)))
-    display_dpi = max(96, min(600, round(renderer.display_dpi_factor * tm.ch * st.scale)))
+    inline_dpi, display_dpi = _repl_dpis(st, renderer, tm.ch)
 
     rendered, scene = render_ai_response(
         reply.text,
@@ -438,11 +475,20 @@ def _run_ai_turn(
         print(f"{grn if ok else red}{msg.lower()}{rst}")
 
 
-def _build_prompt(st: _ReplState, acc: str, ai_col: str, dim: str, rst: str) -> str:
+def _build_prompt(st: _ReplState, acc: str, ai_col: str, dim: str, rst: str, *, use_rl_guards: bool) -> str:
+    def _wrap(esc: str) -> str:
+        return f"\x01{esc}\x02" if use_rl_guards else esc
+
     if st.ai_mode:
         tool_label = st.ai_session.spec.display_name if st.ai_session else "ai"
-        return f"\x01{acc}\x02ltx\x01{rst}\x02 \x01{ai_col}\x02[ai:{tool_label}]\x01{rst}\x02 \x01{dim}\x02❯\x01{rst}\x02 "
-    return f"\x01{acc}\x02ltx\x01{rst}\x02 \x01{dim}\x02❯\x01{rst}\x02 "
+        return (
+            f"{_wrap(acc)}ltx{_wrap(rst)} "
+            f"{_wrap(ai_col)}[ai:{tool_label}]{_wrap(rst)} "
+            f"{_wrap(dim)}❯{_wrap(rst)} "
+        )
+    if st.typst_mode:
+        return f"{_wrap(acc)}ltx{_wrap(rst)} {_wrap(dim)}[typst] ❯{_wrap(rst)} "
+    return f"{_wrap(acc)}ltx{_wrap(rst)} {_wrap(dim)}❯{_wrap(rst)} "
 
 
 def run_repl(
@@ -461,6 +507,7 @@ def run_repl(
     ai_cmd: str | None = None,
     ai_continue: bool = False,
     ai_resume: str | None = None,
+    explicit_dpi: int | None = None,
 ) -> int:
     acc = ansi_fg(theme["ACCENT"])
     ai_col = ansi_fg(_AI_BADGE_HEX)
@@ -472,12 +519,14 @@ def run_repl(
 
     st = _ReplState(
         scale=scale,
+        explicit_dpi=explicit_dpi,
         auto_copy=auto_copy,
         card=card,
         ai_mode=ai_mode,
         ai_cmd=ai_cmd,
         ai_continue=ai_continue,
         ai_resume=ai_resume,
+        typst_mode=renderer.typst_mode,
     )
 
     if st.ai_mode:
@@ -490,15 +539,18 @@ def run_repl(
             f"{dim}Ask AI · :ai off · :ai tool CMD · :ai new · :ai raw · :copy · :clear · :q{rst}"
         )
     else:
+        lang_lbl = "Typst" if renderer.typst_mode else "LaTeX"
         print(
-            f"{acc}ltx{rst} {dim}interactive LaTeX · :ai ask AI · :d display · :i inline · "
+            f"{acc}ltx{rst} {dim}interactive {lang_lbl} · :ai ask AI · :d display · :i inline · "
             f":autocopy · :copy · :scale N · :fg #hex · :clear · :q{rst}"
         )
 
+    use_rl_guards = sys.stdin.isatty() and ("readline" in sys.modules)
     try:
         with readline_history(HISTORY_FILE):
+            use_rl_guards = sys.stdin.isatty() and ("readline" in sys.modules)
             while True:
-                prompt = _build_prompt(st, acc, ai_col, dim, rst)
+                prompt = _build_prompt(st, acc, ai_col, dim, rst, use_rl_guards=use_rl_guards)
                 try:
                     line = input(prompt).strip()
                 except EOFError:
@@ -530,8 +582,7 @@ def run_repl(
                     continue
 
                 tm = get_term_metrics(force_kitty)
-                inline_dpi = max(72, min(600, round(renderer.inline_dpi_factor * tm.ch * st.scale)))
-                display_dpi = max(96, min(600, round(renderer.display_dpi_factor * tm.ch * st.scale)))
+                inline_dpi, display_dpi = _repl_dpis(st, renderer, tm.ch)
 
                 # Direct local PNG/image path in REPL
                 direct_img = resolve_image_path(line)
@@ -567,7 +618,7 @@ def run_repl(
                     scene = DocumentScene()
                     rendered, _, errs = render_text_chunk(
                         line + "\n", renderer, tm, inline_dpi, display_dpi, bg_hex, indent, center, True,
-                        collector=scene.items,
+                        collector=scene.items, theme=theme,
                     )
                     st.last_spec = None
                     st.last_scene = scene
@@ -590,21 +641,24 @@ def run_repl(
                     from ltx_cli.typst import (
                         TypstSpec,
                         render_typst_batch,
+                        resolve_typst_preamble,
                         strip_outer_typst_delims,
                         typst_spec_key,
                     )
 
                     inner, forced_disp = strip_outer_typst_delims(line)
                     disp = st.display_mode if forced_disp is None else forced_disp
+                    typ_pre, typ_pre_hash = resolve_typst_preamble(Path.cwd(), extra_preamble=renderer.typst_preamble)
                     tspec = TypstSpec(
                         expr=inner,
                         display=disp,
                         dpi=display_dpi if disp else inline_dpi,
                         fg=renderer.fg,
                         is_snippet=False,
+                        preamble_hash=typ_pre_hash,
                     )
                     tkey = typst_spec_key(tspec)
-                    tg, te = render_typst_batch([tspec], no_cache=renderer.no_cache, theme=theme)
+                    tg, te = render_typst_batch([tspec], preamble=typ_pre, no_cache=renderer.no_cache, theme=theme)
                     tlist = tg.get(tkey)
                     if not tlist:
                         print(f"{red}{te.get(tkey, 'typst render failed')}{rst}")
@@ -622,10 +676,11 @@ def run_repl(
                         sys.stdout.write(f"{kitty_image_seq(png, ic, ir, pad_cols=pad_cols)}\n")
                         sys.stdout.flush()
                     else:
-                        png, ic, ir, _ = layout_inline_glyph(
+                        png, ic, ir, promoted = layout_inline_glyph(
                             glyph, tm, bg_hex=bg_hex, baseline_ratio=renderer.baseline_ratio, weight=renderer.weight,
+                            indent=indent, center=center,
                         )
-                        pad_cols = max(0, (tm.cols - ic) // 2) if center else 0
+                        pad_cols = max(0, (tm.cols - ic) // 2) if center else (indent if promoted else 0)
                         sys.stdout.write(f"{kitty_image_seq(png, ic, ir, pad_cols=pad_cols)}\n")
                         sys.stdout.flush()
                     if st.auto_copy:
@@ -672,16 +727,17 @@ def run_repl(
                 if not tm.is_kitty:
                     print(inner)
                 else:
-                    eff_w = 1.0 if is_diagram_expr(inner, is_env) else renderer.weight
+                    eff_w = renderer.weight
                     if disp or is_env:
                         png, ic, ir = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=eff_w)
                         pad_cols = max(0, (tm.cols - ic) // 2) if center else indent
                         sys.stdout.write(f"{kitty_image_seq(png, ic, ir, pad_cols=pad_cols)}\n")
                     else:
-                        png, ic, ir, _ = layout_inline_glyph(
+                        png, ic, ir, promoted = layout_inline_glyph(
                             glyph, tm, bg_hex=bg_hex, baseline_ratio=renderer.baseline_ratio, weight=eff_w,
+                            indent=indent, center=center,
                         )
-                        pad_cols = max(0, (tm.cols - ic) // 2) if center else 0
+                        pad_cols = max(0, (tm.cols - ic) // 2) if center else (indent if promoted else 0)
                         sys.stdout.write(f"{kitty_image_seq(png, ic, ir, pad_cols=pad_cols)}\n")
                     sys.stdout.flush()
 

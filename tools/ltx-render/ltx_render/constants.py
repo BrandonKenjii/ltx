@@ -14,7 +14,7 @@ IMG_CACHE_DIR = CACHE_DIR / "img"
 FMT_DIR = CACHE_DIR / "fmt"
 RENDER_DIR = CACHE_DIR / "renders"
 
-RICH_VERSION = 3
+RICH_VERSION = 4
 SLOT_CACHE_VERSION = 1
 FONT_CACHE_VERSION = 1
 
@@ -32,6 +32,7 @@ MAX_INLINE_HEIGHT_RATIO = 1.65
 
 BASE_PACKAGES = "amsmath,amssymb,amsfonts,mathtools,bm"
 BASE_PACKAGES_NO_AMSSYMB = "amsmath,amsfonts,mathtools,bm"
+ALLOWED_BASE_PACKAGES = frozenset({BASE_PACKAGES, BASE_PACKAGES_NO_AMSSYMB})
 DEFAULT_TIKZ_LIBS = ("arrows.meta", "positioning", "calc")
 
 MATH_FONT_NAMES = (
@@ -48,7 +49,7 @@ PGFPLOTS_ENVS = frozenset({
 ALL_DIAGRAM_ENVS = TIKZ_ENVS | PGFPLOTS_ENVS
 
 PRELOADED_RICH_PACKAGES = frozenset({
-    "amsmath", "amssymb", "amsfonts", "mathtools", "bm",
+    "amsmath", "amssymb", "amsfonts", "mathtools", "bm", "varwidth",
     "xcolor", "cancel", "tikz", "tikz-cd", "pgf", "standalone", "inputenc",
 })
 
@@ -64,13 +65,14 @@ MATH_ENVS = frozenset({
     "cd", "CD",
 }) | ALL_DIAGRAM_ENVS
 
+_DIAGRAM_ENVS_ALT = "|".join(sorted(ALL_DIAGRAM_ENVS))
+
 RICH_TEX_RE = re.compile(
-    r"\\(?:begin\{(?:tikzcd|tikzpicture|pgfpicture|circuitikz|forest|"
-    r"axis|semilogxaxis|semilogyaxis|loglogaxis|polaraxis|groupplot)\}|"
+    rf"\\(?:begin\{{(?:{_DIAGRAM_ENVS_ALT})\}}|"
     r"tikz|cancel|bcancel|xcancel|cancelto|"
-    r"color|textcolor|colorbox|fcolorbox|pagecolor|definecolor|"
-    r"rotatebox|scalebox|resizebox|reflectbox|includegraphics|"
-    r"usetikzlibrary|pgf|addplot|ctikzset|forestset|tdplot|tkz|chemfig)"
+    r"color|textcolor|colorbox|fcolorbox|pagecolor|definecolor|colorlet|"
+    r"rotatebox|scalebox|resizebox|reflectbox|"
+    r"usetikzlibrary|pgf|addplot|ctikzset|forestset|tdplot|tkz|chemfig|Tree(?![A-Za-z]))"
 )
 
 UNICODE_MATH_MAP = str.maketrans({
@@ -103,11 +105,28 @@ UNICODE_MATH_MAP = str.maketrans({
 
 ENV_BEGIN_RE = re.compile(r"\\begin\{([A-Za-z*]+)\}")
 
-UNSAFE_TEX_RE = re.compile(
-    r"\\(?:write18|write|immediate|openin|openout|closein|closeout|"
-    r"newwrite|newread|read|readline|input|@@input|include|InputIfFileExists|"
-    r"IfFileExists|verbatiminput|lstinputlisting|includegraphics|"
+_DANGEROUS_CORE_CMDS = (
+    r"write18|write|immediate|openin|openout|closein|closeout|"
+    r"newwrite|newread|read|readline|input|@input|@@input|@iinput|"
+    r"include|@include|InputIfFileExists|IfFileExists|"
+    r"verbatiminput|VerbatimInput|BVerbatimInput|LVerbatimInput|"
+    r"lstinputlisting|inputminted|includegraphics|pgfimage|pgfuseimage|pgfdeclareimage|"
+    r"pgfplotstableread|import|subimport|subfile|"
     r"directlua|luaexec|latelua|pdffiledump|pdffilemoddate|pdffilesize|"
-    r"pdfmdfivesum|pdfobj|pdfximage|special|catcode|csname|usepackage|"
-    r"RequirePackage|documentclass|LoadClass)\b"
+    r"pdfmdfivesum|pdfobj|pdfrefobj|pdfximage|pdfrefximage|pdfliteral|"
+    r"pdfcatalog|pdfinfo|pdfnames|pdfpageattr|pdfpagesattr|pdfannot|pdfmapline|pdfmapfile|"
+    r"pdfprimitive|primitive|scantokens|everyeof|special|catcode|csname|"
+    r"UseName|@nameuse|makeatletter|ExplSyntaxOn"
+)
+
+UNSAFE_TEX_RE = re.compile(
+    rf"\\(?:{_DANGEROUS_CORE_CMDS}|usepackage|RequirePackage|documentclass|LoadClass)(?![A-Za-z@])"
+    r"|\^\^(?:[0-9a-f]{2}|[\x40-\x7f])"
+)
+
+# Preambles may include legitimate \usepackage declarations, but must still block
+# file/shell I/O, Lua escapes, lexer manipulation, raw PDF injection, and class changes.
+UNSAFE_PREAMBLE_RE = re.compile(
+    rf"\\(?:{_DANGEROUS_CORE_CMDS}|RequirePackage|documentclass|LoadClass)(?![A-Za-z@])"
+    r"|\^\^(?:[0-9a-f]{2}|[\x40-\x7f])"
 )

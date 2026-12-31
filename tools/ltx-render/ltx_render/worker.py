@@ -13,11 +13,12 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 
 from ltx_render.constants import (
+    ALLOWED_BASE_PACKAGES,
     BASE_PACKAGES,
     CACHE_DIR,
     DEFAULT_LIGHT_BG,
@@ -26,10 +27,10 @@ from ltx_render.constants import (
 )
 from ltx_render.theme import is_dark_hex, load_theme, normalize_hex
 from ltx_render.types import RenderedGlyph, RenderSpec, spec_key, strip_outer_delims
-from ltx_render.util import compile_workers, is_diagram_expr, new_pool, stat_sig
+from ltx_render.util import check_unsafe_preamble, compile_workers, is_diagram_expr, new_pool, stat_sig
 
 if TYPE_CHECKING:
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import Future, ThreadPoolExecutor
 
     from ltx_render.engine import LatexRenderer
     from ltx_render.optical import OpticalProfile
@@ -40,6 +41,17 @@ VALID_OPS = frozenset({"ping", "latex", "batch", "slots", "font_info", "rebuild_
 _preamble_lock = threading.Lock()
 _preamble_sig: tuple[object, ...] | None = None
 _preamble_val = ""
+
+
+@dataclass
+class WorkerState:
+    rebuild_latex: bool = False
+    default_font: str = "auto"
+    default_weight: float | None = None
+    default_optical: bool = True
+    use_user_preamble: bool = True
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    renderers: dict[tuple[str, str, bool, bool], LatexRenderer] = field(default_factory=dict)
 
 
 def load_preamble(extra_preamble_path: Path | None, *, include_user: bool = True) -> str:
@@ -72,46 +84,34 @@ def load_preamble(extra_preamble_path: Path | None, *, include_user: bool = True
     return val
 
 
-def _state_lock(state: dict[str, object]) -> threading.Lock:
-    lk = state.get("_lock")
-    if isinstance(lk, threading.Lock):
-        return lk
-    lk = threading.Lock()
-    state["_lock"] = lk
-    return lk
-
-
 def get_renderer(
-    state: dict[str, object],
-    fg: str,
+    state: WorkerState,
     preamble: str,
     no_cache: bool,
     optical: OpticalProfile | None = None,
     *,
     warm_addon_fmt: bool = True,
+    force_rebuild: bool = False,
 ) -> LatexRenderer:
     from ltx_render.engine import LatexRenderer
     from ltx_render.fonts import MATH_FONTS
 
     mf = optical.font if optical is not None else MATH_FONTS["cm"]
-    rkey = (mf.name, preamble.strip(), no_cache)
-    with _state_lock(state):
-        rebuild = bool(state.get("rebuild_latex"))
-        renderers: dict[tuple[str, str, bool], LatexRenderer] = state.setdefault("renderers", {})  # type: ignore[assignment]
+    rkey = (mf.name, preamble.strip(), no_cache, warm_addon_fmt)
+    with state.lock:
+        rebuild = force_rebuild or state.rebuild_latex
         if rebuild:
-            renderers.clear()
-            state["rebuild_latex"] = False
-        renderer = renderers.get(rkey)
+            state.renderers.clear()
+            state.rebuild_latex = False
+        renderer = state.renderers.get(rkey)
         if renderer is None:
-            if len(renderers) > 16:
-                renderers.clear()
+            if len(state.renderers) > 16:
+                state.renderers.clear()
             renderer = LatexRenderer(
-                fg=fg, preamble=preamble, no_cache=no_cache, rebuild_fmt=rebuild,
+                preamble=preamble, no_cache=no_cache, rebuild_fmt=rebuild,
                 warm_addon_fmt=warm_addon_fmt, math_font=mf, optical=optical,
             )
-            renderers[rkey] = renderer
-        else:
-            renderer.fg = fg
+            state.renderers[rkey] = renderer
         return renderer
 
 
@@ -132,6 +132,15 @@ def _opt_bool(args: dict[str, object], name: str, default: bool) -> bool:
     return val
 
 
+def _opt_bool_or_none(args: dict[str, object], name: str) -> bool | None:
+    if name not in args or args[name] is None:
+        return None
+    val = args[name]
+    if not isinstance(val, bool):
+        raise ValueError(f"{name} must be a boolean")
+    return val
+
+
 def _opt_int(args: dict[str, object], name: str, default: int, lo: int, hi: int) -> int:
     if name not in args or args[name] is None:
         return default
@@ -141,6 +150,12 @@ def _opt_int(args: dict[str, object], name: str, default: int, lo: int, hi: int)
     if val < lo or val > hi:
         raise ValueError(f"{name} must be between {lo} and {hi}")
     return val
+
+
+def _opt_int_or_none(args: dict[str, object], name: str, lo: int, hi: int) -> int | None:
+    if name not in args or args[name] is None:
+        return None
+    return _opt_int(args, name, lo, lo, hi)
 
 
 def _opt_float(args: dict[str, object], name: str, lo: float, hi: float) -> float | None:
@@ -171,6 +186,37 @@ def _opt_str(args: dict[str, object], name: str) -> str | None:
     if not isinstance(val, str):
         raise ValueError(f"{name} must be a string")
     return val
+
+
+def _validate_req_preamble(req_preamble: str | None) -> str | None:
+    if not req_preamble:
+        return None
+    if len(req_preamble) > MAX_SOURCE_LEN:
+        return f"preamble exceeds maximum length of {MAX_SOURCE_LEN} characters"
+    return check_unsafe_preamble(req_preamble)
+
+
+def _resolve_req_optical(
+    args: dict[str, object],
+    state: WorkerState,
+    *,
+    is_light: bool,
+    allow_weight: bool = True,
+) -> tuple[OpticalProfile | None, float | None, str | None]:
+    from ltx_render.optical import resolve_optical_profile
+
+    font_raw = _opt_str(args, "font")
+    font_arg = font_raw if font_raw is not None else state.default_font
+    optical_flag = _opt_bool(args, "optical", state.default_optical)
+    weight_arg: float | None = None
+    if allow_weight:
+        weight_arg = _opt_float(args, "weight", 0.7, 2.0)
+        if weight_arg is None:
+            weight_arg = state.default_weight
+    opt, oerr = resolve_optical_profile(font_arg, weight_arg, optical=optical_flag, is_light=is_light)
+    if oerr or opt is None:
+        return None, weight_arg, oerr or "invalid optical font configuration"
+    return opt, weight_arg, None
 
 
 def _glyph_to_dict(glyph: RenderedGlyph) -> dict[str, object]:
@@ -218,7 +264,7 @@ def _parse_latex_req(
     extra_preamble_path: Path | None,
     default_no_cache: bool,
     theme: dict[str, str],
-    state: dict[str, object],
+    state: WorkerState,
 ) -> tuple[_ParsedLatexReq | None, dict[str, object] | None]:
     raw = args.get("latex")
     if not isinstance(raw, str) or not raw.strip():
@@ -231,35 +277,29 @@ def _parse_latex_req(
         light = _opt_bool(args, "light", False)
         raw_expr = _opt_bool(args, "raw_expr", False)
         raw_glyph = _opt_bool(args, "raw_glyph", False)
-        use_user_preamble = _opt_bool(args, "use_user_preamble", bool(state.get("use_user_preamble", True)))
+        use_user_preamble = _opt_bool(args, "use_user_preamble", state.use_user_preamble)
         no_cache = _opt_bool(args, "no_cache", default_no_cache)
-        dpi_arg = None if args.get("dpi") is None else _opt_int(args, "dpi", 300, 72, 600)
-        pad_arg = None if args.get("pad") is None else _opt_int(args, "pad", 0, 0, 256)
-        crop_arg = None if args.get("crop") is None else _opt_bool(args, "crop", True)
+        dpi_arg = _opt_int_or_none(args, "dpi", 36, 600)
+        pad_arg = _opt_int_or_none(args, "pad", 0, 256)
+        crop_arg = _opt_bool_or_none(args, "crop")
         fg_arg = _opt_hex(args, "fg")
         bg_arg = _opt_hex(args, "bg")
-        display_arg = None if args.get("display") is None else _opt_bool(args, "display", True)
-        is_env_arg = None if args.get("is_env") is None else _opt_bool(args, "is_env", False)
-        optical_flag = _opt_bool(args, "optical", bool(state.get("default_optical", True)))
-        weight_arg = _opt_float(args, "weight", 0.7, 2.0)
-        eff_weight_arg = weight_arg
-        if eff_weight_arg is None and state.get("default_weight") is not None:
-            eff_weight_arg = float(state["default_weight"])  # type: ignore[arg-type]
+        display_arg = _opt_bool_or_none(args, "display")
+        is_env_arg = _opt_bool_or_none(args, "is_env")
         scale = _opt_float(args, "scale", 0.3, 4.0) or 1.0
         cell_w = _opt_float(args, "cell_width", 2.0, 256.0)
         cell_h = _opt_float(args, "cell_height", 8.0, 256.0)
-        font_raw = _opt_str(args, "font")
-        font_arg = font_raw if font_raw is not None else str(state.get("default_font") or "auto")
         req_preamble = _opt_str(args, "preamble")
+        fg = fg_arg or (DEFAULT_LIGHT_FG if light else theme["FG"])
+        bg = bg_arg or (DEFAULT_LIGHT_BG if light else None)
+        eff_light = light or (bg is not None and not is_dark_hex(bg)) or (fg_arg is not None and is_dark_hex(fg))
+        opt, eff_weight_arg, oerr = _resolve_req_optical(args, state, is_light=eff_light)
     except ValueError as exc:
         return None, _err(str(exc))
 
-    from ltx_render.optical import resolve_optical_profile
-
-    fg = fg_arg or (DEFAULT_LIGHT_FG if light else theme["FG"])
-    bg = bg_arg or (DEFAULT_LIGHT_BG if light else None)
-    eff_light = light or (bg is not None and not is_dark_hex(bg)) or (fg_arg is not None and is_dark_hex(fg))
-    opt, oerr = resolve_optical_profile(font_arg, eff_weight_arg, optical=optical_flag, is_light=eff_light)
+    pre_err = _validate_req_preamble(req_preamble)
+    if pre_err is not None:
+        return None, _err(pre_err)
     if oerr or opt is None:
         return None, _err(oerr or "invalid optical font configuration")
 
@@ -283,7 +323,7 @@ def _parse_latex_req(
 
     base_pre = load_preamble(extra_preamble_path, include_user=use_user_preamble)
     full_pre = _combine_preamble(base_pre, req_preamble)
-    renderer = get_renderer(state, fg, full_pre, no_cache, optical=opt)
+    renderer = get_renderer(state, full_pre, no_cache, optical=opt)
     spec = RenderSpec(inner, is_disp_like, is_env, dpi, fg, renderer.preamble_hash)
     return _ParsedLatexReq(
         inner=inner,
@@ -366,7 +406,7 @@ def handle_render_latex_batch(
     items: Sequence[tuple[object, dict[str, object]]],
     extra_preamble_path: Path | None,
     no_cache: bool,
-    state: dict[str, object],
+    state: WorkerState,
     emit: Callable[[object, dict[str, object]], None],
 ) -> None:
     """Serve cached LaTeX requests immediately and compile all misses batched per font/renderer."""
@@ -401,7 +441,7 @@ def handle_batch(
     args: dict[str, object],
     extra_preamble_path: Path | None,
     default_no_cache: bool,
-    state: dict[str, object],
+    state: WorkerState,
 ) -> dict[str, object]:
     """Compile an explicit batch of LaTeX RenderSpecs in one batched engine call."""
     raw_items = args.get("items")
@@ -411,29 +451,26 @@ def handle_batch(
     try:
         theme = load_theme()
         default_fg = _opt_hex(args, "fg") or theme["FG"]
-        font_raw = _opt_str(args, "font")
-        font_arg = font_raw if font_raw is not None else str(state.get("default_font") or "auto")
-        weight_arg = _opt_float(args, "weight", 0.7, 2.0)
-        if weight_arg is None and state.get("default_weight") is not None:
-            weight_arg = float(state["default_weight"])  # type: ignore[arg-type]
-        optical_flag = _opt_bool(args, "optical", bool(state.get("default_optical", True)))
         is_light = _opt_bool(args, "is_light", is_dark_hex(default_fg))
         no_cache = _opt_bool(args, "no_cache", default_no_cache)
-        use_user_preamble = _opt_bool(args, "use_user_preamble", bool(state.get("use_user_preamble", True)))
+        use_user_preamble = _opt_bool(args, "use_user_preamble", state.use_user_preamble)
         warm_addon_fmt = _opt_bool(args, "warm_addon_fmt", False)
         req_preamble = _opt_str(args, "preamble")
+        opt, _, oerr = _resolve_req_optical(args, state, is_light=is_light)
     except ValueError as exc:
         return _err(str(exc))
 
-    from ltx_render.optical import optical_to_dict, resolve_optical_profile
-
-    opt, oerr = resolve_optical_profile(font_arg, weight_arg, optical=optical_flag, is_light=is_light)
+    pre_err = _validate_req_preamble(req_preamble)
+    if pre_err is not None:
+        return _err(pre_err)
     if oerr or opt is None:
         return _err(oerr or "invalid optical font configuration")
 
+    from ltx_render.optical import optical_to_dict
+
     base_pre = load_preamble(extra_preamble_path, include_user=use_user_preamble)
     full_pre = _combine_preamble(base_pre, req_preamble)
-    renderer = get_renderer(state, default_fg, full_pre, no_cache, optical=opt, warm_addon_fmt=warm_addon_fmt)
+    renderer = get_renderer(state, full_pre, no_cache, optical=opt, warm_addon_fmt=warm_addon_fmt)
 
     specs: list[RenderSpec | None] = []
     item_errors: dict[int, str] = {}
@@ -460,7 +497,12 @@ def handle_batch(
             specs.append(None)
             item_errors[idx] = str(exc)
             continue
-        specs.append(RenderSpec(expr=expr, display=disp, is_env=is_env, dpi=dpi, fg=ifg, preamble_hash=renderer.preamble_hash))
+        specs.append(
+            RenderSpec(
+                expr=expr, display=(disp or is_env), is_env=is_env,
+                dpi=dpi, fg=ifg, preamble_hash=renderer.preamble_hash,
+            )
+        )
 
     valid_specs = [s for s in specs if s is not None]
     glyphs, errors = renderer.render_batch(valid_specs) if valid_specs else ({}, {})
@@ -491,19 +533,29 @@ def handle_slots(args: dict[str, object]) -> dict[str, object]:
     except ValueError as exc:
         return _err(str(exc))
 
+    pre_err = _validate_req_preamble(preamble)
+    if pre_err is not None:
+        return _err(pre_err)
+    if base_packages not in ALLOWED_BASE_PACKAGES:
+        return _err("invalid base_packages")
+
     reqs: list[tuple[str, int, str, str]] = []
     for entry in raw_items:
         if not isinstance(entry, dict):
             return _err("slot item must be an object")
         try:
             text = _opt_str(entry, "text")
-            if not text:
+            if not text or not text.strip():
                 return _err("slot text must be a non-empty string")
+            if len(text) > MAX_SOURCE_LEN:
+                return _err(f"slot text exceeds maximum length of {MAX_SOURCE_LEN} characters")
             dpi = _opt_int(entry, "dpi", 200, 36, 600)
             fg = _opt_hex(entry, "fg")
             if fg is None:
                 return _err("slot fg must be a hex color string")
             size_cmd = _opt_str(entry, "size_cmd") or ""
+            if len(size_cmd) > 256:
+                return _err("slot size_cmd exceeds maximum length")
         except ValueError as exc:
             return _err(str(exc))
         reqs.append((text, dpi, fg, size_cmd))
@@ -534,76 +586,80 @@ def handle_slots(args: dict[str, object]) -> dict[str, object]:
     return _ok({"results": out_results})
 
 
-def handle_font_info(args: dict[str, object], state: dict[str, object]) -> dict[str, object]:
+def handle_font_info(args: dict[str, object], state: WorkerState) -> dict[str, object]:
     """Resolve optical font profile and available math fonts."""
     try:
-        font_raw = _opt_str(args, "font")
-        font_arg = font_raw if font_raw is not None else str(state.get("default_font") or "auto")
-        weight_arg = _opt_float(args, "weight", 0.7, 2.0)
-        if weight_arg is None and state.get("default_weight") is not None:
-            weight_arg = float(state["default_weight"])  # type: ignore[arg-type]
-        optical_flag = _opt_bool(args, "optical", bool(state.get("default_optical", True)))
         is_light = _opt_bool(args, "is_light", False)
+        opt, _, oerr = _resolve_req_optical(args, state, is_light=is_light)
     except ValueError as exc:
         return _err(str(exc))
-
-    from ltx_render.optical import optical_to_dict, resolve_optical_profile
-
-    opt, oerr = resolve_optical_profile(font_arg, weight_arg, optical=optical_flag, is_light=is_light)
     if oerr or opt is None:
         return _err(oerr or "invalid optical font configuration")
+
+    from ltx_render.optical import optical_to_dict
+
     return _ok(optical_to_dict(opt))
 
 
 def handle_rebuild_fmt(
     args: dict[str, object],
     extra_preamble_path: Path | None,
-    state: dict[str, object],
+    state: WorkerState,
 ) -> dict[str, object]:
     """Rebuild precompiled fast LaTeX and/or rich pdflatex `.fmt` files."""
     try:
-        font_raw = _opt_str(args, "font")
-        font_arg = font_raw if font_raw is not None else str(state.get("default_font") or "auto")
-        optical_flag = _opt_bool(args, "optical", bool(state.get("default_optical", True)))
-        is_light = _opt_bool(args, "is_light", False)
         rich_only = _opt_bool(args, "rich_only", False)
-        use_user_preamble = _opt_bool(args, "use_user_preamble", bool(state.get("use_user_preamble", True)))
+        use_user_preamble = _opt_bool(args, "use_user_preamble", state.use_user_preamble)
         req_preamble = _opt_str(args, "preamble")
+        opt, _, oerr = (None, None, None) if rich_only else _resolve_req_optical(
+            args, state, is_light=False, allow_weight=False
+        )
     except ValueError as exc:
         return _err(str(exc))
 
-    from ltx_render.formats import ensure_rich_format
-    from ltx_render.optical import resolve_optical_profile
+    pre_err = _validate_req_preamble(req_preamble)
+    if pre_err is not None:
+        return _err(pre_err)
 
+    from ltx_render.formats import ensure_rich_format, rebuild_existing_addon_fmts
+    from ltx_render.slots import clear_fmt_memo
+
+    clear_fmt_memo()
     if rich_only:
         rfmt = ensure_rich_format(rebuild=True)
         if rfmt is None:
             return _err("failed to build precompiled rich LaTeX format")
+        rebuild_existing_addon_fmts()
         return _ok({"fast_fmt": None, "rich_fmt": str(rfmt)})
 
-    opt, oerr = resolve_optical_profile(font_arg, None, optical=optical_flag, is_light=is_light)
     if oerr or opt is None:
         return _err(oerr or "invalid optical font configuration")
 
     base_pre = load_preamble(extra_preamble_path, include_user=use_user_preamble)
     full_pre = _combine_preamble(base_pre, req_preamble)
-    with _state_lock(state):
-        state["rebuild_latex"] = True
-    renderer = get_renderer(state, load_theme()["FG"], full_pre, no_cache=False, optical=opt)
+    renderer = get_renderer(state, full_pre, no_cache=False, optical=opt, force_rebuild=True)
     fmt = renderer.get_fmt()
     if fmt is None:
         return _err("failed to build precompiled LaTeX format")
     rfmt = ensure_rich_format(rebuild=True)
+    rebuild_existing_addon_fmts()
     return _ok({"fast_fmt": str(fmt), "rich_fmt": str(rfmt) if rfmt is not None else None})
 
 
-def handle_clear_cache(state: dict[str, object]) -> dict[str, object]:
+def handle_clear_cache(state: WorkerState) -> dict[str, object]:
+    from ltx_render.fonts import clear_font_cache
+    from ltx_render.formats import clear_addon_state
+    from ltx_render.optical import clear_term_cache
+    from ltx_render.slots import clear_fmt_memo
+
     if CACHE_DIR.exists():
         shutil.rmtree(CACHE_DIR, ignore_errors=True)
-    with _state_lock(state):
-        renderers = state.get("renderers")
-        if isinstance(renderers, dict):
-            renderers.clear()
+    with state.lock:
+        state.renderers.clear()
+    clear_fmt_memo()
+    clear_addon_state()
+    clear_font_cache()
+    clear_term_cache()
     return _ok({"cache_dir": str(CACHE_DIR)})
 
 
@@ -658,12 +714,17 @@ class _LineReader:
                     self.raw_buf.clear()
                     return ln
                 return None
-            try:
-                r, _, _ = select.select([self._fd], [], [], timeout)
-            except (InterruptedError, OSError, ValueError):
-                return None
-            if not r:
-                return None
+            if timeout is not None or self._fd < 1024:
+                try:
+                    r, _, _ = select.select([self._fd], [], [], timeout)
+                except InterruptedError:
+                    continue
+                except (OSError, ValueError):
+                    if timeout is not None:
+                        return None
+                else:
+                    if not r:
+                        return None
             try:
                 chunk = os.read(self._fd, 65536)
             except InterruptedError:
@@ -700,11 +761,9 @@ def _try_parse_latex_line(raw: bytes) -> tuple[tuple[object, dict[str, object]] 
 def _collect_latex_batch(
     reader: _LineReader, first_id: object, first_args: dict[str, object]
 ) -> list[tuple[object, dict[str, object]]]:
-    """Micro-batch back-to-back latex requests into one latex+dvipng run."""
+    """Micro-batch contiguous back-to-back latex requests without crossing non-latex barriers."""
     batch: list[tuple[object, dict[str, object]]] = [(first_id, first_args)]
-    for _ in range(len(reader.deferred)):
-        if len(batch) >= 64:
-            break
+    while reader.deferred and len(batch) < 64:
         nxt = reader.deferred.popleft()
         if not nxt.strip():
             continue
@@ -712,7 +771,8 @@ def _collect_latex_batch(
         if parsed is not None:
             batch.append(parsed)
         else:
-            reader.deferred.append(nxt)
+            reader.deferred.appendleft(nxt)
+            return batch
 
     deadline = time.monotonic() + 0.004
     while len(batch) < 64:
@@ -722,13 +782,12 @@ def _collect_latex_batch(
             break
         if not nxt.strip():
             continue
-        parsed, bad_json = _try_parse_latex_line(nxt)
+        parsed, _ = _try_parse_latex_line(nxt)
         if parsed is not None:
             batch.append(parsed)
         else:
             reader.deferred.append(nxt)
-            if bad_json or (wait_s == 0.0 and b"\n" not in reader.raw_buf):
-                break
+            break
     return batch
 
 
@@ -746,23 +805,46 @@ def run_worker(
     reader = _LineReader(sys.stdin.buffer)
     out_stream = sys.stdout.buffer
     orig_stdout = sys.stdout
-    state: dict[str, object] = {
-        "rebuild_latex": rebuild_fmt,
-        "default_font": default_font,
-        "default_weight": default_weight,
-        "default_optical": default_optical,
-        "use_user_preamble": use_user_preamble,
-        "_lock": threading.Lock(),
-    }
+    state = WorkerState(
+        rebuild_latex=rebuild_fmt,
+        default_font=default_font,
+        default_weight=default_weight,
+        default_optical=default_optical,
+        use_user_preamble=use_user_preamble,
+    )
     send_lock = threading.Lock()
     closed = threading.Event()
     pool: ThreadPoolExecutor | None = None
+    active_lock = threading.Lock()
+    active_futs: set[Future[None]] = set()
 
     def get_pool() -> ThreadPoolExecutor:
         nonlocal pool
         if pool is None:
             pool = new_pool(compile_workers(8), prefix="ltx-render-worker")
         return pool
+
+    def submit_tracked(fn: Callable[..., None], *fargs: object) -> None:
+        fut = get_pool().submit(fn, *fargs)
+        with active_lock:
+            active_futs.add(fut)
+        fut.add_done_callback(lambda f: _discard_fut(f))
+
+    def _discard_fut(fut: Future[None]) -> None:
+        with active_lock:
+            active_futs.discard(fut)
+
+    def drain_inflight() -> None:
+        while True:
+            with active_lock:
+                snap = list(active_futs)
+            if not snap:
+                return
+            for f in snap:
+                try:
+                    f.result()
+                except Exception:
+                    pass
 
     def send(payload: object) -> None:
         if closed.is_set():
@@ -774,7 +856,7 @@ def run_worker(
             try:
                 out_stream.write(line)
                 out_stream.flush()
-            except BrokenPipeError:
+            except OSError:
                 closed.set()
 
     def emit_reply(req_id: object, reply: dict[str, object]) -> None:
@@ -826,16 +908,18 @@ def run_worker(
                 send({"id": req_id, "ok": True})
             elif op == "latex" and args is not None:
                 batch = _collect_latex_batch(reader, req_id, args)
-                get_pool().submit(run_latex_batch, batch)
+                submit_tracked(run_latex_batch, batch)
             elif op == "batch" and args is not None:
-                get_pool().submit(run_op, req_id, lambda a=args: handle_batch(a, extra_preamble_path, no_cache, state))
+                submit_tracked(run_op, req_id, lambda a=args: handle_batch(a, extra_preamble_path, no_cache, state))
             elif op == "slots" and args is not None:
-                get_pool().submit(run_op, req_id, lambda a=args: handle_slots(a))
+                submit_tracked(run_op, req_id, lambda a=args: handle_slots(a))
             elif op == "font_info" and args is not None:
                 run_op(req_id, lambda a=args: handle_font_info(a, state))
             elif op == "rebuild_fmt" and args is not None:
-                get_pool().submit(run_op, req_id, lambda a=args: handle_rebuild_fmt(a, extra_preamble_path, state))
+                drain_inflight()
+                run_op(req_id, lambda a=args: handle_rebuild_fmt(a, extra_preamble_path, state))
             elif op == "clear_cache":
+                drain_inflight()
                 run_op(req_id, lambda: handle_clear_cache(state))
     except (KeyboardInterrupt, BrokenPipeError):
         closed.set()
@@ -870,14 +954,13 @@ def run_batch_stdin(
     if not isinstance(payload, dict):
         sys.stdout.write(json.dumps(_err("batch input must be a JSON object")) + "\n")
         return 1
-    state: dict[str, object] = {
-        "rebuild_latex": rebuild_fmt,
-        "default_font": default_font,
-        "default_weight": default_weight,
-        "default_optical": default_optical,
-        "use_user_preamble": use_user_preamble,
-        "_lock": threading.Lock(),
-    }
+    state = WorkerState(
+        rebuild_latex=rebuild_fmt,
+        default_font=default_font,
+        default_weight=default_weight,
+        default_optical=default_optical,
+        use_user_preamble=use_user_preamble,
+    )
     res = handle_batch(payload, extra_preamble_path, no_cache, state)
     sys.stdout.write(json.dumps(res, ensure_ascii=False, separators=(",", ":")) + "\n")
     sys.stdout.flush()

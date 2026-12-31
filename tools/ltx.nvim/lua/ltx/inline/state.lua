@@ -5,8 +5,9 @@ local M = {}
 ---@field content_key string
 ---@field span LtxSpan
 ---@field max_cols integer
+---@field tick integer
 ---@field placement? LtxPlacement
----@field pending boolean
+---@field failed? boolean
 
 ---@class LtxInlineState
 ---@field buf integer
@@ -16,10 +17,12 @@ local M = {}
 ---@field max_width? integer Optional max image width override
 ---@field max_height? integer Optional max image height override
 ---@field debounce_ms? integer Optional debounce override
----@field group integer
+---@field group? integer
 ---@field timer? uv.uv_timer_t
 ---@field items table<string, LtxInlineItem>
+---@field diagnostics? table<string, vim.Diagnostic>
 ---@field saved_conceal table<integer, integer>
+---@field saved_concealcursor table<integer, string>
 ---@field full_scan boolean
 ---@field last_win_text_w integer
 ---@field last_tick integer
@@ -41,7 +44,7 @@ M.EAGER_MAX_LINES = 5000
 M.states = {} ---@type table<integer, LtxInlineState>
 
 ---@param buf integer
----@param group integer
+---@param group? integer
 ---@param opts? { source_buf?: integer, always_conceal?: boolean, card?: boolean, max_width?: integer, max_height?: integer, debounce_ms?: integer }
 ---@return LtxInlineState
 function M.new_state(buf, group, opts)
@@ -58,6 +61,7 @@ function M.new_state(buf, group, opts)
     timer = nil,
     items = {},
     saved_conceal = {},
+    saved_concealcursor = {},
     full_scan = false,
     last_win_text_w = -1,
     last_tick = -1,
@@ -68,9 +72,12 @@ end
 ---@param src string
 ---@param sz LtxTermSize
 ---@param cfg LtxConfig
+---@param card_override? boolean
 ---@return string
-function M.content_key(span, src, sz, cfg)
-  return ("%s:%s:%.1fx%.1f:%s:%s:%s:%.2f:%s"):format(
+function M.content_key(span, src, sz, cfg, card_override)
+  local use_card = card_override ~= nil and card_override or cfg.inline.card
+  local dpi_cfg = span.kind == "tikz" and cfg.tikz_dpi or (span.kind == "typst" and cfg.typst_dpi or cfg.dpi)
+  return ("%s:%s:%.1fx%.1f:%s:%s:%s:%.2f:%s:%s:%s:%s:%s:%s:%s"):format(
     span.kind,
     span.snippet and "s" or (span.display and "d" or "i"),
     sz.cell_width,
@@ -79,6 +86,12 @@ function M.content_key(span, src, sz, cfg)
     tostring(cfg.weight or "auto"),
     cfg.optical == false and "0" or "1",
     cfg.scale or 1.0,
+    use_card and "1" or "0",
+    cfg.light and "1" or "0",
+    tostring(cfg.fg or ""),
+    tostring(cfg.bg or ""),
+    (span.kind == "tikz" and cfg.raw_colors) and "1" or "0",
+    tostring(dpi_cfg or ""),
     src
   )
 end

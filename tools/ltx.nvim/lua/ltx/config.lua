@@ -136,7 +136,8 @@ end
 ---@return integer
 function M.resolve_dim(val, total, min_val)
   local n = val <= 1 and math.floor(total * val + 0.5) or math.floor(val + 0.5)
-  return math.max(min_val or 1, math.min(total, n))
+  local lo = math.min(total, min_val or 1)
+  return math.max(lo, math.min(total, n))
 end
 
 return M

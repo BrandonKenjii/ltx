@@ -11,13 +11,16 @@ local seq = 0
 ---@return string
 function M.canonical_key(val)
   local t = type(val)
+  if t == "string" then
+    return "s:" .. string.format("%q", val)
+  end
   if t ~= "table" then
     return t .. ":" .. tostring(val)
   end
   local keys = {} ---@type string[]
   local map = {} ---@type table<string, any>
   for k, v in pairs(val) do
-    local ks = type(k) .. ":" .. tostring(k)
+    local ks = type(k) == "string" and ("s:" .. string.format("%q", k)) or (type(k) .. ":" .. tostring(k))
     keys[#keys + 1] = ks
     map[ks] = v
   end

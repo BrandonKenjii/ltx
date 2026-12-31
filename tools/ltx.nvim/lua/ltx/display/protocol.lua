@@ -30,12 +30,9 @@ local diacritic_chars = setmetatable({}, {
 
 ---@class LtxCachedImage
 ---@field key string
----@field path string
 ---@field id integer
 ---@field px_w integer
 ---@field px_h integer
----@field cols? integer
----@field rows? integer
 ---@field vplaced? boolean
 ---@field last_used integer
 ---@field placements table<integer, boolean>
@@ -44,6 +41,7 @@ local nvim_id = nil ---@type integer?
 local img_slot = IMG_SLOT_MIN - 1
 local use_seq = 0
 local images = {} ---@type table<string, LtxCachedImage>
+local used_ids = {} ---@type table<integer, boolean>
 
 ---@param data string
 function M.write_raw(data)
@@ -117,9 +115,16 @@ local function alloc_img_id()
     local pid = vim.fn.getpid()
     nvim_id = bit.band(bit.bxor(pid, bit.rshift(pid, 5), bit.rshift(pid, 10)), 0x3FF)
   end
-  img_slot = img_slot + 1
-  if img_slot > IMG_SLOT_MAX then
-    img_slot = IMG_SLOT_MIN
+  local range = IMG_SLOT_MAX - IMG_SLOT_MIN + 1
+  for _ = 1, range do
+    img_slot = img_slot + 1
+    if img_slot > IMG_SLOT_MAX then
+      img_slot = IMG_SLOT_MIN
+    end
+    local cand = bit.bor(bit.lshift(nvim_id, 14), img_slot)
+    if not used_ids[cand] then
+      return cand
+    end
   end
   return bit.bor(bit.lshift(nvim_id, 14), img_slot)
 end
@@ -142,6 +147,7 @@ local function evict_if_needed()
   for _, img in ipairs(list) do
     M.kitty_cmd({ a = "d", d = "I", i = img.id, q = 2 })
     images[img.key] = nil
+    used_ids[img.id] = nil
     count = count - 1
     if count < target then
       break
@@ -228,17 +234,15 @@ function M.transmit(path, st, px_w, px_h, vcols, vrows)
   use_seq = use_seq + 1
   local entry = {
     key = key,
-    path = path,
     id = id,
     px_w = px_w,
     px_h = px_h,
-    cols = vcols,
-    rows = vrows,
     vplaced = vplaced,
     last_used = use_seq,
     placements = {},
   }
   images[key] = entry
+  used_ids[id] = true
   return entry, nil
 end
 
@@ -250,13 +254,13 @@ function M.release_placement(img_key, img_id, pid, placeholders)
   local cached = images[img_key]
   if cached then
     cached.placements[pid] = nil
-    if not next(cached.placements) then
-      if cached.vplaced then
+    if cached.vplaced then
+      if not next(cached.placements) then
         M.kitty_cmd({ a = "d", d = "i", i = img_id, p = 1, q = 2 })
         cached.vplaced = false
-      else
-        M.kitty_cmd({ a = "d", d = "i", i = img_id, p = pid, q = 2 })
       end
+    else
+      M.kitty_cmd({ a = "d", d = "i", i = img_id, p = pid, q = 2 })
     end
   else
     M.kitty_cmd({ a = "d", d = "i", i = img_id, p = placeholders and 1 or pid, q = 2 })
@@ -267,6 +271,7 @@ function M.clear_all_images()
   for key, img in pairs(images) do
     M.kitty_cmd({ a = "d", d = "I", i = img.id, q = 2 })
     images[key] = nil
+    used_ids[img.id] = nil
   end
 end
 

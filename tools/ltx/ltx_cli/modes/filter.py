@@ -16,8 +16,8 @@ from ltx_cli.composite import (
     InlineRow,
     VisualRow,
     append_text_to_rows,
-    copy_scene_to_clipboard,
     drop_trailing_blank_indent,
+    export_scene,
 )
 from ltx_cli.images import ImageSpan, load_image_glyph, scan_images
 from ltx_cli.layout import layout_display_glyph, layout_inline_glyph, measure_glyph_cells
@@ -30,8 +30,16 @@ from ltx_cli.scanner import (
     scan_fenced_diagrams,
     scan_math,
 )
-from ltx_cli.terminal import TermMetrics, active_fg_sgr, advance_col, extract_sgr, kitty_image_seq, strip_ansi_with_map
-from ltx_cli.theme import load_theme
+from ltx_cli.terminal import (
+    TermMetrics,
+    active_fg_sgr,
+    advance_col,
+    extract_sgr,
+    get_term_metrics,
+    kitty_image_seq,
+    strip_ansi_with_map,
+)
+from ltx_cli.theme import ansi_fg, load_theme
 
 
 def _emit_display_block(
@@ -78,6 +86,7 @@ def render_text_chunk(
     include_fenced_math: bool = False,
     use_placeholders: bool | None = None,
     typst_comments: bool = False,
+    theme: dict[str, str] | None = None,
 ) -> tuple[str, int, list[str]]:
     """Render all LaTeX/Typst spans and local PNG references inside `raw` into Kitty graphics sequences."""
     if not tm.is_kitty and collector is None:
@@ -118,24 +127,52 @@ def render_text_chunk(
     typst_glyphs: dict[str, list[object]] = {}
     typst_errors: dict[str, str] = {}
 
-    if renderer.typst_mode:
-        from ltx_cli.typst import TypstSpec, extract_typst_preamble, find_project_preamble, render_typst_batch, typst_spec_key
-        import hashlib as _hl
+    typ_pre = ""
+    typ_pre_hash = "default"
+    if renderer.typst_mode or fenced_typst:
+        from ltx_cli.typst import (
+            TypstSpec,
+            render_typst_batch,
+            resolve_typst_preamble,
+            typst_spec_key,
+            typst_theme_sig,
+        )
 
-        _typ_pre_str = "\n".join(p for p in (find_project_preamble(base_dir, "preamble.typ"), extract_typst_preamble(plain)) if p)
-        _typ_pre_hash = _hl.sha256(_typ_pre_str.encode("utf-8")).hexdigest()[:16] if _typ_pre_str else "default"
-        for s_idx, sp in enumerate(spans):
-            ts = TypstSpec(
-                expr=sp.expr,
-                display=sp.display,
-                dpi=display_dpi if sp.display else inline_dpi,
-                fg=renderer.fg,
-                is_snippet=False,
-                preamble_hash=_typ_pre_hash,
-            )
-            typst_specs.append(ts)
-            typst_math_idx[s_idx] = ts
-    else:
+        typ_pre, typ_pre_hash = resolve_typst_preamble(
+            base_dir,
+            plain,
+            extra_preamble=renderer.typst_preamble,
+            extract_local=renderer.typst_mode,
+        )
+        if renderer.typst_mode:
+            for s_idx, sp in enumerate(spans):
+                ts = TypstSpec(
+                    expr=sp.expr,
+                    display=sp.display,
+                    dpi=display_dpi if sp.display else inline_dpi,
+                    fg=renderer.fg,
+                    is_snippet=False,
+                    preamble_hash=typ_pre_hash,
+                )
+                typst_specs.append(ts)
+                typst_math_idx[s_idx] = ts
+        if fenced_typst:
+            tsig = typst_theme_sig(theme)
+            rsig = str(base_dir.resolve()) if base_dir is not None else ""
+            for t_idx, diag in enumerate(fenced_typst):
+                ts = TypstSpec(
+                    expr=diag.code,
+                    display=True,
+                    dpi=display_dpi,
+                    fg=renderer.fg,
+                    is_snippet=True,
+                    preamble_hash=typ_pre_hash,
+                    theme_sig=tsig,
+                    root_sig=rsig,
+                )
+                typst_specs.append(ts)
+                typst_fenced_idx[t_idx] = ts
+    if not renderer.typst_mode:
         for s_idx, sp in enumerate(spans):
             if is_diagram_expr(sp.expr, sp.is_env):
                 math_tikz_idx[s_idx] = len(tikz_items)
@@ -156,40 +193,22 @@ def render_text_chunk(
     for diag in fenced_diagrams:
         tikz_items.append((diag.code, display_dpi))
 
-    if fenced_typst:
-        from ltx_cli.typst import TypstSpec, render_typst_batch, typst_spec_key
-
-        for t_idx, diag in enumerate(fenced_typst):
-            ts = TypstSpec(
-                expr=diag.code,
-                display=True,
-                dpi=display_dpi,
-                fg=renderer.fg,
-                is_snippet=True,
-            )
-            typst_specs.append(ts)
-            typst_fenced_idx[t_idx] = ts
-
     glyphs, errors = renderer.render_batch(regular_specs) if regular_specs else ({}, {})
     tikz_glyphs, tikz_errors = (
         renderer.render_tikz_batch(tikz_items, bg=bg_hex, card=False) if tikz_items else ({}, {})
     )
     if typst_specs:
-        from ltx_cli.typst import extract_typst_preamble, find_project_preamble
-
-        typ_pre_parts = [find_project_preamble(base_dir, "preamble.typ")]
-        if renderer.typst_mode:
-            typ_pre_parts.append(extract_typst_preamble(plain))
-        typ_pre = "\n".join(p for p in typ_pre_parts if p)
         typst_glyphs, typst_errors = render_typst_batch(  # type: ignore[assignment]
             typst_specs,  # type: ignore[arg-type]
             preamble=typ_pre,
             no_cache=renderer.no_cache,
+            theme=theme,
             base_dir=base_dir,
         )
 
     # Merge math, TikZ diagram, Typst snippet, and image events in plain-text order
     events: list[tuple[int, int, int, str, object, object]] = []
+    err_list: list[str] = []
     ev_order = 0
     for s_idx, sp in enumerate(spans):
         if renderer.typst_mode:
@@ -197,7 +216,6 @@ def render_text_chunk(
             tk = typst_spec_key(ts)  # type: ignore[arg-type]
             tg_list = typst_glyphs.get(tk)
             gl = tg_list[0] if tg_list else None
-            # Reuse "math" path using a sentinel RenderSpec and glyph dict below.
             events.append((sp.start, sp.end, ev_order, "typst_math", sp, (gl, typst_errors.get(tk))))
         elif s_idx in math_tikz_idx:
             ti = math_tikz_idx[s_idx]
@@ -209,6 +227,8 @@ def render_text_chunk(
         ti = fenced_tikz_base + d_idx
         d_glyphs = tikz_glyphs.get(ti)
         if not d_glyphs:
+            if strict and ti in tikz_errors:
+                err_list.append(f"{diag.code!r}: {tikz_errors[ti]}")
             continue
         if diag.replace:
             events.append((diag.start, diag.end, ev_order, "tikz_replace", diag, d_glyphs))
@@ -219,6 +239,8 @@ def render_text_chunk(
         tk = typst_spec_key(typst_fenced_idx[t_idx])  # type: ignore[arg-type]
         t_glyphs = typst_glyphs.get(tk)
         if not t_glyphs:
+            if strict and tk in typst_errors:
+                err_list.append(f"{diag.code!r}: {typst_errors[tk]}")
             continue
         events.append((diag.start, diag.end, ev_order, "typst_replace", diag, t_glyphs))
         ev_order += 1
@@ -236,7 +258,6 @@ def render_text_chunk(
     events.sort(key=lambda e: (e[0], e[1], e[2]))
 
     out: list[str] = []
-    err_list: list[str] = []
     sent_ids: set[int] = set()
     cursor = 0
 
@@ -400,6 +421,8 @@ def render_text_chunk(
                         ))
                         collector.append(InlineRow())
                     if raw_end < len(raw) and raw[raw_end] == "\n":
+                        out.append("\n")
+                        col = 0
                         raw_end += 1
             cursor = raw_end
             continue
@@ -449,6 +472,8 @@ def render_text_chunk(
                     ))
                     collector.append(InlineRow())
                     if raw_end < len(raw) and raw[raw_end] == "\n":
+                        out.append("\n")
+                        col = 0
                         raw_end += 1
             cursor = raw_end
             continue
@@ -486,7 +511,7 @@ def render_text_chunk(
             stats["rendered"] = stats.get("rendered", 0) + 1
 
         inner_sgr = extract_sgr(raw_span)
-        eff_weight = 1.0 if is_diagram_expr(sp.expr, sp.is_env) else renderer.weight
+        eff_weight = renderer.weight
 
         if sp.display:
             if tm.is_kitty:
@@ -524,11 +549,14 @@ def render_text_chunk(
                     ))
                     collector.append(InlineRow())
                     if raw_end < len(raw) and raw[raw_end] == "\n":
+                        out.append("\n")
+                        col = 0
                         raw_end += 1
         else:
             if tm.is_kitty:
                 png, ic, ir, promoted = layout_inline_glyph(
                     glyph, tm, bg_hex=bg_hex, baseline_ratio=renderer.baseline_ratio, weight=eff_weight,
+                    indent=indent, center=center,
                 )
                 if promoted:
                     col = _emit_display_block(out, png, ic, ir, inner_sgr, tm, indent, center, col, sent_ids=sent_ids, use_placeholders=use_placeholders)
@@ -609,6 +637,9 @@ def stream_stdin(
     strict: bool,
     *,
     scene: DocumentScene | None = None,
+    prog: str = "ltx",
+    suppress_stdout: bool = False,
+    theme: dict[str, str] | None = None,
 ) -> int:
     fd = sys.stdin.fileno()
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -621,13 +652,14 @@ def stream_stdin(
         collector = scene.items if scene is not None else None
         rendered, col, errs = render_text_chunk(
             chunk_text, renderer, tm, inline_dpi, display_dpi, bg_hex, indent, center, strict, col,
-            collector=collector,
+            collector=collector, theme=theme,
         )
-        sys.stdout.write(rendered)
-        sys.stdout.flush()
+        if not suppress_stdout:
+            sys.stdout.write(rendered)
+            sys.stdout.flush()
         for e in errs:
             had_err = True
-            sys.stderr.write(f"ltx: {e}\n")
+            sys.stderr.write(f"{prog}: {e}\n")
 
     while True:
         chunk = os.read(fd, 65536)
@@ -645,7 +677,7 @@ def stream_stdin(
             continue
         last_nl = buf.rfind("\n") + 1
         candidate = buf[:last_nl]
-        if has_unclosed_block(candidate) and len(candidate) < 65536:
+        if has_unclosed_block(candidate, typst_mode=renderer.typst_mode) and len(candidate) < 65536:
             continue
         buf = buf[last_nl:]
         _flush(candidate)
@@ -675,13 +707,21 @@ def run_filter(
     watch: bool = False,
     pager: bool = False,
     out_path: Path | None = None,
+    scale: float = 1.0,
+    explicit_dpi: int | None = None,
 ) -> int:
     import time
 
     pal = theme if theme is not None else load_theme()
+    need_scene = bool(copy or out_path)
     scene = DocumentScene()
     scene_renderer = renderer
     had_err = False
+
+    def _dpis_for(r_use: RemoteRenderer, cur_tm: TermMetrics) -> tuple[int, int]:
+        if explicit_dpi is not None:
+            return explicit_dpi, explicit_dpi
+        return r_use.optical.inline_dpi(cur_tm.ch, scale), r_use.optical.display_dpi(cur_tm.ch, scale)
 
     def _prepare_text(raw_text: str, r_use: RemoteRenderer) -> str:
         if r_use.typst_mode:
@@ -695,6 +735,7 @@ def run_filter(
     def _emit_chunk(
         raw_text: str,
         r_use: RemoteRenderer,
+        cur_tm: TermMetrics,
         label: str = "",
         base_dir: Path | None = None,
         *,
@@ -702,40 +743,51 @@ def run_filter(
         clear: bool = False,
     ) -> None:
         nonlocal had_err
-        collector = scene.items if copy else None
+        collector = scene.items if need_scene else None
         prepared = _prepare_text(raw_text, r_use)
+        in_d, disp_d = _dpis_for(r_use, cur_tm) if clear else (inline_dpi, display_dpi)
         rendered, _, errs = render_text_chunk(
-            prepared, r_use, tm, inline_dpi, display_dpi, bg_hex, indent, center, strict,
-            collector=collector, base_dir=base_dir, typst_comments=typst_comments,
+            prepared, r_use, cur_tm, in_d, disp_d, bg_hex, indent, center, strict,
+            collector=collector, base_dir=base_dir, typst_comments=typst_comments, theme=pal,
         )
-        if clear:
-            sys.stdout.write("\x1b[2J\x1b[3J\x1b[H")
-        sys.stdout.write(rendered)
-        sys.stdout.flush()
+        if out_path is None:
+            if clear:
+                if cur_tm.is_kitty:
+                    sys.stdout.write("\x1b_Ga=d,d=a,q=2\x1b\\")
+                sys.stdout.write("\x1b[2J\x1b[3J\x1b[H")
+            sys.stdout.write(rendered)
+            sys.stdout.flush()
         for e in errs:
             had_err = True
             prefix = f"{prog}: {label}: " if label else f"{prog}: "
             sys.stderr.write(f"{prefix}{e}\n")
 
     # Single-file PDF export for `.typ` notes (`ltx -f -o notes.pdf notes.typ`)
-    if out_path is not None and out_path.suffix.lower() == ".pdf" and inputs and len(inputs) == 1 and inputs[0] != "-":
-        pth = Path(inputs[0])
-        if pth.is_file() and pth.suffix.lower() == ".typ":
-            from ltx_cli.typst import compile_typst_pdf
+    if out_path is not None and out_path.suffix.lower() == ".pdf":
+        if inputs and len(inputs) == 1 and inputs[0] != "-":
+            pth = Path(inputs[0])
+            if pth.is_file() and pth.suffix.lower() == ".typ":
+                from ltx_cli.typst import compile_typst_pdf
 
-            ok, err = compile_typst_pdf(pth, out_path, root=pth.resolve().parent)
-            if not ok:
-                sys.stderr.write(f"{prog}: {err}\n")
-                return 1
-            sys.stderr.write(f"Saved {out_path}\n")
-            return 0
+                ok, err = compile_typst_pdf(pth, out_path, root=pth.resolve().parent)
+                if not ok:
+                    sys.stderr.write(f"{prog}: {err}\n")
+                    return 1
+                sys.stderr.write(f"Saved {out_path}\n")
+                return 0
+        sys.stderr.write(f"{prog}: PDF export (-o {out_path}) is only supported for a single .typ file\n")
+        return 1
 
     if pager and inputs and len(inputs) == 1 and inputs[0] != "-" and sys.stdout.isatty():
         pth = Path(inputs[0])
         if not pth.is_file():
             sys.stderr.write(f"{prog}: {inputs[0]}: No such file\n")
             return 1
-        raw = pth.read_text(encoding="utf-8", errors="replace")
+        try:
+            raw = pth.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            sys.stderr.write(f"{prog}: {inputs[0]}: {exc}\n")
+            return 1
         is_typ = pth.suffix.lower() == ".typ"
         r_use = renderer.with_typst(True) if is_typ else renderer
         if not is_typ and (tex_mode or pth.suffix.lower() == ".tex"):
@@ -745,22 +797,25 @@ def run_filter(
         from ltx_cli.modes.pager import run_pager
 
         prepared = _prepare_text(raw, r_use)
-        return run_pager(
-            lambda cur_tm: render_text_chunk(
-                prepared, r_use, cur_tm, inline_dpi, display_dpi, bg_hex, indent, center, strict,
+
+        def _render_page(cur_tm: TermMetrics) -> str:
+            in_d, disp_d = _dpis_for(r_use, cur_tm)
+            return render_text_chunk(
+                prepared, r_use, cur_tm, in_d, disp_d, bg_hex, indent, center, strict,
                 base_dir=pth.resolve().parent, use_placeholders=True,
-                typst_comments=is_typ or r_use.typst_mode,
-            )[0],
-            tm, pal, title=pth.name,
-        )
+                typst_comments=is_typ or r_use.typst_mode, theme=pal,
+            )[0]
+
+        return run_pager(_render_page, tm, pal, title=pth.name)
 
     if watch and inputs and len(inputs) == 1 and inputs[0] != "-":
         pth = Path(inputs[0])
         if not pth.is_file():
             sys.stderr.write(f"{prog}: {inputs[0]}: No such file\n")
             return 1
+        force_kitty = tm.is_kitty
         last_mt = -1
-        dim = "\x1b[38;2;125;139;130m"
+        dim = ansi_fg(pal.get("FG_DARK", "#7d8b82"))
         try:
             while True:
                 try:
@@ -770,14 +825,28 @@ def run_filter(
                     continue
                 if mt != last_mt:
                     last_mt = mt
-                    raw = pth.read_text(encoding="utf-8", errors="replace")
+                    try:
+                        raw = pth.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        time.sleep(0.3)
+                        continue
                     is_typ = pth.suffix.lower() == ".typ"
                     r_use = renderer.with_typst(True) if is_typ else renderer
                     if not is_typ and (tex_mode or pth.suffix.lower() == ".tex"):
                         macros, raw = extract_tex_preamble(raw)
                         if macros:
                             r_use = renderer.with_preamble(macros)
-                    _emit_chunk(raw, r_use, label=inputs[0], base_dir=pth.resolve().parent, typst_comments=is_typ or r_use.typst_mode, clear=True)
+                    scene.items.clear()
+                    cur_tm = get_term_metrics(force_kitty=force_kitty)
+                    _emit_chunk(
+                        raw, r_use, cur_tm, label=inputs[0], base_dir=pth.resolve().parent,
+                        typst_comments=is_typ or r_use.typst_mode, clear=True,
+                    )
+                    if need_scene:
+                        export_scene(
+                            prog, scene, cur_tm, pal, fg=fg, bg_hex=bg_hex, card=card,
+                            renderer=r_use, out_path=out_path, copy=copy,
+                        )
                     sys.stderr.write(f"{dim}Watching {pth.name}… (Ctrl+C to stop)\x1b[0m\n")
                 time.sleep(0.3)
         except KeyboardInterrupt:
@@ -789,11 +858,14 @@ def run_filter(
             macros, body = extract_tex_preamble(raw)
             r_use = renderer.with_preamble(macros) if macros else renderer
             scene_renderer = r_use
-            _emit_chunk(body, r_use)
+            _emit_chunk(body, r_use, tm)
         else:
             if stream_stdin(
                 renderer, tm, inline_dpi, display_dpi, bg_hex, indent, center, strict,
-                scene=scene if copy else None,
+                scene=scene if need_scene else None,
+                prog=prog,
+                suppress_stdout=(out_path is not None),
+                theme=pal,
             ) != 0:
                 had_err = True
     else:
@@ -801,7 +873,10 @@ def run_filter(
             if fp == "-":
                 if stream_stdin(
                     renderer, tm, inline_dpi, display_dpi, bg_hex, indent, center, strict,
-                    scene=scene if copy else None,
+                    scene=scene if need_scene else None,
+                    prog=prog,
+                    suppress_stdout=(out_path is not None),
+                    theme=pal,
                 ) != 0:
                     had_err = True
                 continue
@@ -810,30 +885,30 @@ def run_filter(
                 sys.stderr.write(f"{prog}: {fp}: No such file\n")
                 had_err = True
                 continue
-            raw = pth.read_text(encoding="utf-8", errors="replace")
+            try:
+                raw = pth.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                sys.stderr.write(f"{prog}: {fp}: {exc}\n")
+                had_err = True
+                continue
             r_use = renderer
             is_typ = pth.suffix.lower() == ".typ"
             if is_typ:
                 r_use = renderer.with_typst(True)
+                if len(inputs) == 1:
+                    scene_renderer = r_use
             elif tex_mode or pth.suffix.lower() == ".tex":
                 macros, raw = extract_tex_preamble(raw)
                 if macros:
                     r_use = renderer.with_preamble(macros)
                     if len(inputs) == 1:
                         scene_renderer = r_use
-            _emit_chunk(raw, r_use, label=fp, base_dir=pth.resolve().parent, typst_comments=is_typ or r_use.typst_mode)
+            _emit_chunk(raw, r_use, tm, label=fp, base_dir=pth.resolve().parent, typst_comments=is_typ or r_use.typst_mode)
 
-    if copy:
-        font_path, cell_pct = _term_font_args(scene_renderer)
-        ok, msg = copy_scene_to_clipboard(
-            scene, tm, pal, fg=fg, bg_hex=bg_hex, card=card,
-            baseline_ratio=scene_renderer.baseline_ratio,
-            term_font_path=font_path, cell_height_pct=cell_pct,
-            renderer=scene_renderer,
-        )
-        if ok:
-            sys.stderr.write(f"{msg}\n")
-        else:
-            sys.stderr.write(f"{prog}: {msg}\n")
+    if need_scene:
+        if export_scene(
+            prog, scene, tm, pal, fg=fg, bg_hex=bg_hex, card=card,
+            renderer=scene_renderer, out_path=out_path, copy=copy,
+        ):
             had_err = True
     return 1 if had_err else 0

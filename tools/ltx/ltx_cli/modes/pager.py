@@ -2,16 +2,36 @@
 
 from __future__ import annotations
 
+import codecs
 import os
+import re
 import select
-import signal
 import sys
-import termios
-import tty
 from collections.abc import Callable
 
-from ltx_cli.terminal import TermMetrics, get_term_metrics, strip_ansi_with_map
+from ltx_cli.terminal import (
+    TermMetrics,
+    cbreak_tty_with_winch,
+    clip_ansi_line,
+    get_term_metrics,
+    strip_ansi_with_map,
+)
 from ltx_cli.theme import ansi_fg
+
+_KITTY_APC_RE = re.compile(r"\x1b_G[^\x1b]*\x1b\\")
+_KITTY_CLEAR_ALL = "\x1b_Ga=d,d=a,q=2\x1b\\"
+
+
+def _extract_kitty_apc(rendered: str) -> tuple[str, str]:
+    """Separate Kitty graphics APC uploads from visible lines so images stay loaded across scroll/jump."""
+    apcs: list[str] = []
+
+    def _collect(m: re.Match[str]) -> str:
+        apcs.append(m.group(0))
+        return ""
+
+    stripped = _KITTY_APC_RE.sub(_collect, rendered)
+    return "".join(apcs), stripped
 
 
 def run_pager(
@@ -23,7 +43,8 @@ def run_pager(
 ) -> int:
     """Display rendered lines in an alternate-screen pager that re-renders cleanly on SIGWINCH."""
     try:
-        tfd = os.open("/dev/tty", os.O_RDONLY)
+        ctx = cbreak_tty_with_winch(watch_winch=True)
+        tfd, r_pipe = ctx.__enter__()
     except OSError:
         sys.stdout.write(render_fn(tm))
         sys.stdout.flush()
@@ -32,19 +53,7 @@ def run_pager(
     dim = ansi_fg(theme.get("FG_DARK", "#7d8b82"))
     acc = ansi_fg(theme.get("ACCENT", "#8ec07c"))
     rst = "\x1b[0m"
-
-    old_attrs = termios.tcgetattr(tfd)
-    r_pipe, w_pipe = os.pipe()
-    os.set_blocking(r_pipe, False)
-    os.set_blocking(w_pipe, False)
-
-    def _on_winch(_signum: int, _frame: object) -> None:
-        try:
-            os.write(w_pipe, b"\x01")
-        except OSError:
-            pass
-
-    prev_handler = signal.signal(signal.SIGWINCH, _on_winch)
+    force_kitty = tm.is_kitty
 
     cur_tm = tm
     lines: list[str] = []
@@ -58,7 +67,13 @@ def run_pager(
         nonlocal cur_tm, lines, plains, top, matches, match_idx
         cur_tm = new_tm
         rendered = render_fn(cur_tm)
-        lines = rendered.splitlines() or [""]
+        apc_payload, body = _extract_kitty_apc(rendered)
+        if cur_tm.is_kitty:
+            sys.stdout.write(_KITTY_CLEAR_ALL)
+            if apc_payload:
+                sys.stdout.write(apc_payload)
+            sys.stdout.flush()
+        lines = body.splitlines() or [""]
         plains = [strip_ansi_with_map(ln)[0].lower() for ln in lines]
         body_h = max(1, cur_tm.rows - 1)
         top = max(0, min(top, max(0, len(lines) - body_h)))
@@ -69,12 +84,14 @@ def run_pager(
 
     def _draw(status_msg: str = "") -> None:
         body_h = max(1, cur_tm.rows - 1)
+        cols = max(1, cur_tm.cols)
         end = min(len(lines), top + body_h)
         buf: list[str] = ["\x1b[H\x1b[2J"]
         for row_i in range(body_h):
             line_i = top + row_i
             if line_i < end:
-                buf.append(f"\x1b[{row_i + 1};1H{lines[line_i]}\x1b[0m")
+                clipped = clip_ansi_line(lines[line_i], cols)
+                buf.append(f"\x1b[{row_i + 1};1H{clipped}\x1b[0m")
         pct = 100 if len(lines) <= body_h else round(100 * end / max(1, len(lines)))
         if status_msg:
             bar = f" {acc}{status_msg}{rst}"
@@ -86,29 +103,37 @@ def run_pager(
                 f" {acc}{title}{dim} · {top + 1}-{end}/{len(lines)} ({pct}%)"
                 f"{s_hint} · j/k scroll · / search · n/N next · g/G top/end · q quit{rst}"
             )
-        buf.append(f"\x1b[{cur_tm.rows};1H\x1b[2K{bar}")
+        buf.append(f"\x1b[{cur_tm.rows};1H\x1b[2K{clip_ansi_line(bar, cols)}{rst}")
         sys.stdout.write("".join(buf))
         sys.stdout.flush()
 
     def _read_search_input() -> str:
         query = ""
+        decoder = codecs.getincrementaldecoder("utf-8")("ignore")
         _draw("/")
         while True:
             ch = os.read(tfd, 1)
             if not ch or ch in (b"\r", b"\n"):
                 return query
-            if ch in (b"\x1b", b"\x03"):
+            if ch == b"\x03":
+                return ""
+            if ch == b"\x1b":
+                if select.select([tfd], [], [], 0.025)[0]:
+                    os.read(tfd, 16)
+                    continue
                 return ""
             if ch in (b"\x7f", b"\x08"):
+                decoder.reset()
                 query = query[:-1]
-            elif ch >= b" ":
-                query += ch.decode("utf-8", errors="ignore")
+            elif ch[0] >= 0x20:
+                piece = decoder.decode(ch)
+                if piece:
+                    query += piece
             _draw("/" + query)
 
     try:
         sys.stdout.write("\x1b[?1049h\x1b[?25l")
         sys.stdout.flush()
-        tty.setcbreak(tfd)
         _rebuild(cur_tm)
         _draw()
 
@@ -130,7 +155,7 @@ def run_pager(
                         continue
                     if not more:
                         break
-                new_tm = get_term_metrics(force_kitty=True)
+                new_tm = get_term_metrics(force_kitty=force_kitty)
                 _rebuild(new_tm)
                 _draw()
                 if tfd not in readable:
@@ -195,14 +220,9 @@ def run_pager(
                         break
                 _draw()
     finally:
-        signal.signal(signal.SIGWINCH, prev_handler)
-        for fd in (r_pipe, w_pipe):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        termios.tcsetattr(tfd, termios.TCSADRAIN, old_attrs)
-        os.close(tfd)
+        ctx.__exit__(None, None, None)
+        if cur_tm.is_kitty:
+            sys.stdout.write(_KITTY_CLEAR_ALL)
         sys.stdout.write("\x1b[?25h\x1b[?1049l")
         sys.stdout.flush()
     return 0

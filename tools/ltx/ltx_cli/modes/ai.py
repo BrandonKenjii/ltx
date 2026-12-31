@@ -6,9 +6,14 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from ltx_cli.ai import AiReply, AiSession, parse_ai_tool
-from ltx_cli.composite import DocumentScene, copy_scene_to_clipboard, render_scene_png
-from ltx_cli.modes.filter import _term_font_args
+from ltx_cli.ai import (
+    LTX_AI_SYSTEM_INSTRUCTIONS,
+    LTX_TYPST_AI_SYSTEM_INSTRUCTIONS,
+    AiReply,
+    AiSession,
+    parse_ai_tool,
+)
+from ltx_cli.composite import DocumentScene, export_scene
 from ltx_cli.modes.markdown import render_markdown
 from ltx_cli.render_client import RemoteRenderer
 from ltx_cli.terminal import TermMetrics
@@ -91,11 +96,8 @@ def run_ai_oneshot(
         sys.stderr.write(f"{prog}: {err}\n")
         return 2
 
-    session = AiSession(spec)
-    if renderer.typst_mode:
-        from ltx_cli.ai import LTX_TYPST_AI_SYSTEM_INSTRUCTIONS
-
-        session.system_instructions = LTX_TYPST_AI_SYSTEM_INSTRUCTIONS
+    sys_instr = LTX_TYPST_AI_SYSTEM_INSTRUCTIONS if renderer.typst_mode else LTX_AI_SYSTEM_INSTRUCTIONS
+    session = AiSession(spec, system_instructions=sys_instr)
     if ai_resume:
         session.set_session_id(ai_resume)
     elif ai_continue:
@@ -137,37 +139,11 @@ def run_ai_oneshot(
     had_err = bool(reply.error)
     pal = theme if theme is not None else load_theme()
     if need_scene and scene is not None:
-        font_path, cell_pct = _term_font_args(renderer)
-        if out_path is not None:
-            try:
-                png = render_scene_png(
-                    scene, tm, pal, fg=renderer.fg, bg_hex=bg_hex, card=card,
-                    baseline_ratio=renderer.baseline_ratio,
-                    term_font_path=font_path, cell_height_pct=cell_pct,
-                    renderer=renderer,
-                )
-            except ValueError as exc:
-                sys.stderr.write(f"{prog}: {exc}\n")
-                return 1
-            if png is None:
-                sys.stderr.write(f"{prog}: nothing to save\n")
-                return 1
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_bytes(png)
-            if not copy:
-                sys.stderr.write(f"Saved {out_path}\n")
-        if copy:
-            ok, msg = copy_scene_to_clipboard(
-                scene, tm, pal, fg=renderer.fg, bg_hex=bg_hex, card=card,
-                baseline_ratio=renderer.baseline_ratio,
-                term_font_path=font_path, cell_height_pct=cell_pct,
-                renderer=renderer,
-            )
-            if ok:
-                sys.stderr.write(f"{msg}\n")
-            else:
-                sys.stderr.write(f"{prog}: {msg}\n")
-                had_err = True
+        if export_scene(
+            prog, scene, tm, pal, fg=renderer.fg, bg_hex=bg_hex, card=card,
+            renderer=renderer, out_path=out_path, copy=copy,
+        ):
+            had_err = True
         if out_path is not None:
             return 1 if had_err else 0
 

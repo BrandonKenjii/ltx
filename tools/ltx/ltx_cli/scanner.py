@@ -84,7 +84,7 @@ def _find_fence_open(text: str, line_start: int) -> tuple[str, int, int] | None:
     return fc, count, line_end
 
 
-def _find_fence_close(text: str, start: int, fc: str, count: int) -> int:
+def _find_fence_close_checked(text: str, start: int, fc: str, count: int) -> tuple[int, bool]:
     n = len(text)
     pos = start
     while pos < n:
@@ -94,9 +94,14 @@ def _find_fence_close(text: str, start: int, fc: str, count: int) -> int:
         stripped = line.lstrip(" ")
         if len(line) - len(stripped) <= 3 and stripped.startswith(fc * count):
             if stripped.lstrip(fc).strip(" \t") == "":
-                return line_end
+                return line_end, True
         pos = line_end
-    return n
+    return n, False
+
+
+def _find_fence_close(text: str, start: int, fc: str, count: int) -> int:
+    end, _ = _find_fence_close_checked(text, start, fc, count)
+    return end
 
 
 def _skip_inline_code(text: str, start: int, *, stop_at_blank: bool) -> int:
@@ -457,7 +462,15 @@ def _prepare_fenced_diagram(body: str, lang: str) -> tuple[str, bool] | None:
     return None
 
 
-def has_unclosed_block(text: str) -> bool:
+def _has_single_math_env(s: str) -> bool:
+    em = ENV_BEGIN_RE.match(s)
+    if not (em and em.group(1) in MATH_ENVS):
+        return False
+    end_tok = f"\\end{{{em.group(1)}}}"
+    return s.endswith(end_tok) and _find_matching_env_end(s, em.group(1), em.end()) == len(s) - len(end_tok)
+
+
+def has_unclosed_block(text: str, *, typst_mode: bool = False) -> bool:
     """Return True if streaming buffer ends inside an open fence or display math block."""
     plain, _ = strip_ansi_with_map(text)
     n = len(plain)
@@ -473,8 +486,8 @@ def has_unclosed_block(text: str) -> bool:
             fence = _find_fence_open(plain, i)
             if fence is not None:
                 fc, count, body_start = fence
-                end = _find_fence_close(plain, body_start, fc, count)
-                if end == n and not plain[body_start:].rstrip().endswith(fc * count):
+                end, closed = _find_fence_close_checked(plain, body_start, fc, count)
+                if not closed:
                     return True
                 i = end
                 at_line_start = True
@@ -484,6 +497,52 @@ def has_unclosed_block(text: str) -> bool:
 
         if ch == "`" and not is_escaped(plain, i):
             i = _skip_inline_code(plain, i, stop_at_blank=False)
+            continue
+
+        if typst_mode:
+            if ch == "/" and i + 1 < n:
+                if plain[i + 1] == "/":
+                    nl = plain.find("\n", i + 2)
+                    i = n if nl == -1 else nl
+                    continue
+                if plain[i + 1] == "*":
+                    depth = 1
+                    pos = i + 2
+                    while pos < n and depth > 0:
+                        if plain.startswith("/*", pos):
+                            depth += 1
+                            pos += 2
+                        elif plain.startswith("*/", pos):
+                            depth -= 1
+                            pos += 2
+                        else:
+                            pos += 1
+                    if depth > 0:
+                        return True
+                    i = pos
+                    continue
+            if ch == "$" and not is_escaped(plain, i):
+                if plain.startswith("$$", i) and not plain.startswith("$$$", i):
+                    k = _find_closing_double_dollar(plain, i + 2)
+                    if k == -1:
+                        return True
+                    i = k + 2
+                    continue
+                if i + 1 < n and plain[i + 1].isspace():
+                    k = i + 2
+                    found = -1
+                    while k < n:
+                        if plain[k] == "`":
+                            break
+                        if plain[k] == "$" and not is_escaped(plain, k):
+                            found = k
+                            break
+                        k += 1
+                    if found == -1:
+                        return True
+                    i = found + 1
+                    continue
+            i += 1
             continue
 
         if ch == "\\" and not is_escaped(plain, i):
@@ -497,7 +556,7 @@ def has_unclosed_block(text: str) -> bool:
                 em = ENV_BEGIN_RE.match(plain, i)
                 if em and em.group(1) in MATH_ENVS:
                     end_tok = f"\\end{{{em.group(1)}}}"
-                    k = _find_unescaped(plain, end_tok, em.end(), 1)
+                    k = _find_matching_env_end(plain, em.group(1), em.end())
                     if k == -1:
                         return True
                     i = k + len(end_tok)
@@ -514,17 +573,63 @@ def has_unclosed_block(text: str) -> bool:
     return False
 
 
+def _strip_tex_comment(line: str) -> str:
+    for idx, ch in enumerate(line):
+        if ch == "%" and not is_escaped(line, idx):
+            return line[:idx]
+    return line
+
+
+def _tex_brace_delta(line: str) -> int:
+    clean = _strip_tex_comment(line)
+    delta = 0
+    for idx, ch in enumerate(clean):
+        if ch == "{" and not is_escaped(clean, idx):
+            delta += 1
+        elif ch == "}" and not is_escaped(clean, idx):
+            delta -= 1
+    return delta
+
+
+def _find_uncommented_pattern(text: str, pat: re.Pattern[str]) -> re.Match[str] | None:
+    for m in pat.finditer(text):
+        ls = text.rfind("\n", 0, m.start()) + 1
+        prefix = text[ls : m.start()]
+        if any(ch == "%" and not is_escaped(prefix, idx) for idx, ch in enumerate(prefix)):
+            continue
+        return m
+    return None
+
+
+_BEGIN_DOCUMENT_RE = re.compile(r"\\begin\{document\}")
+_END_DOCUMENT_RE = re.compile(r"\\end\{document\}")
+
+
 def extract_tex_preamble(text: str) -> tuple[str, str]:
-    """For .tex files with \\begin{document}, extract macro definitions and body."""
-    m_begin = re.search(r"\\begin\{document\}", text)
+    """For .tex files with \\begin{document}, extract macro definitions (including multiline) and body."""
+    m_begin = _find_uncommented_pattern(text, _BEGIN_DOCUMENT_RE)
     if not m_begin:
         return "", text
     head = text[: m_begin.start()]
     body = text[m_begin.end() :]
-    m_end = re.search(r"\\end\{document\}", body)
+    m_end = _find_uncommented_pattern(body, _END_DOCUMENT_RE)
     if m_end:
         body = body[: m_end.start()]
-    macros = [st for line in head.splitlines() if _MACRO_LINE_RE.match(st := line.strip())]
+    macros: list[str] = []
+    lines = head.splitlines()
+    i = 0
+    n = len(lines)
+    while i < n:
+        st = lines[i].strip()
+        if _MACRO_LINE_RE.match(st):
+            chunk = [lines[i]]
+            balance = _tex_brace_delta(lines[i])
+            while balance > 0 and i + 1 < n:
+                i += 1
+                chunk.append(lines[i])
+                balance += _tex_brace_delta(lines[i])
+            macros.append("\n".join(chunk))
+        i += 1
     return "\n".join(macros), body
 
 
@@ -532,15 +637,21 @@ def strip_outer_delims(expr: str) -> tuple[str, bool | None, bool]:
     """If expr is a single wrapped LaTeX span, return (inner, forced_display, is_env)."""
     s = expr.strip()
     if s.startswith("$$") and s.endswith("$$") and len(s) > 4:
-        return s[2:-2].strip(), True, False
+        if _find_closing_double_dollar(s, 2) == len(s) - 2:
+            inner = s[2:-2].strip()
+            return inner, True, _has_single_math_env(inner)
     if s.startswith(r"\[") and s.endswith(r"\]") and len(s) > 4:
-        return s[2:-2].strip(), True, False
+        if _find_unescaped(s, r"\]", 2, 2) == len(s) - 2:
+            inner = s[2:-2].strip()
+            return inner, True, _has_single_math_env(inner)
     if s.startswith(r"\(") and s.endswith(r"\)") and len(s) > 4:
-        return s[2:-2].strip(), False, False
+        if _find_unescaped(s, r"\)", 2, 2) == len(s) - 2:
+            return s[2:-2].strip(), False, False
     if s.startswith("$") and s.endswith("$") and len(s) > 2 and not s.startswith("$$"):
-        if "$" not in s[1:-1].replace(r"\$", ""):
-            return s[1:-1].strip(), False, False
-    em = ENV_BEGIN_RE.match(s)
-    if em and em.group(1) in MATH_ENVS and s.endswith(f"\\end{{{em.group(1)}}}"):
+        if not is_escaped(s, len(s) - 1):
+            inner_raw = s[1:-1]
+            if not any(ch == "$" and not is_escaped(inner_raw, idx) for idx, ch in enumerate(inner_raw)):
+                return inner_raw.strip(), False, False
+    if _has_single_math_env(s):
         return s, True, True
     return s, None, False

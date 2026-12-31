@@ -72,6 +72,39 @@ def _baseline_paste_y(canvas_h: int, im_h: int, glyph: RenderedGlyph, height: in
     return max(0, (canvas_h - im_h) // 2)
 
 
+def _layout_display_image(
+    im: Any,
+    tm: TermMetrics,
+    bg_hex: str | None = None,
+    indent: int = 2,
+    pad: tuple[int, int] = (6, 6),
+    reserve_rows: int = 3,
+    *,
+    weight: float = 1.0,
+) -> tuple[bytes, int, int]:
+    img_mod, _ = get_pil()
+    im = apply_stroke_weight(im, weight)
+
+    cw, ch = tm.cw, tm.ch
+    pad_x, pad_y = pad
+    max_w = max(cw * 8, (tm.cols - indent - 1) * cw - pad_x * 2)
+    max_h = max(ch * 4, (tm.rows - reserve_rows) * ch - pad_y * 2)
+
+    scale = min(1.0, max_w / max(1, im.width), max_h / max(1, im.height))
+    if scale < 1.0:
+        im = im.resize(
+            (max(1, round(im.width * scale)), max(1, round(im.height * scale))),
+            img_mod.Resampling.LANCZOS,
+        )
+
+    cols = max(1, math.ceil((im.width + pad_x * 2) / cw))
+    rows = max(1, math.ceil((im.height + pad_y * 2) / ch))
+    canvas_w, canvas_h = cols * cw, rows * ch
+    canvas = img_mod.new("RGBA", (canvas_w, canvas_h), _bg_rgba(bg_hex))
+    canvas.alpha_composite(im, (max(0, (canvas_w - im.width) // 2), max(0, (canvas_h - im.height) // 2)))
+    return _encode_png(canvas), cols, rows
+
+
 def layout_inline_glyph(
     glyph: RenderedGlyph,
     tm: TermMetrics,
@@ -81,6 +114,8 @@ def layout_inline_glyph(
     weight: float = 1.0,
     allow_promote: bool = True,
     max_cols: int | None = None,
+    indent: int = 2,
+    center: bool = True,
 ) -> tuple[bytes, int, int, bool]:
     """Return (png_bytes, cols, rows, promoted_to_display) padded to exact cell multiples."""
     img_mod, _ = get_pil()
@@ -93,7 +128,9 @@ def layout_inline_glyph(
     height = glyph.height
 
     if allow_promote and (im.height > ch * MAX_INLINE_HEIGHT_RATIO or im.width + pad_x * 2 > max_w):
-        png, cols, rows = layout_display_glyph(glyph, tm, bg_hex=bg_hex, indent=2, weight=weight)
+        png, cols, rows = _layout_display_image(
+            im, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=weight,
+        )
         return png, cols, rows, True
 
     im = apply_stroke_weight(im, weight)
@@ -181,26 +218,9 @@ def layout_display_glyph(
     img_mod, _ = get_pil()
     with img_mod.open(glyph.png_path) as raw_im:
         im = raw_im.convert("RGBA")
-    im = apply_stroke_weight(im, weight)
-
-    cw, ch = tm.cw, tm.ch
-    pad_x, pad_y = pad
-    max_w = max(cw * 8, (tm.cols - indent - 1) * cw - pad_x * 2)
-    max_h = max(ch * 4, (tm.rows - reserve_rows) * ch - pad_y * 2)
-
-    scale = min(1.0, max_w / max(1, im.width), max_h / max(1, im.height))
-    if scale < 1.0:
-        im = im.resize(
-            (max(1, round(im.width * scale)), max(1, round(im.height * scale))),
-            img_mod.Resampling.LANCZOS,
-        )
-
-    cols = max(1, math.ceil((im.width + pad_x * 2) / cw))
-    rows = max(1, math.ceil((im.height + pad_y * 2) / ch))
-    canvas_w, canvas_h = cols * cw, rows * ch
-    canvas = img_mod.new("RGBA", (canvas_w, canvas_h), _bg_rgba(bg_hex))
-    canvas.alpha_composite(im, (max(0, (canvas_w - im.width) // 2), max(0, (canvas_h - im.height) // 2)))
-    return _encode_png(canvas), cols, rows
+    return _layout_display_image(
+        im, tm, bg_hex=bg_hex, indent=indent, pad=pad, reserve_rows=reserve_rows, weight=weight,
+    )
 
 
 def _make_card(

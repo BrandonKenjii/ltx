@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import shutil
 import tempfile
 import threading
@@ -11,23 +10,23 @@ from pathlib import Path
 
 from ltx_tikz.constants import BASE_PACKAGES, DEFAULT_LIGHT_BG, DEFAULT_LIGHT_FG, PDF_CACHE_DIR, RICH_VERSION
 from ltx_tikz.incremental import (
+    SLOT_PREAMBLE,
     SlotPlan,
     plan_slots,
     prepare_pgfplots_cache,
     save_layer_template,
     save_pgfplots_captures,
-    slot_preamble,
     try_patch_from_layer_cache,
 )
 from ltx_tikz.pdf_compile import compile_rich_pdf, load_cache_entry, pdf_to_svg, rasterize_pdf, save_cache_entry
 from ltx_tikz.render_client import RenderedGlyph
 from ltx_tikz.theme import is_dark_hex
-from ltx_tikz.util import atomic_tmp, get_pil, named_lock
+from ltx_tikz.util import atomic_copy, get_pil, keyed_lock
 
 _inflight_tikz_guard = threading.Lock()
-_inflight_tikz: dict[str, threading.Lock] = {}
+_inflight_tikz: dict[str, tuple[threading.Lock, int]] = {}
 _inflight_pdf_guard = threading.Lock()
-_inflight_pdf: dict[str, threading.Lock] = {}
+_inflight_pdf: dict[str, tuple[threading.Lock, int]] = {}
 
 
 def tikz_cache_key(
@@ -40,11 +39,12 @@ def tikz_cache_key(
     adapt_dark: bool,
     map_white: bool,
     page_bg: str | None,
+    base_packages: str = BASE_PACKAGES,
 ) -> str:
     payload = (
-        f"tikz-v{RICH_VERSION}|{dpi}|{fg}|{border:.2f}|"
+        f"tikz-v{RICH_VERSION}|{dpi}|{fg}|{max(0.0, border):.2f}|"
         f"{theme.get('BG','')}|{theme.get('ACCENT','')}|{theme.get('FG_DARK','')}|{theme.get('BG_SELECTED','')}|"
-        f"{adapt_dark}|{map_white}|{page_bg or ''}|{preamble}\x00{body}"
+        f"{adapt_dark}|{map_white}|{page_bg or ''}|{base_packages}|{preamble}\x00{body}"
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
 
@@ -83,6 +83,11 @@ def _copy_cached_pdf(cached_pdf: Path, local_pdf: Path) -> Path | None:
         return None
 
 
+def _clean_doc_artifacts(tp: Path) -> None:
+    for p in tp.glob("doc.*"):
+        p.unlink(missing_ok=True)
+
+
 def _obtain_pdf(
     tp: Path,
     td: str,
@@ -114,8 +119,7 @@ def _obtain_pdf(
     if not shutil.which("pdflatex"):
         return None, "pdflatex is not installed (required for TikZ rendering)"
 
-    pdf_lock = named_lock(_inflight_pdf, _inflight_pdf_guard, pdf_key)
-    with pdf_lock:
+    with keyed_lock(_inflight_pdf, _inflight_pdf_guard, pdf_key):
         if use_pdf_cache:
             hit = _copy_cached_pdf(cached_pdf, local_pdf)
             if hit is not None:
@@ -123,14 +127,15 @@ def _obtain_pdf(
 
         use_slots = (slot_plan is not None) and (not no_cache) and (not want_compressed_pdf)
         base_body = slot_plan.tagged_body if (use_slots and slot_plan is not None) else body
-        plot_plan = prepare_pgfplots_cache(base_body, preamble, tp) if not no_cache else None
+        plot_plan = prepare_pgfplots_cache(base_body, preamble, tp, hash_body=body) if not no_cache else None
         compile_body = plot_plan.body if plot_plan is not None else base_body
         pre_extras: list[str] = []
         if use_slots:
-            pre_extras.append(slot_preamble())
+            pre_extras.append(SLOT_PREAMBLE)
         if plot_plan is not None and plot_plan.preamble_extra:
             pre_extras.append(plot_plan.preamble_extra)
-        compile_pre = ("\n".join(pre_extras) + "\n" + preamble).strip() if pre_extras else preamble
+        # Append instrumentation AFTER preamble so `\pgfplotsset` executes after `\usepackage{pgfplots}`.
+        compile_pre = "\n".join(p for p in (preamble, *pre_extras) if p.strip()).strip()
         instrumented = use_slots or (plot_plan is not None)
 
         pdf, err = compile_rich_pdf(
@@ -142,6 +147,7 @@ def _obtain_pdf(
         used_instrumented = instrumented
         if pdf is None and instrumented:
             used_instrumented = False
+            _clean_doc_artifacts(tp)
             pdf, err = compile_rich_pdf(
                 body, preamble, fg, border, fmt_path, td,
                 theme=theme, adapt_dark=adapt_dark, map_white=map_white, page_bg=page_bg,
@@ -163,10 +169,7 @@ def _obtain_pdf(
 
         if use_pdf_cache:
             try:
-                PDF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-                tmp_pdf = atomic_tmp(PDF_CACHE_DIR, pdf_key, "pdf")
-                shutil.copy2(pdf, tmp_pdf)
-                os.replace(tmp_pdf, cached_pdf)
+                atomic_copy(pdf, cached_pdf, stem=pdf_key, ext="pdf")
             except OSError:
                 pass
         return pdf, ""
@@ -174,7 +177,6 @@ def _obtain_pdf(
 
 def _export_vector(pdf: Path, tp: Path, td: str, vector_out: Path) -> str | None:
     ext = vector_out.suffix.lower()
-    vector_out.parent.mkdir(parents=True, exist_ok=True)
     if ext == ".pdf":
         src_file = pdf
     elif ext == ".svg":
@@ -185,9 +187,10 @@ def _export_vector(pdf: Path, tp: Path, td: str, vector_out: Path) -> str | None
         src_file = svg_tmp
     else:
         return f"unsupported vector export format: {ext}"
-    tmp_vec = atomic_tmp(vector_out.parent, vector_out.stem, ext.lstrip("."))
-    shutil.copy2(src_file, tmp_vec)
-    os.replace(tmp_vec, vector_out)
+    try:
+        atomic_copy(src_file, vector_out, stem=vector_out.stem, ext=ext.lstrip("."))
+    except OSError as exc:
+        return str(exc)
     return None
 
 
@@ -209,17 +212,16 @@ def _compile_tikz_once(
     warm_addon_fmt: bool,
     base_packages: str = BASE_PACKAGES,
 ) -> tuple[RenderedGlyph | None, str]:
-    key = tikz_cache_key(body, preamble, dpi, fg, border, theme, adapt_dark, map_white, page_bg)
+    key = tikz_cache_key(body, preamble, dpi, fg, border, theme, adapt_dark, map_white, page_bg, base_packages)
     if need_glyph and not no_cache and vector_out is None:
         cached = load_cache_entry(key)
         if cached is not None:
             return cached, ""
 
     want_compressed_pdf = vector_out is not None and vector_out.suffix.lower() == ".pdf"
-    pdf_key = tikz_cache_key(body, preamble, 0, fg, border, theme, adapt_dark, map_white, page_bg)
+    pdf_key = tikz_cache_key(body, preamble, 0, fg, border, theme, adapt_dark, map_white, page_bg, base_packages)
 
-    img_lock = named_lock(_inflight_tikz, _inflight_tikz_guard, key)
-    with img_lock:
+    with keyed_lock(_inflight_tikz, _inflight_tikz_guard, key):
         if need_glyph and not no_cache and vector_out is None:
             cached = load_cache_entry(key)
             if cached is not None:
@@ -265,16 +267,19 @@ def _compile_tikz_once(
                 return None, rerr
 
             img_mod, _ = get_pil()
-            with img_mod.open(png) as raw_im:
-                im = raw_im.convert("RGBA") if raw_im.mode != "RGBA" else raw_im.copy()
-                if page_bg is None:
-                    bbox = im.getbbox()
-                    if not bbox:
+            try:
+                with img_mod.open(png) as raw_im:
+                    im = raw_im.convert("RGBA") if raw_im.mode != "RGBA" else raw_im.copy()
+                    if page_bg is None:
+                        bbox = im.getbbox()
+                        if not bbox:
+                            return None, "empty render"
+                        im = im.crop(bbox)
+                    elif im.width == 0 or im.height == 0:
                         return None, "empty render"
-                    im = im.crop(bbox)
-                elif im.width == 0 or im.height == 0:
-                    return None, "empty render"
-                return save_cache_entry(key, im, depth=0, height=im.height, has_baseline=False), ""
+                    return save_cache_entry(key, im, depth=0, height=im.height, has_baseline=False), ""
+            except Exception as exc:
+                return None, f"invalid rasterized PNG: {exc}"
 
 
 def compile_tikz_diagram(

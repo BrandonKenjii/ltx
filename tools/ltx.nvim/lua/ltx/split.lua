@@ -1,11 +1,9 @@
 local config = require("ltx.config")
 local display = require("ltx.display")
 local inline = require("ltx.inline")
+local inline_state = require("ltx.inline.state")
 local scan = require("ltx.scan")
-local common = require("ltx.ui.common")
 local util = require("ltx.util")
-
-local uv = vim.uv or vim.loop
 
 local M = {}
 
@@ -20,13 +18,19 @@ local M = {}
 ---@field last_tick integer
 ---@field diagrams LtxSpan[]
 ---@field diagrams_tick integer
----@field active_diagram_idx? integer
 ---@field active_diagram? LtxSpan
----@field last_row? integer
 ---@field syncing boolean
 ---@field closing boolean
 
 local splits = {} ---@type table<integer, LtxSplitState>
+local view_to_src = {} ---@type table<integer, integer>
+
+---@param buf? integer
+---@return integer
+function M.resolve_src_buf(buf)
+  local b = util.resolve_buf(buf)
+  return view_to_src[b] or b
+end
 
 ---@param buf integer
 ---@return string
@@ -50,15 +54,11 @@ local function update_winbar(s)
 end
 
 ---@param s LtxSplitState
----@param cur_row integer
----@return boolean tick_changed
-local function refresh_diagrams(s, cur_row)
+local function refresh_diagrams(s)
   local tick = vim.api.nvim_buf_get_changedtick(s.src_buf)
   if tick == s.diagrams_tick then
-    return false
+    return
   end
-  local prev_diagrams = s.diagrams
-  local prev_active = s.active_diagram
   local lines = vim.api.nvim_buf_get_lines(s.src_buf, 0, -1, false)
   local spans = scan.find_spans(lines, {
     filetype = vim.bo[s.src_buf].filetype,
@@ -71,60 +71,18 @@ local function refresh_diagrams(s, cur_row)
   end
   s.diagrams = diagrams
   s.diagrams_tick = tick
-
-  if s.active_diagram_idx then
-    if #diagrams == 0 then
-      s.active_diagram_idx = nil
-      s.active_diagram = nil
-    elseif #diagrams == #prev_diagrams then
-      s.active_diagram = diagrams[s.active_diagram_idx]
-    else
-      local matched_idx = nil ---@type integer?
-      for i, d in ipairs(diagrams) do
-        if cur_row >= d.start_row and cur_row <= d.end_row then
-          matched_idx = i
-          break
-        end
-      end
-      if not matched_idx and prev_active then
-        for i, d in ipairs(diagrams) do
-          if d.text == prev_active.text then
-            matched_idx = i
-            break
-          end
-        end
-      end
-      local idx = matched_idx or math.min(s.active_diagram_idx, #diagrams)
-      s.active_diagram_idx = idx
-      s.active_diagram = diagrams[idx]
-    end
-  end
-  return true
 end
 
 ---@param diagrams LtxSpan[]
----@param prev_row integer
 ---@param cur_row integer
----@return integer? idx, LtxSpan? span
-local function find_diagram_crossing(diagrams, prev_row, cur_row)
-  if cur_row == prev_row then
-    return nil, nil
-  end
-  if cur_row > prev_row then
-    for i, d in ipairs(diagrams) do
-      if prev_row < d.start_row and cur_row >= d.start_row and cur_row <= d.end_row then
-        return i, d
-      end
-    end
-  else
-    for i = #diagrams, 1, -1 do
-      local d = diagrams[i]
-      if prev_row > d.end_row and cur_row <= d.end_row and cur_row >= d.start_row then
-        return i, d
-      end
+---@return LtxSpan?
+local function find_containing_diagram(diagrams, cur_row)
+  for _, d in ipairs(diagrams) do
+    if cur_row >= d.start_row and cur_row <= d.end_row then
+      return d
     end
   end
-  return nil, nil
+  return nil
 end
 
 ---@param s LtxSplitState
@@ -145,32 +103,28 @@ local function sync_scroll(s)
     return
   end
   s.syncing = true
-  local view = vim.api.nvim_win_call(s.src_win, function()
-    return vim.fn.winsaveview()
-  end)
-  local max_l = math.max(1, vim.api.nvim_buf_line_count(s.view_buf))
-  local cur_row = view.lnum or 1
-  local tick_changed = refresh_diagrams(s, cur_row)
-  if s.last_row ~= nil and not tick_changed then
-    local idx, diag = find_diagram_crossing(s.diagrams, s.last_row, cur_row)
-    if idx and diag then
-      s.active_diagram_idx = idx
-      s.active_diagram = diag
-    end
-  end
-  s.last_row = cur_row
+  pcall(function()
+    local view = vim.api.nvim_win_call(s.src_win, function()
+      return vim.fn.winsaveview()
+    end)
+    local max_l = math.max(1, vim.api.nvim_buf_line_count(s.view_buf))
+    local cur_row = view.lnum or 1
+    refresh_diagrams(s)
+    -- Pin the rendered diagram while the cursor is inside it; resume normal line sync once outside.
+    s.active_diagram = find_containing_diagram(s.diagrams, cur_row)
 
-  local lnum, topline
-  if s.active_diagram then
-    local target = math.max(1, math.min(max_l, s.active_diagram.start_row))
-    lnum = target
-    topline = target
-  else
-    lnum = math.max(1, math.min(max_l, cur_row))
-    topline = math.max(1, math.min(max_l, view.topline or 1))
-  end
-  pcall(vim.api.nvim_win_call, s.view_win, function()
-    vim.fn.winrestview({ topline = topline, lnum = lnum, topfill = 0, col = 0, leftcol = 0 })
+    local lnum, topline
+    if s.active_diagram then
+      local target = math.max(1, math.min(max_l, s.active_diagram.start_row))
+      lnum = target
+      topline = target
+    else
+      lnum = math.max(1, math.min(max_l, cur_row))
+      topline = math.max(1, math.min(max_l, view.topline or 1))
+    end
+    vim.api.nvim_win_call(s.view_win, function()
+      vim.fn.winrestview({ topline = topline, lnum = lnum, topfill = 0, col = 0, leftcol = 0 })
+    end)
   end)
   s.syncing = false
 end
@@ -188,7 +142,7 @@ local function sync_and_refresh(s, force)
   local tick = vim.api.nvim_buf_get_changedtick(s.src_buf)
   if force or tick ~= s.last_tick then
     local lines = vim.api.nvim_buf_get_lines(s.src_buf, 0, -1, false)
-    common.set_buf_lines(s.view_buf, lines)
+    util.set_buf_lines(s.view_buf, lines)
     s.last_tick = tick
   end
   inline.refresh(s.view_buf)
@@ -199,23 +153,12 @@ end
 ---@param s LtxSplitState
 ---@param delay_ms? integer
 local function schedule_sync(s, delay_ms)
-  util.close_timer(s.timer)
-  local t = uv.new_timer()
-  s.timer = t
   local delay = delay_ms ~= nil and delay_ms or (config.get().split.debounce_ms or 150)
-  if t then
-    t:start(delay, 0, function()
-      util.close_timer(t)
-      if s.timer == t then
-        s.timer = nil
-      end
-      vim.schedule(function()
-        if splits[s.src_buf] == s then
-          sync_and_refresh(s, false)
-        end
-      end)
-    end)
-  end
+  util.debounce(s, delay, function()
+    if splits[s.src_buf] == s then
+      sync_and_refresh(s, false)
+    end
+  end)
 end
 
 ---@param view_buf integer
@@ -233,9 +176,9 @@ end
 ---@param s LtxSplitState
 local function open_view_win(s)
   local cfg = config.get()
-  local view_buf = common.create_scratch_buf("ltx_split", true)
+  local view_buf = util.create_scratch_buf("ltx_split", true)
   pcall(vim.api.nvim_buf_set_name, view_buf, ("ltx://side-by-side/%d/%s"):format(s.src_buf, buf_label(s.src_buf)))
-  common.set_buf_lines(view_buf, vim.api.nvim_buf_get_lines(s.src_buf, 0, -1, false))
+  util.set_buf_lines(view_buf, vim.api.nvim_buf_get_lines(s.src_buf, 0, -1, false))
   s.last_tick = vim.api.nvim_buf_get_changedtick(s.src_buf)
   s.view_buf = view_buf
 
@@ -256,7 +199,7 @@ local function open_view_win(s)
   vim.cmd(split_cmd)
   local view_win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(view_win, view_buf)
-  common.configure_viewer_win(view_win, false)
+  util.configure_viewer_win(view_win, false)
   vim.wo[view_win].conceallevel = 2
   vim.wo[view_win].concealcursor = "nvic"
   vim.wo[view_win].wrap = true
@@ -274,8 +217,9 @@ local function open_view_win(s)
     if swin and vim.api.nvim_win_is_valid(swin) then
       vim.api.nvim_set_current_win(swin)
     end
-    inline.enable(src)
-    vim.notify("ltx mode: inline", vim.log.levels.INFO)
+    if inline.enable(src) then
+      vim.notify("ltx mode: inline", vim.log.levels.INFO)
+    end
   end
 
   local function toggle_position()
@@ -319,13 +263,34 @@ local function attach_autocmds(s)
       schedule_sync(s)
     end,
   })
-  vim.api.nvim_create_autocmd({ "WinScrolled", "CursorMoved", "CursorMovedI" }, {
+  vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
     group = group,
     buffer = s.src_buf,
     callback = function()
       sync_scroll(s)
     end,
   })
+  vim.api.nvim_create_autocmd("WinScrolled", {
+    group = group,
+    buffer = s.src_buf,
+    callback = function()
+      sync_scroll(s)
+      if vim.api.nvim_buf_is_valid(s.src_buf) and vim.api.nvim_buf_line_count(s.src_buf) > inline_state.EAGER_MAX_LINES then
+        schedule_sync(s, 80)
+      end
+    end,
+  })
+  if s.view_buf then
+    vim.api.nvim_create_autocmd("WinScrolled", {
+      group = group,
+      buffer = s.view_buf,
+      callback = function()
+        if vim.api.nvim_buf_is_valid(s.src_buf) and vim.api.nvim_buf_line_count(s.src_buf) > inline_state.EAGER_MAX_LINES then
+          schedule_sync(s, 80)
+        end
+      end,
+    })
+  end
   vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
     group = group,
     callback = function()
@@ -380,7 +345,7 @@ end
 ---@return boolean
 function M.open(src_buf, opts)
   opts = opts or {}
-  src_buf = util.resolve_buf(src_buf)
+  src_buf = M.resolve_src_buf(src_buf)
   if not vim.api.nvim_buf_is_valid(src_buf) then
     return false
   end
@@ -427,14 +392,27 @@ function M.open(src_buf, opts)
     last_tick = -1,
     diagrams = {},
     diagrams_tick = -1,
-    active_diagram_idx = nil,
     active_diagram = nil,
-    last_row = nil,
     syncing = false,
     closing = false,
   }
+  local ok, err = pcall(open_view_win, s)
+  if not ok then
+    pcall(vim.api.nvim_del_augroup_by_id, group)
+    if s.view_buf and vim.api.nvim_buf_is_valid(s.view_buf) then
+      inline.disable(s.view_buf)
+      pcall(vim.api.nvim_buf_delete, s.view_buf, { force = true })
+    end
+    if s.view_win and vim.api.nvim_win_is_valid(s.view_win) then
+      pcall(vim.api.nvim_win_close, s.view_win, true)
+    end
+    vim.notify("ltx.nvim: failed to open side-by-side split: " .. tostring(err), vim.log.levels.ERROR)
+    return false
+  end
   splits[src_buf] = s
-  open_view_win(s)
+  if s.view_buf then
+    view_to_src[s.view_buf] = src_buf
+  end
   attach_autocmds(s)
   if not opts.focus and vim.api.nvim_win_is_valid(prev_win) then
     vim.api.nvim_set_current_win(prev_win)
@@ -444,12 +422,15 @@ end
 
 ---@param src_buf? integer
 function M.close(src_buf)
-  src_buf = util.resolve_buf(src_buf)
+  src_buf = M.resolve_src_buf(src_buf)
   local s = splits[src_buf]
   if not s then
     return
   end
   splits[src_buf] = nil
+  if s.view_buf then
+    view_to_src[s.view_buf] = nil
+  end
   s.closing = true
   util.close_timer(s.timer)
   s.timer = nil
@@ -476,7 +457,7 @@ end
 ---@param opts? { position?: "right"|"below", focus?: boolean }
 ---@return boolean enabled
 function M.toggle(src_buf, opts)
-  src_buf = util.resolve_buf(src_buf)
+  src_buf = M.resolve_src_buf(src_buf)
   if splits[src_buf] then
     M.close(src_buf)
     return false
@@ -487,7 +468,7 @@ end
 ---@param src_buf? integer
 ---@return boolean
 function M.is_enabled(src_buf)
-  return splits[util.resolve_buf(src_buf)] ~= nil
+  return splits[M.resolve_src_buf(src_buf)] ~= nil
 end
 
 return M

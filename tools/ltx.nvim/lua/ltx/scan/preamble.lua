@@ -105,7 +105,11 @@ function M.extract_tex_preamble(lines)
     if head:sub(i, i) == "\\" then
       local s, e, cmd = head:find("^\\([A-Za-z]+)", i)
       if cmd == "tikzstyle" then
+        local nl = head:find("\n", e + 1, true)
         local eq = head:find("=", e + 1, true)
+        if eq and nl and eq > nl then
+          eq = nil
+        end
         local p = eq and skip_ws_and_comments(head, eq + 1) or nil
         local nxt = p and scan_balanced(head, p, "[", "]") or nil
         if nxt then
@@ -139,35 +143,38 @@ function M.extract_tex_preamble(lines)
         i = (e or i) + 1
       end
     else
-      local nl = head:find("\n", i + 1, true)
-      i = nl and (nl + 1) or (n + 1)
+      local nxt = head:find("[\\%\n]", i + 1)
+      i = nxt or (n + 1)
     end
   end
   return table.concat(out, "\n")
 end
 
+local uv = vim.uv or vim.loop
+
 ---Read upward from a buffer's directory for a shared preamble file (e.g. `preamble.tex` / `preamble.typ`),
----falling back to `~/.config/ltx/<filename>`.
+---falling back to `~/.config/ltx/<filename>`. Returns (path, content).
 ---@param buf integer
 ---@param filename string
----@return string
+---@return string?, string
 local function read_shared_preamble(buf, filename)
   local name = vim.api.nvim_buf_get_name(buf)
-  local home = vim.fn.expand("~")
+  local norm_self = name ~= "" and vim.fs.normalize(name) or ""
+  local home = vim.fs.normalize("~")
   if name ~= "" then
     local dir = vim.fs.dirname(name)
     for _ = 1, 12 do
       if not dir or dir == "" then
         break
       end
-      local cand = dir .. "/" .. filename
-      if vim.fn.filereadable(cand) == 1 then
+      local cand = vim.fs.normalize(dir .. "/" .. filename)
+      if cand ~= norm_self and vim.fn.filereadable(cand) == 1 then
         local ok, lines = pcall(vim.fn.readfile, cand)
         if ok and type(lines) == "table" and #lines > 0 then
-          return table.concat(lines, "\n")
+          return cand, table.concat(lines, "\n")
         end
       end
-      if dir == home then
+      if vim.fs.normalize(dir) == home then
         break
       end
       local parent = vim.fs.dirname(dir)
@@ -177,73 +184,85 @@ local function read_shared_preamble(buf, filename)
       dir = parent
     end
   end
-  local cfg_cand = home .. "/.config/ltx/" .. filename
-  if vim.fn.filereadable(cfg_cand) == 1 then
+  local cfg_cand = vim.fs.normalize(home .. "/.config/ltx/" .. filename)
+  if cfg_cand ~= norm_self and vim.fn.filereadable(cfg_cand) == 1 then
     local ok, lines = pcall(vim.fn.readfile, cfg_cand)
     if ok and type(lines) == "table" and #lines > 0 then
-      return table.concat(lines, "\n")
+      return cfg_cand, table.concat(lines, "\n")
     end
   end
-  return ""
+  return nil, ""
 end
 
----Extract `#let`, `#import`, `#show`, and `#set text/math` definitions from a `.typ` buffer.
+---@param line string
+---@param depth integer
+---@return integer
+local function update_typst_comment_depth(line, depth)
+  local i, len = 1, #line
+  while i <= len do
+    local o = line:find("/*", i, true)
+    local c = line:find("*/", i, true)
+    if o and (not c or o < c) then
+      depth = depth + 1
+      i = o + 2
+    elseif c then
+      depth = math.max(0, depth - 1)
+      i = c + 2
+    else
+      break
+    end
+  end
+  return depth
+end
+
+---Extract `#let`, `#import`, `#show`, and `#set math.` definitions from a `.typ` buffer.
 ---@param lines string[]
 ---@return string
 function M.extract_typst_preamble(lines)
   local out = {} ---@type string[]
-  local in_block_comment = false
-  local limit = math.min(#lines, 400)
+  local comment_depth = 0
+  local n = #lines
   local i = 1
-  while i <= limit do
+  while i <= n do
     local line = lines[i]
     local trimmed = vim.trim(line)
-    if in_block_comment then
-      if trimmed:find("*/", 1, true) then
-        in_block_comment = false
-      end
+    if comment_depth > 0 then
+      comment_depth = update_typst_comment_depth(line, comment_depth)
       i = i + 1
     elseif trimmed:sub(1, 2) == "/*" then
-      if not trimmed:find("*/", 3, true) then
-        in_block_comment = true
-      end
+      comment_depth = update_typst_comment_depth(line, 0)
       i = i + 1
     elseif trimmed:sub(1, 2) == "//" or trimmed == "" then
       i = i + 1
-    elseif
-      trimmed:match("^#let%s+")
-      or trimmed:match("^#import%s+")
-      or trimmed:match("^#show%s+")
-      or trimmed:match("^#set%s+math%.")
-    then
-      -- Capture simple balanced multi-line definitions too (e.g. `#let foo(x) = (\n...\n)`).
-      local chunk = { line }
-      local balance = 0
-      for _, ch in ipairs({ "(", "{", "[" }) do
-        local _, o = line:gsub("%" .. ch, "")
-        balance = balance + o
-      end
-      for _, ch in ipairs({ ")", "}", "]" }) do
-        local _, c = line:gsub("%" .. ch, "")
-        balance = balance - c
-      end
-      while balance > 0 and i < limit do
-        i = i + 1
-        local nxt = lines[i]
-        chunk[#chunk + 1] = nxt
-        for _, ch in ipairs({ "(", "{", "[" }) do
-          local _, o = nxt:gsub("%" .. ch, "")
-          balance = balance + o
-        end
-        for _, ch in ipairs({ ")", "}", "]" }) do
-          local _, c = nxt:gsub("%" .. ch, "")
-          balance = balance - c
-        end
-      end
-      out[#out + 1] = table.concat(chunk, "\n")
-      i = i + 1
     else
-      i = i + 1
+      local fm, fi = line:match("^%s*(```+)%s*(.*)$")
+      if fm and not fi:find("`", 1, true) then
+        local flen = #fm
+        i = i + 1
+        while i <= n do
+          local cm = lines[i]:match("^%s*(`+)%s*$")
+          if cm and #cm >= flen then
+            i = i + 1
+            break
+          end
+          i = i + 1
+        end
+      elseif
+        trimmed:match("^#let%s+")
+        or trimmed:match("^#import%s+")
+        or trimmed:match("^#show%s+")
+        or trimmed:match("^#set%s+math%.")
+      then
+        local end_l = spans.typst_preamble_end_line(lines, i, n)
+        local chunk = {} ---@type string[]
+        for k = i, end_l do
+          chunk[#chunk + 1] = lines[k]
+        end
+        out[#out + 1] = table.concat(chunk, "\n")
+        i = end_l + 1
+      else
+        i = i + 1
+      end
     end
   end
   return table.concat(out, "\n")
@@ -252,20 +271,36 @@ end
 ---@param buf integer
 ---@return string
 function M.typst_preamble_for_buf(buf)
+  if not vim.api.nvim_buf_is_valid(buf) then
+    return ""
+  end
+  local tick = vim.api.nvim_buf_get_changedtick(buf)
+  local shared_path, shared = read_shared_preamble(buf, "preamble.typ")
+  local shared_sig = ""
+  if shared_path then
+    local st = uv.fs_stat(shared_path)
+    shared_sig = shared_path .. ":" .. tostring(st and st.mtime and st.mtime.sec or 0) .. ":" .. tostring(st and st.mtime and st.mtime.nsec or 0)
+  end
+  local cache_sig = tostring(tick) .. "|" .. shared_sig
+  if vim.b[buf].ltx_typst_preamble_sig == cache_sig and type(vim.b[buf].ltx_typst_preamble_val) == "string" then
+    return vim.b[buf].ltx_typst_preamble_val
+  end
+
   local parts = {} ---@type string[]
-  local shared = read_shared_preamble(buf, "preamble.typ")
   if shared ~= "" then
     parts[#parts + 1] = shared
   end
   if vim.bo[buf].filetype == "typst" then
-    local total = vim.api.nvim_buf_line_count(buf)
-    local head = vim.api.nvim_buf_get_lines(buf, 0, math.min(total, 400), false)
-    local local_pre = M.extract_typst_preamble(head)
+    local all = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    local local_pre = M.extract_typst_preamble(all)
     if local_pre ~= "" then
       parts[#parts + 1] = local_pre
     end
   end
-  return table.concat(parts, "\n")
+  local combined = table.concat(parts, "\n")
+  vim.b[buf].ltx_typst_preamble_sig = cache_sig
+  vim.b[buf].ltx_typst_preamble_val = combined
+  return combined
 end
 
 ---@param buf integer

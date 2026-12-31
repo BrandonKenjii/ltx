@@ -17,12 +17,12 @@ from ltx_cli.composite import (
     InlineGlyph,
     InlineRow,
     VisualRow,
-    copy_scene_to_clipboard,
+    export_scene,
 )
 from ltx_cli.images import ImageSpan, load_image_glyph, scan_images
 from ltx_cli.layout import layout_display_glyph, layout_inline_glyph, measure_glyph_cells
 from ltx_cli.md_ansi import render_markdown_ansi
-from ltx_cli.modes.filter import _term_font_args, render_text_chunk
+from ltx_cli.modes.filter import render_text_chunk
 from ltx_cli.render_client import RemoteRenderer, RenderedGlyph, RenderSpec, spec_key
 from ltx_cli.scanner import (
     FencedDiagramSpan,
@@ -33,15 +33,13 @@ from ltx_cli.scanner import (
     scan_fenced_diagrams,
     scan_math,
 )
-from ltx_cli.terminal import TermMetrics, active_fg_sgr, kitty_image_seq, strip_ansi_with_map
+from ltx_cli.terminal import TermMetrics, active_fg_sgr, get_term_metrics, kitty_image_seq, strip_ansi_with_map
 from ltx_cli.theme import ansi_fg, load_theme
 
 _SGR_NOBG_CODE = r"(?:0|1|2|3|4|9|22|23|24|29|3[0-9]|9[0-7]|38;5;\d+|38;2;\d+;\d+;\d+)"
 _TRAILING_ANSI_SPACE_RE = re.compile(
     rf"(?:\x1b\[(?:{_SGR_NOBG_CODE}(?:;{_SGR_NOBG_CODE})*)?m|[ \t])+$"
 )
-_ANSI_BG_SET_RE = re.compile(r"(?:^|;)(?:4[0-7]|48;|10[0-7])")
-_ANSI_BG_CLR_RE = re.compile(r"(?:^|;)(?:0|49)(?:;|$)")
 _LEADING_HR_RE = re.compile(r"^([ \t]*)---+[ \t]*(\r?\n|$)")
 _TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{1,}:?(?:\s*\|\s*:?-{1,}:?)*\s*\|?\s*$")
 _TOKEN_PREFIX_CANDIDATES: tuple[str, ...] = ("LTX", "QTX", "ZTX", "XTX", "VTX", "KTX")
@@ -80,15 +78,51 @@ def _pick_token_prefix(text: str) -> str:
 
 
 def _has_open_bg(text: str) -> bool:
+    """Return True if an ANSI background color SGR is active at the end of `text`."""
     bg_on = False
-    for m in re.finditer(r"\x1b\[([0-9;]*)m", text):
+    for m in re.finditer(r"\x1b\[([0-9;:]*)m", text):
         p = m.group(1)
         if not p:
             bg_on = False
-        elif _ANSI_BG_SET_RE.search(p):
-            bg_on = True
-        elif _ANSI_BG_CLR_RE.search(p):
-            bg_on = False
+            continue
+        tokens = p.split(";")
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if ":" in tok:
+                try:
+                    head = int(tok.split(":", 1)[0] or "0")
+                except ValueError:
+                    i += 1
+                    continue
+                if head == 48:
+                    bg_on = True
+                i += 1
+                continue
+            try:
+                code = int(tok or "0")
+            except ValueError:
+                i += 1
+                continue
+            if code in (0, 49):
+                bg_on = False
+            elif 40 <= code <= 47 or 100 <= code <= 107:
+                bg_on = True
+            elif code in (38, 48) and i + 1 < len(tokens):
+                try:
+                    mode = int(tokens[i + 1])
+                except ValueError:
+                    i += 1
+                    continue
+                if mode == 5 and i + 2 < len(tokens):
+                    if code == 48:
+                        bg_on = True
+                    i += 2
+                elif mode == 2 and i + 4 < len(tokens):
+                    if code == 48:
+                        bg_on = True
+                    i += 4
+            i += 1
     return bg_on
 
 
@@ -282,9 +316,10 @@ def _mask_spans(
     wrap_w: int,
     *,
     need_render: bool,
-    diag_errors: list[str] | None = None,
+    diag_errors: list[tuple[str, str]] | None = None,
     fenced_typst: list[FencedDiagramSpan] = (),  # type: ignore[assignment]
     base_dir: Path | None = None,
+    theme: dict[str, str] | None = None,
 ) -> tuple[str, dict[str, _TokenRep]]:
     pfx = _pick_token_prefix(text)
     use_pua = not any(_PUA_TOK_BASE <= ord(ch) <= _PUA_TOK_END for ch in text)
@@ -297,26 +332,56 @@ def _mask_spans(
     raw_diag_math: list[tuple[int, MathSpan]] = []
     typst_math: list[tuple[int, MathSpan, object]] = []
     typst_fenced: list[tuple[int, FencedDiagramSpan, object]] = []
-    if renderer.typst_mode:
-        from ltx_cli.typst import TypstSpec, extract_typst_preamble, find_project_preamble, render_typst_batch, typst_spec_key
-        import hashlib as _hl
+    typ_pre = ""
+    typ_pre_hash = "default"
+    if renderer.typst_mode or fenced_typst:
+        from ltx_cli.typst import (
+            TypstSpec,
+            render_typst_batch,
+            resolve_typst_preamble,
+            typst_spec_key,
+            typst_theme_sig,
+        )
 
-        _typ_pre_str = "\n".join(p for p in (find_project_preamble(base_dir, "preamble.typ"), extract_typst_preamble(text)) if p)
-        _typ_pre_hash = _hl.sha256(_typ_pre_str.encode("utf-8")).hexdigest()[:16] if _typ_pre_str else "default"
-        for idx, sp in enumerate(math_spans):
-            typst_math.append((
-                idx,
-                sp,
-                TypstSpec(
-                    expr=sp.expr,
-                    display=sp.display,
-                    dpi=display_dpi if sp.display else inline_dpi,
-                    fg=renderer.fg,
-                    is_snippet=False,
-                    preamble_hash=_typ_pre_hash,
-                ),
-            ))
-    else:
+        typ_pre, typ_pre_hash = resolve_typst_preamble(
+            base_dir,
+            text,
+            extra_preamble=renderer.typst_preamble,
+            extract_local=renderer.typst_mode,
+        )
+        if renderer.typst_mode:
+            for idx, sp in enumerate(math_spans):
+                typst_math.append((
+                    idx,
+                    sp,
+                    TypstSpec(
+                        expr=sp.expr,
+                        display=sp.display,
+                        dpi=display_dpi if sp.display else inline_dpi,
+                        fg=renderer.fg,
+                        is_snippet=False,
+                        preamble_hash=typ_pre_hash,
+                    ),
+                ))
+        if fenced_typst:
+            tsig = typst_theme_sig(theme)
+            rsig = str(base_dir.resolve()) if base_dir is not None else ""
+            for t_idx, diag in enumerate(fenced_typst):
+                typst_fenced.append((
+                    t_idx,
+                    diag,
+                    TypstSpec(
+                        expr=diag.code,
+                        display=True,
+                        dpi=display_dpi,
+                        fg=renderer.fg,
+                        is_snippet=True,
+                        preamble_hash=typ_pre_hash,
+                        theme_sig=tsig,
+                        root_sig=rsig,
+                    ),
+                ))
+    if not renderer.typst_mode:
         for idx, sp in enumerate(math_spans):
             if is_diagram_expr(sp.expr, sp.is_env):
                 raw_diag_math.append((idx, sp))
@@ -333,22 +398,6 @@ def _mask_spans(
                         preamble_hash=renderer.preamble_hash,
                     ),
                 ))
-
-    if fenced_typst:
-        from ltx_cli.typst import TypstSpec, render_typst_batch, typst_spec_key
-
-        for t_idx, diag in enumerate(fenced_typst):
-            typst_fenced.append((
-                t_idx,
-                diag,
-                TypstSpec(
-                    expr=diag.code,
-                    display=True,
-                    dpi=display_dpi,
-                    fg=renderer.fg,
-                    is_snippet=True,
-                ),
-            ))
 
     glyphs: dict[str, RenderedGlyph] = {}
     tikz_glyphs: dict[int, list[RenderedGlyph]] = {}
@@ -368,16 +417,11 @@ def _mask_spans(
             tikz_glyphs, tikz_errs = renderer.render_tikz_batch(tikz_items, bg=bg_hex, card=False)
         all_typst = [ts for _, _, ts in typst_math] + [ts for _, _, ts in typst_fenced]
         if all_typst:
-            from ltx_cli.typst import extract_typst_preamble, find_project_preamble
-
-            typ_pre_parts = [find_project_preamble(base_dir, "preamble.typ")]
-            if renderer.typst_mode:
-                typ_pre_parts.append(extract_typst_preamble(text))
-            typ_pre = "\n".join(p for p in typ_pre_parts if p)
             typst_glyphs, typst_errs = render_typst_batch(
                 all_typst,  # type: ignore[arg-type]
                 preamble=typ_pre,
                 no_cache=renderer.no_cache,
+                theme=theme,
                 base_dir=base_dir,
             )
 
@@ -393,8 +437,8 @@ def _mask_spans(
         pad = max(0, eff_ic - len(base) - 1)
         return f"{base}{'Q' * pad}Z"
 
-    # 1. Regular LaTeX math spans
-    for idx, sp, spec in regular_math:
+    def _add_math_mask(idx: int, sp: MathSpan, glyph: RenderedGlyph | None, spec: RenderSpec | None) -> None:
+        nonlocal order
         raw_span = text[sp.start : sp.end]
         tbl_cap = _table_inline_cap(sp.start, table_ranges, wrap_w)
         if not need_render:
@@ -408,11 +452,10 @@ def _mask_spans(
                 replacements[token] = _TokenRep(raw_span, False, max(1, len(raw_span)), 1, None, 1.0, raw_span)
                 edits.append((sp.start, sp.end, order, token))
             order += 1
-            continue
+            return
 
-        glyph = glyphs.get(spec_key(spec))
         if glyph is None:
-            continue
+            return
         eff_w = renderer.weight
         if sp.display and tbl_cap is None:
             token = f"{pfx}DP{idx}Z"
@@ -428,6 +471,7 @@ def _mask_spans(
                     glyph, tm, bg_hex=bg_hex, baseline_ratio=renderer.baseline_ratio, weight=eff_w,
                     allow_promote=not in_table,
                     max_cols=eff_cap if in_table else None,
+                    indent=indent, center=center,
                 )
                 if not promoted and not in_table and ic > eff_cap:
                     png, ic, ir = layout_display_glyph(
@@ -456,72 +500,23 @@ def _mask_spans(
                 edits.append((sp.start, sp.end, order, token))
         order += 1
 
+    # 1. Regular LaTeX math spans
+    for idx, sp, spec in regular_math:
+        glyph = glyphs.get(spec_key(spec)) if need_render else None
+        _add_math_mask(idx, sp, glyph, spec)
+
     # 1b. Typst math spans (when renderer.typst_mode is enabled)
     for idx, sp, tspec in typst_math:
-        raw_span = text[sp.start : sp.end]
-        tbl_cap = _table_inline_cap(sp.start, table_ranges, wrap_w)
-        if not need_render:
-            if sp.display and tbl_cap is None:
-                token = f"{pfx}DP{idx}Z"
-                replacements[token] = _TokenRep(raw_span, True, len(raw_span), 1, None, 1.0, raw_span)
-                edits.append((sp.start, sp.end, order, f"\n\n{token}\n\n"))
-            else:
-                cap = tbl_cap if tbl_cap is not None else max_inline_cols
-                token = _make_inline_token(idx, max(1, len(raw_span)), width_cap=cap)
-                replacements[token] = _TokenRep(raw_span, False, max(1, len(raw_span)), 1, None, 1.0, raw_span)
-                edits.append((sp.start, sp.end, order, token))
-            order += 1
-            continue
-
-        tkey = typst_spec_key(tspec)  # type: ignore[arg-type]
-        t_list = typst_glyphs.get(tkey)
-        if not t_list:
-            if diag_errors is not None and tkey in typst_errs:
-                diag_errors.append(typst_errs[tkey])
-            continue
-        glyph = t_list[0]
-        eff_w = renderer.weight
-        if sp.display and tbl_cap is None:
-            token = f"{pfx}DP{idx}Z"
-            replacements[token] = _make_display_token_rep(glyph, tm, bg_hex, indent, center, eff_w, raw_span)
-            es, ee = _expand_emphasis_for_display(text, sp.start, sp.end)
-            edits.append((es, ee, order, f"\n\n{token}\n\n"))
-        else:
-            in_table = tbl_cap is not None
-            eff_cap = tbl_cap if tbl_cap is not None else max_inline_cols
-            png: bytes | None = None
-            if tm.is_kitty:
-                png, ic, ir, promoted = layout_inline_glyph(
-                    glyph, tm, bg_hex=bg_hex, baseline_ratio=renderer.baseline_ratio, weight=eff_w,
-                    allow_promote=not in_table,
-                    max_cols=eff_cap if in_table else None,
-                )
-                if not promoted and not in_table and ic > eff_cap:
-                    png, ic, ir = layout_display_glyph(
-                        glyph, tm, bg_hex=bg_hex, indent=0 if center else indent, weight=eff_w,
-                    )
-                    promoted = True
-                seq = raw_span
-            else:
-                ic, ir, promoted = measure_glyph_cells(
-                    glyph, tm, display=False, indent=indent, center=center,
-                    allow_promote=not in_table,
-                    max_cols=eff_cap if in_table else None,
-                )
-                if not promoted and not in_table and ic > eff_cap:
-                    ic, ir, _ = measure_glyph_cells(glyph, tm, display=True, indent=indent, center=center)
-                    promoted = True
-                seq = raw_span
-            if promoted:
-                token = f"{pfx}DP{idx}Z"
-                replacements[token] = _TokenRep(seq, True, ic, ir, glyph, eff_w, raw_span, png=png)
-                es, ee = _expand_emphasis_for_display(text, sp.start, sp.end)
-                edits.append((es, ee, order, f"\n\n{token}\n\n"))
-            else:
-                token = _make_inline_token(idx, ic, width_cap=eff_cap)
-                replacements[token] = _TokenRep(seq, False, ic, ir, glyph, eff_w, raw_span, png=png)
-                edits.append((sp.start, sp.end, order, token))
-        order += 1
+        glyph = None
+        if need_render:
+            tkey = typst_spec_key(tspec)  # type: ignore[arg-type]
+            t_list = typst_glyphs.get(tkey)
+            if not t_list:
+                if diag_errors is not None and tkey in typst_errs:
+                    diag_errors.append(("typst", typst_errs[tkey]))
+                continue
+            glyph = t_list[0]
+        _add_math_mask(idx, sp, glyph, None)
 
     # 2. Raw TikZ/diagram environments (outside code fences), compiled via internal `tikz`
     for ti, (idx, sp) in enumerate(raw_diag_math):
@@ -535,7 +530,7 @@ def _mask_spans(
         d_glyphs = tikz_glyphs.get(ti)
         if not d_glyphs:
             if diag_errors is not None and ti in tikz_errs:
-                diag_errors.append(tikz_errs[ti])
+                diag_errors.append(("tikz", tikz_errs[ti]))
             continue
         tokens: list[str] = []
         for gi, glyph in enumerate(d_glyphs):
@@ -557,7 +552,7 @@ def _mask_spans(
             d_glyphs = tikz_glyphs.get(ti)
             if not d_glyphs:
                 if diag_errors is not None and ti in tikz_errs:
-                    diag_errors.append(tikz_errs[ti])
+                    diag_errors.append(("tikz", tikz_errs[ti]))
                 continue
             tokens = []
             for gi, glyph in enumerate(d_glyphs):
@@ -581,7 +576,7 @@ def _mask_spans(
             t_glyphs = typst_glyphs.get(tkey)
             if not t_glyphs:
                 if diag_errors is not None and tkey in typst_errs:
-                    diag_errors.append(typst_errs[tkey])
+                    diag_errors.append(("typst", typst_errs[tkey]))
                 continue
             tokens = []
             for gi, glyph in enumerate(t_glyphs):
@@ -913,7 +908,7 @@ def render_markdown(
             collector.extend(_styled_to_rows(clean_lines, {}, bg_hex, indent, center))
         return "\n".join(clean_lines) + "\n"
 
-    diag_errors: list[str] = []
+    diag_errors: list[tuple[str, str]] = []
     masked_text, replacements = _mask_spans(
         text,
         math_spans,
@@ -931,14 +926,15 @@ def render_markdown(
         diag_errors=diag_errors if report_diagram_errors else None,
         fenced_typst=fenced_typst,
         base_dir=base_dir,
+        theme=theme,
     )
 
     if report_diagram_errors and diag_errors:
         pal = theme or load_theme()
         dim = ansi_fg(pal.get("FG_DARK", "#7d8b82"))
-        for err in diag_errors:
+        for kind_lbl, err in diag_errors:
             first_ln = err.splitlines()[0] if err else "compile failed"
-            sys.stderr.write(f"{dim}ltx tikz: {first_ln}\x1b[0m\n")
+            sys.stderr.write(f"{dim}ltx {kind_lbl}: {first_ln}\x1b[0m\n")
 
     styled = _style_body(masked_text)
     clean_lines = _clean_styled_lines(styled)
@@ -973,6 +969,8 @@ def run_markdown(
     watch: bool = False,
     pager: bool = False,
     out_path: Path | None = None,
+    scale: float = 1.0,
+    explicit_dpi: int | None = None,
 ) -> int:
     import time
 
@@ -980,7 +978,13 @@ def run_markdown(
     base_dir: Path | None = None
     is_typ_file = False
     if inputs and list(inputs) != ["-"]:
+        chunks: list[str] = []
+        has_stdin = False
         for fp in inputs:
+            if fp == "-":
+                has_stdin = True
+                chunks.append(sys.stdin.read())
+                continue
             pth = Path(fp)
             if not pth.is_file():
                 sys.stderr.write(f"{prog}: {fp}: No such file\n")
@@ -988,69 +992,85 @@ def run_markdown(
             if base_dir is None:
                 base_dir = pth.resolve().parent
             file_paths.append(pth)
-        is_typ_file = all(p.suffix.lower() == ".typ" for p in file_paths)
-        content = "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in file_paths)
+            try:
+                chunks.append(pth.read_text(encoding="utf-8", errors="replace"))
+            except OSError as exc:
+                sys.stderr.write(f"{prog}: {fp}: {exc}\n")
+                return 1
+        is_typ_file = bool(file_paths) and not has_stdin and all(p.suffix.lower() == ".typ" for p in file_paths)
+        content = "\n".join(chunks)
     else:
         content = sys.stdin.read()
 
     # Export .typ note straight to printable PDF when `-o note.pdf` is passed.
-    if out_path is not None and out_path.suffix.lower() == ".pdf" and is_typ_file and len(file_paths) == 1:
-        from ltx_cli.typst import compile_typst_pdf
+    if out_path is not None and out_path.suffix.lower() == ".pdf":
+        if is_typ_file and len(file_paths) == 1:
+            from ltx_cli.typst import compile_typst_pdf
 
-        ok, err = compile_typst_pdf(file_paths[0], out_path, root=base_dir)
-        if not ok:
-            sys.stderr.write(f"{prog}: {err}\n")
-            return 1
-        sys.stderr.write(f"Saved {out_path}\n")
-        return 0
+            ok, err = compile_typst_pdf(file_paths[0], out_path, root=base_dir)
+            if not ok:
+                sys.stderr.write(f"{prog}: {err}\n")
+                return 1
+            sys.stderr.write(f"Saved {out_path}\n")
+            return 0
+        sys.stderr.write(f"{prog}: PDF export (-o {out_path}) is only supported for a single .typ file\n")
+        return 1
 
     r_use = renderer.with_typst(True) if is_typ_file else renderer
+    pal = theme if theme is not None else load_theme()
+
+    def _dpis_for(cur_tm: TermMetrics) -> tuple[int, int]:
+        if explicit_dpi is not None:
+            return explicit_dpi, explicit_dpi
+        return r_use.optical.inline_dpi(cur_tm.ch, scale), r_use.optical.display_dpi(cur_tm.ch, scale)
 
     if pager and sys.stdout.isatty():
         from ltx_cli.modes.pager import run_pager
 
         title = file_paths[0].name if file_paths else "ltx"
-        return run_pager(
-            lambda cur_tm: render_markdown(
-                content, r_use, cur_tm, inline_dpi, display_dpi, bg_hex, indent, center, width,
-                base_dir=base_dir, theme=theme, use_placeholders=True, typst_doc=is_typ_file,
-            ),
-            tm, theme or load_theme(), title=title,
-        )
 
-    def _emit_once(text_now: str, *, clear: bool) -> int:
+        def _render_page(cur_tm: TermMetrics) -> str:
+            in_d, disp_d = _dpis_for(cur_tm)
+            return render_markdown(
+                content, r_use, cur_tm, in_d, disp_d, bg_hex, indent, center, width,
+                base_dir=base_dir, render_fenced_math=True, theme=pal,
+                use_placeholders=True, typst_doc=is_typ_file,
+            )
+
+        return run_pager(_render_page, tm, pal, title=title)
+
+    def _emit_once(text_now: str, cur_tm: TermMetrics, *, clear: bool) -> int:
+        need_scene = bool(copy or out_path)
         scene = DocumentScene()
+        in_d, disp_d = _dpis_for(cur_tm) if clear else (inline_dpi, display_dpi)
         rendered = render_markdown(
-            text_now, r_use, tm, inline_dpi, display_dpi, bg_hex, indent, center, width,
-            collector=scene.items if copy else None,
+            text_now, r_use, cur_tm, in_d, disp_d, bg_hex, indent, center, width,
+            collector=scene.items if need_scene else None,
             base_dir=base_dir,
-            theme=theme,
+            render_fenced_math=True,
+            theme=pal,
             typst_doc=is_typ_file,
         )
+        had_err = False
+        if need_scene:
+            had_err = export_scene(
+                prog, scene, cur_tm, pal, fg=r_use.fg, bg_hex=bg_hex, card=card,
+                renderer=r_use, out_path=out_path, copy=copy,
+            )
+            if out_path is not None:
+                return 1 if had_err else 0
         if clear:
+            if cur_tm.is_kitty:
+                sys.stdout.write("\x1b_Ga=d,d=a,q=2\x1b\\")
             sys.stdout.write("\x1b[2J\x1b[3J\x1b[H")
         sys.stdout.write(rendered)
         sys.stdout.flush()
-        if copy:
-            pal = theme if theme is not None else load_theme()
-            font_path, cell_pct = _term_font_args(r_use)
-            ok, msg = copy_scene_to_clipboard(
-                scene, tm, pal, fg=r_use.fg, bg_hex=bg_hex, card=card,
-                baseline_ratio=r_use.baseline_ratio,
-                term_font_path=font_path, cell_height_pct=cell_pct,
-                renderer=r_use,
-            )
-            if ok:
-                sys.stderr.write(f"{msg}\n")
-            else:
-                sys.stderr.write(f"{prog}: {msg}\n")
-                return 1
-        return 0
+        return 1 if had_err else 0
 
     if watch and file_paths:
+        force_kitty = tm.is_kitty
         mtimes = {p: p.stat().st_mtime_ns for p in file_paths}
-        _emit_once(content, clear=True)
-        pal = theme or load_theme()
+        _emit_once(content, tm, clear=True)
         dim = ansi_fg(pal.get("FG_DARK", "#7d8b82"))
         sys.stderr.write(f"{dim}Watching {', '.join(p.name for p in file_paths)}… (Ctrl+C to stop)\x1b[0m\n")
         try:
@@ -1066,9 +1086,12 @@ def run_markdown(
                         mtimes[p] = mt
                         changed = True
                 if changed:
-                    new_content = "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in file_paths)
-                    _emit_once(new_content, clear=True)
+                    try:
+                        new_content = "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in file_paths)
+                    except OSError:
+                        continue
+                    _emit_once(new_content, get_term_metrics(force_kitty=force_kitty), clear=True)
         except KeyboardInterrupt:
             return 0
 
-    return _emit_once(content, clear=False)
+    return _emit_once(content, tm, clear=False)

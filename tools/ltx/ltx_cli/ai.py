@@ -258,6 +258,9 @@ class _ProcStream:
         with self._stderr_lock:
             self.stderr_lines.clear()
 
+    def join_stderr(self, timeout: float = 0.5) -> None:
+        self._err_thread.join(timeout=timeout)
+
 
 class _StatusSpinner:
     """Lightweight single-line TTY spinner cleared cleanly before rendering output."""
@@ -338,14 +341,91 @@ def _extract_codex_text(item: dict[str, Any]) -> str:
     return ""
 
 
+@dataclass
+class _AgyParseState:
+    conv_id: str | None = None
+    got_result: bool = False
+    final_text: str | None = None
+    err_msg: str | None = None
+    duration: float = 0.0
+    deltas: list[str] | None = None
+
+    def __post_init__(self) -> None:
+        if self.deltas is None:
+            self.deltas = []
+
+
+def _handle_agy_event(
+    ev: dict[str, Any],
+    st: _AgyParseState,
+    notify: Callable[[str], None],
+    *,
+    allow_flat_response: bool = False,
+) -> bool:
+    """Update `_AgyParseState` from one parsed agy JSON event; return True on terminal result."""
+    ev_name = ev.get("event")
+    cid = ev.get("conversation_id")
+    if isinstance(cid, str) and cid:
+        st.conv_id = cid
+
+    if ev_name == "step_update":
+        su = ev.get("step_update")
+        if isinstance(su, dict):
+            scid = su.get("conversation_id")
+            if isinstance(scid, str) and scid:
+                st.conv_id = scid
+            stype = su.get("step_type")
+            if stype == "tool":
+                tname = su.get("tool_name")
+                if isinstance(tname, str) and tname:
+                    notify(tname)
+            elif stype == "agent_response":
+                td = su.get("text_delta")
+                if isinstance(td, str) and td:
+                    assert st.deltas is not None
+                    st.deltas.append(td)
+                    notify("responding")
+    elif ev_name == "result":
+        st.got_result = True
+        res = ev.get("result")
+        if isinstance(res, dict):
+            rcid = res.get("conversation_id")
+            if isinstance(rcid, str) and rcid:
+                st.conv_id = rcid
+            if isinstance(res.get("duration_seconds"), (int, float)):
+                st.duration = float(res["duration_seconds"])
+            resp = res.get("response")
+            if isinstance(resp, str):
+                st.final_text = resp
+            status = str(res.get("status") or "SUCCESS").upper()
+            res_err = res.get("error")
+            if status != "SUCCESS" or res_err:
+                st.err_msg = str(res_err or f"agy exited with status {status}")
+        return True
+    elif allow_flat_response and "response" in ev:
+        # Single-object `--output-format json` fallback
+        if isinstance(ev.get("response"), str):
+            st.final_text = ev["response"]
+        if ev.get("error"):
+            st.err_msg = str(ev["error"])
+    return False
+
+
 class AiSession:
     """Manages multi-turn conversations across `agy` and other CLI agent tools."""
 
-    def __init__(self, spec: AiToolSpec, *, include_instructions: bool | None = None) -> None:
+    def __init__(
+        self,
+        spec: AiToolSpec,
+        *,
+        include_instructions: bool | None = None,
+        system_instructions: str = LTX_AI_SYSTEM_INSTRUCTIONS,
+    ) -> None:
         self.spec = spec
         self.session_id: str | None = None
         self.continue_last: bool = False
         self.turns: int = 0
+        self.system_instructions: str = system_instructions
         if include_instructions is None:
             disabled = os.environ.get("LTX_AI_NO_INSTRUCTIONS", "").strip().lower() in ("1", "true", "yes")
             self.include_instructions = not disabled
@@ -364,7 +444,6 @@ class AiSession:
         self.continue_last = False
         self.turns = 0
         self._instructions_sent = False
-        self.system_instructions: str = LTX_AI_SYSTEM_INSTRUCTIONS
 
     def reset(self) -> None:
         """Start a fresh conversation."""
@@ -373,7 +452,6 @@ class AiSession:
         self.continue_last = False
         self.turns = 0
         self._instructions_sent = False
-        self.system_instructions: str = LTX_AI_SYSTEM_INSTRUCTIONS
 
     def set_continue(self) -> None:
         """Continue the agent's most recent conversation on the next turn."""
@@ -381,7 +459,6 @@ class AiSession:
         self.session_id = None
         self.continue_last = True
         self._instructions_sent = False
-        self.system_instructions: str = LTX_AI_SYSTEM_INSTRUCTIONS
 
     def set_session_id(self, session_id: str) -> None:
         """Resume a specific conversation/session ID on the next turn."""
@@ -389,7 +466,6 @@ class AiSession:
         self.session_id = session_id.strip() or None
         self.continue_last = False
         self._instructions_sent = False
-        self.system_instructions: str = LTX_AI_SYSTEM_INSTRUCTIONS
 
     def _prepare_prompt(self, prompt: str) -> tuple[str, bool]:
         """Inject `ltx` AI mode instructions when needed. Returns (effective_prompt, injected)."""
@@ -553,13 +629,8 @@ class AiSession:
             self._close_agy_proc()
             return AiReply(text="", error=f"failed writing to {self.spec.display_name}: {exc}")
 
-        deltas: list[str] = []
         raw_lines: list[str] = []
-        conv_id: str | None = self.session_id
-        got_result = False
-        final_text = ""
-        err_msg: str | None = None
-        duration = 0.0
+        agy_st = _AgyParseState(conv_id=self.session_id)
 
         try:
             while True:
@@ -581,51 +652,15 @@ class AiSession:
                     continue
                 if not isinstance(ev, dict):
                     continue
-
-                ev_name = ev.get("event")
-                cid = ev.get("conversation_id")
-                if isinstance(cid, str) and cid:
-                    conv_id = cid
-
-                if ev_name == "step_update":
-                    su = ev.get("step_update")
-                    if isinstance(su, dict):
-                        scid = su.get("conversation_id")
-                        if isinstance(scid, str) and scid:
-                            conv_id = scid
-                        stype = su.get("step_type")
-                        if stype == "tool":
-                            tname = su.get("tool_name")
-                            if isinstance(tname, str) and tname:
-                                notify(tname)
-                        elif stype == "agent_response":
-                            td = su.get("text_delta")
-                            if isinstance(td, str) and td:
-                                deltas.append(td)
-                                notify("responding")
-                elif ev_name == "result":
-                    got_result = True
-                    res = ev.get("result")
-                    if isinstance(res, dict):
-                        rcid = res.get("conversation_id")
-                        if isinstance(rcid, str) and rcid:
-                            conv_id = rcid
-                        if isinstance(res.get("duration_seconds"), (int, float)):
-                            duration = float(res["duration_seconds"])
-                        resp = res.get("response")
-                        if isinstance(resp, str):
-                            final_text = resp
-                        status = str(res.get("status") or "SUCCESS").upper()
-                        res_err = res.get("error")
-                        if status != "SUCCESS" or res_err:
-                            err_msg = str(res_err or f"agy exited with status {status}")
+                if _handle_agy_event(ev, agy_st, notify):
                     break
         except KeyboardInterrupt:
             _stop_process(stream.proc)
             self._agy_stream = None
-            return AiReply(text="", canceled=True, session_id=conv_id)
+            return AiReply(text="", canceled=True, session_id=agy_st.conv_id)
 
-        if not got_result:
+        assert agy_st.deltas is not None
+        if not agy_st.got_result:
             rc = stream.proc.poll()
             if rc is None:
                 try:
@@ -633,19 +668,20 @@ class AiSession:
                 except subprocess.TimeoutExpired:
                     _stop_process(stream.proc)
                     rc = stream.proc.poll()
+            stream.join_stderr()
             self._agy_stream = None
-            text = "".join(deltas) or "".join(raw_lines)
+            text = "".join(agy_st.deltas) or "".join(raw_lines)
             if text.strip() and rc == 0:
-                return AiReply(text=text, session_id=conv_id)
+                return AiReply(text=text, session_id=agy_st.conv_id)
             detail = stream.recent_stderr()
             return AiReply(
                 text=text,
                 error=detail or f"{self.spec.display_name} exited unexpectedly (code {rc})",
-                session_id=conv_id,
+                session_id=agy_st.conv_id,
             )
 
-        text = final_text or "".join(deltas)
-        return AiReply(text=text, error=err_msg, session_id=conv_id, duration_seconds=duration)
+        text = (agy_st.final_text or "") or "".join(agy_st.deltas)
+        return AiReply(text=text, error=agy_st.err_msg, session_id=agy_st.conv_id, duration_seconds=agy_st.duration)
 
     def _ask_agy_oneshot(
         self,
@@ -726,6 +762,8 @@ class AiSession:
         if not _has_flag(self.spec.extra_args, "--json"):
             cmd.append("--json")
         cmd.extend(self.spec.extra_args)
+        if prompt.startswith("-"):
+            cmd.append("--")
         cmd.append(prompt)
         return self._run_oneshot_stream(cmd, parser="codex", spinner=spinner, notify=notify)
 
@@ -746,6 +784,8 @@ class AiSession:
         elif self.continue_last:
             cmd.append("--continue")
         cmd.extend(self.spec.extra_args)
+        if prompt.startswith("-"):
+            cmd.append("--")
         cmd.append(prompt)
         return self._run_oneshot_stream(cmd, parser="opencode", spinner=spinner, notify=notify)
 
@@ -828,37 +868,14 @@ class AiSession:
                 saw_json = True
 
                 if parser == "agy":
-                    ev_name = ev.get("event")
-                    if isinstance(ev.get("conversation_id"), str) and ev["conversation_id"]:
-                        sid = ev["conversation_id"]
-                    if ev_name == "step_update":
-                        su = ev.get("step_update")
-                        if isinstance(su, dict):
-                            if isinstance(su.get("conversation_id"), str) and su["conversation_id"]:
-                                sid = su["conversation_id"]
-                            if su.get("step_type") == "tool" and isinstance(su.get("tool_name"), str):
-                                notify(su["tool_name"])
-                            elif su.get("step_type") == "agent_response" and isinstance(su.get("text_delta"), str):
-                                deltas.append(su["text_delta"])
-                                notify("responding")
-                    elif ev_name == "result":
-                        res = ev.get("result")
-                        if isinstance(res, dict):
-                            if isinstance(res.get("conversation_id"), str) and res["conversation_id"]:
-                                sid = res["conversation_id"]
-                            if isinstance(res.get("duration_seconds"), (int, float)):
-                                duration = float(res["duration_seconds"])
-                            if isinstance(res.get("response"), str):
-                                final_text = res["response"]
-                            status = str(res.get("status") or "SUCCESS").upper()
-                            if status != "SUCCESS" or res.get("error"):
-                                err_msg = str(res.get("error") or f"agy exited with status {status}")
-                    elif "response" in ev:
-                        # Single-object `--output-format json` fallback
-                        if isinstance(ev.get("response"), str):
-                            final_text = ev["response"]
-                        if ev.get("error"):
-                            err_msg = str(ev["error"])
+                    agy_st = _AgyParseState(
+                        conv_id=sid, final_text=final_text, err_msg=err_msg, duration=duration, deltas=deltas,
+                    )
+                    _handle_agy_event(ev, agy_st, notify, allow_flat_response=True)
+                    sid = agy_st.conv_id
+                    final_text = agy_st.final_text
+                    err_msg = agy_st.err_msg
+                    duration = agy_st.duration
 
                 elif parser == "claude":
                     if isinstance(ev.get("session_id"), str) and ev["session_id"]:
@@ -949,6 +966,7 @@ class AiSession:
             return AiReply(text="", canceled=True, session_id=sid)
 
         rc = proc.wait()
+        stream.join_stderr()
         if parser in ("text", "agy_text") or not saw_json:
             text = "".join(raw_lines)
         else:

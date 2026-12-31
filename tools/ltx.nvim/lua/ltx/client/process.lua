@@ -16,7 +16,6 @@ local M = {}
 ---@field proc? vim.SystemObj
 ---@field state "stopped"|"ready"
 ---@field next_id integer
----@field stdout_buf string
 ---@field stderr_lines string[]
 ---@field pending table<integer, LtxPending>
 
@@ -94,7 +93,7 @@ function M.resolve_cmd(kind)
 end
 
 ---@param name string
----@param kind "latex"|"tikz"|"shared"
+---@param kind "latex"|"tikz"|"typst"|"shared"
 ---@return LtxWorker
 local function new_worker(name, kind)
   return {
@@ -103,7 +102,6 @@ local function new_worker(name, kind)
     proc = nil,
     state = "stopped",
     next_id = 0,
-    stdout_buf = "",
     stderr_lines = {},
     pending = {},
   }
@@ -160,6 +158,8 @@ local function write_msg(w, payload)
   end)
 end
 
+local stop_worker ---@type fun(w: LtxWorker)
+
 ---@param w LtxWorker
 ---@param op string
 ---@param args table
@@ -190,6 +190,7 @@ local function send_request(w, op, args, cb)
     local item = w.pending[id]
     w.pending[id] = nil
     util.close_timer(timer)
+    stop_worker(w)
     if item then
       vim.schedule(function()
         item.cb(("failed to write request to %s worker"):format(w.name), nil)
@@ -255,30 +256,30 @@ local function start_worker(w)
     return false, err
   end
 
-  w.stdout_buf = ""
   w.stderr_lines = {}
 
   local started_proc = nil ---@type vim.SystemObj?
+  local stdout_buf = ""
   local ok, obj_or_err = pcall(vim.system, cmd, {
     stdin = true,
     text = false,
     stdout = function(err, data)
-      if err or not data then
+      if err or not data or w.proc ~= started_proc then
         return
       end
-      w.stdout_buf = w.stdout_buf .. data
+      stdout_buf = stdout_buf .. data
       while true do
-        local nl = w.stdout_buf:find("\n", 1, true)
+        local nl = stdout_buf:find("\n", 1, true)
         if not nl then
           break
         end
-        local line = w.stdout_buf:sub(1, nl - 1)
-        w.stdout_buf = w.stdout_buf:sub(nl + 1)
+        local line = stdout_buf:sub(1, nl - 1)
+        stdout_buf = stdout_buf:sub(nl + 1)
         handle_line(w, line)
       end
     end,
     stderr = function(_, data)
-      if not data then
+      if not data or w.proc ~= started_proc then
         return
       end
       for _, line in ipairs(vim.split(data, "\n", { plain = true })) do
@@ -298,7 +299,6 @@ local function start_worker(w)
       local detail = stderr_summary(w)
       w.proc = nil
       w.state = "stopped"
-      w.stdout_buf = ""
       local msg = ("%s worker exited (code %s)"):format(w.name, tostring(res and res.code or "?"))
       if detail and detail ~= "" then
         msg = msg .. ": " .. detail
@@ -321,12 +321,14 @@ local function start_worker(w)
 end
 
 ---@param w LtxWorker
-local function stop_worker(w)
+stop_worker = function(w)
   local old = w.proc
   w.proc = nil
   w.state = "stopped"
-  w.stdout_buf = ""
   if old and not old:is_closing() then
+    pcall(function()
+      old:write(nil)
+    end)
     pcall(function()
       old:kill("sigterm")
     end)
@@ -365,16 +367,6 @@ function M.request(op, args, cb)
     end
   end
   send_request(w, op, args, cb)
-end
-
----@return integer?
-function M.pid()
-  for _, w in ipairs({ workers.latex, workers.tikz, workers.typst, workers.shared }) do
-    if w.proc and not w.proc:is_closing() then
-      return w.proc.pid
-    end
-  end
-  return nil
 end
 
 function M.stop()

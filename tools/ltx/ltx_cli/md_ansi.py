@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
-import textwrap
 
-from ltx_cli.theme import ansi_fg, hex_to_rgb, is_dark_hex, load_theme
+from ltx_cli.constants import ANSI_RE, SGR_RE
+from ltx_cli.terminal import char_display_width, strip_ansi_with_map
+from ltx_cli.theme import build_ansi_palette
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)(?:\s+#+\s*)?$")
 _HR_RE = re.compile(r"^[ \t]{0,3}(?:(\*[ \t]*){3,}|(-[ \t]*){3,}|(_[ \t]*){3,})$")
@@ -21,16 +22,11 @@ _BOLD_ITALIC_RE = re.compile(r"\*\*\*(.+?)\*\*\*|___(.+?)___")
 _BOLD_RE = re.compile(r"\*\*(.+?)\*\*|(?<!\w)__(.+?)__(?!\w)")
 _ITALIC_RE = re.compile(r"(?<!\*)\*(?!\s)(.+?)(?<!\s)\*(?!\*)|(?<!\w)_(?!\s)(.+?)(?<!\s)_(?!\w)")
 _STRIKE_RE = re.compile(r"~~(.+?)~~")
-_ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;:]*m|\x1b\]8;[^\x07]*\x07")
-
-
-def _ansi_bg(h: str) -> str:
-    r, g, b = hex_to_rgb(h)
-    return f"\x1b[48;2;{r};{g};{b}m"
 
 
 def _visible_len(s: str) -> int:
-    return len(_ANSI_STRIP_RE.sub("", s))
+    plain, _ = strip_ansi_with_map(s)
+    return sum(char_display_width(ch) for ch in plain)
 
 
 def _style_inline(
@@ -40,8 +36,10 @@ def _style_inline(
     dim: str,
     code_sgr: str,
     rst: str,
+    restore_sgr: str = "",
 ) -> str:
     """Render inline Markdown emphasis, code spans, strikethrough, and links to ANSI."""
+    end_tok = f"{rst}{restore_sgr}"
     placeholders: dict[str, str] = {}
 
     def _stash(styled: str) -> str:
@@ -52,7 +50,7 @@ def _style_inline(
     # Protect inline code spans first so *, _, ~ inside code are untouched.
     def _rep_code(m: re.Match[str]) -> str:
         inner = m.group(2)
-        return _stash(f"{code_sgr} {inner} {rst}")
+        return _stash(f"{code_sgr} {inner} {end_tok}")
 
     out = _CODE_SPAN_RE.sub(_rep_code, text)
 
@@ -60,14 +58,14 @@ def _style_inline(
     def _rep_link(m: re.Match[str]) -> str:
         label, url = m.group(1), m.group(2)
         if label.strip() == url.strip():
-            return _stash(f"\x1b[4m{acc}{url}{rst}")
-        return _stash(f"\x1b[4m{acc}{label}{rst} {dim}({url}){rst}")
+            return _stash(f"\x1b[4m{acc}{url}{end_tok}")
+        return _stash(f"\x1b[4m{acc}{label}{end_tok} {dim}({url}){end_tok}")
 
     out = _LINK_RE.sub(_rep_link, out)
-    out = _BOLD_ITALIC_RE.sub(lambda m: f"\x1b[1;3m{m.group(1) or m.group(2)}\x1b[22;23m", out)
-    out = _BOLD_RE.sub(lambda m: f"\x1b[1m{m.group(1) or m.group(2)}\x1b[22m", out)
-    out = _ITALIC_RE.sub(lambda m: f"\x1b[3m{m.group(1) or m.group(2)}\x1b[23m", out)
-    out = _STRIKE_RE.sub(lambda m: f"\x1b[9m{m.group(1)}\x1b[29m", out)
+    out = _BOLD_ITALIC_RE.sub(lambda m: f"\x1b[1;3m{m.group(1) or m.group(2)}\x1b[22;23m{restore_sgr}", out)
+    out = _BOLD_RE.sub(lambda m: f"\x1b[1m{m.group(1) or m.group(2)}\x1b[22m{restore_sgr}", out)
+    out = _ITALIC_RE.sub(lambda m: f"\x1b[3m{m.group(1) or m.group(2)}\x1b[23m{restore_sgr}", out)
+    out = _STRIKE_RE.sub(lambda m: f"\x1b[9m{m.group(1)}\x1b[29m{restore_sgr}", out)
 
     for key, val in placeholders.items():
         out = out.replace(key, val)
@@ -122,6 +120,45 @@ def _render_table(
     return out
 
 
+def _split_ansi_words(styled: str) -> list[str]:
+    """Split ANSI-styled text into non-whitespace word tokens while keeping escapes attached."""
+    tokens: list[str] = []
+    cur: list[str] = []
+    pos = 0
+    n = len(styled)
+    while pos < n:
+        m = ANSI_RE.search(styled, pos)
+        text_end = m.start() if m else n
+        if text_end > pos:
+            for ch in styled[pos:text_end]:
+                if ch in (" ", "\t"):
+                    if cur:
+                        tokens.append("".join(cur))
+                        cur = []
+                else:
+                    cur.append(ch)
+        if m is None:
+            break
+        cur.append(m.group(0))
+        pos = m.end()
+    if cur:
+        tokens.append("".join(cur))
+    return tokens
+
+
+def _active_sgr_trail(text: str) -> str:
+    """Return SGR sequences since the last full reset so wrapped lines keep active styling."""
+    active: list[str] = []
+    for m in SGR_RE.finditer(text):
+        seq = m.group(0)
+        params = seq[2:-1]
+        if params in ("", "0"):
+            active.clear()
+        else:
+            active.append(seq)
+    return "".join(active)
+
+
 def _wrap_preserving_prefix(
     text: str,
     width: int,
@@ -132,18 +169,43 @@ def _wrap_preserving_prefix(
     dim: str,
     code_sgr: str,
     rst: str,
+    restore_sgr: str = "",
+    line_suffix: str = "",
 ) -> list[str]:
+    """Style inline Markdown before wrapping so multi-word spans stay intact across line breaks."""
     avail = max(20, width - max(_visible_len(first_prefix), _visible_len(sub_prefix)))
-    wrapped = textwrap.wrap(
-        text,
-        width=avail,
-        break_long_words=False,
-        break_on_hyphens=False,
-    ) or [""]
+    styled = _style_inline(
+        text, acc=acc, dim=dim, code_sgr=code_sgr, rst=rst, restore_sgr=restore_sgr,
+    )
+    words = _split_ansi_words(styled)
+    if not words:
+        return [first_prefix + line_suffix]
+
+    wrapped_chunks: list[str] = []
+    cur_parts: list[str] = []
+    cur_w = 0
+    for word in words:
+        ww = _visible_len(word)
+        if cur_parts and cur_w + 1 + ww > avail:
+            wrapped_chunks.append(" ".join(cur_parts))
+            cur_parts = [word]
+            cur_w = ww
+        else:
+            if cur_parts:
+                cur_w += 1
+            cur_parts.append(word)
+            cur_w += ww
+    if cur_parts:
+        wrapped_chunks.append(" ".join(cur_parts))
+
     lines: list[str] = []
-    for idx, chunk in enumerate(wrapped):
+    carry_sgr = ""
+    for idx, chunk in enumerate(wrapped_chunks):
         pfx = first_prefix if idx == 0 else sub_prefix
-        lines.append(pfx + _style_inline(chunk, acc=acc, dim=dim, code_sgr=code_sgr, rst=rst))
+        full_chunk = carry_sgr + chunk
+        carry_sgr = _active_sgr_trail(full_chunk)
+        end_rst = line_suffix or (rst if carry_sgr else "")
+        lines.append(pfx + full_chunk + end_rst)
     return lines
 
 
@@ -155,19 +217,13 @@ def render_markdown_ansi(
     is_light: bool = False,
 ) -> str:
     """Render Markdown to clean ANSI-styled terminal text without external tools."""
-    pal = theme or load_theme()
-    acc_hex = pal.get("ACCENT", "#8ec07c")
-    dim_hex = pal.get("FG_DARK", "#7d8b82")
-    bg_sel_hex = pal.get("BG_SELECTED", "#3d5343")
-
-    acc = ansi_fg(acc_hex)
-    dim = ansi_fg(dim_hex)
-    code_fg = ansi_fg("#b31d28" if is_light else "#e69875")
-    code_bg = _ansi_bg("#eef0f4" if is_light else bg_sel_hex)
-    code_sgr = f"{code_fg}{code_bg}"
-    h1_fg = ansi_fg("#1a1a1a" if not is_light and not is_dark_hex(acc_hex) else ("#ffffff" if is_light else pal.get("BG", "#1a1e1c")))
-    h1_bg = _ansi_bg(acc_hex)
-    rst = "\x1b[0m"
+    p = build_ansi_palette(theme, is_light=is_light)
+    acc = p["acc"]
+    dim = p["dim"]
+    code_sgr = p["code_sgr"]
+    h1_fg = p["h1_fg"]
+    h1_bg = p["h1_bg"]
+    rst = p["rst"]
 
     w = max(40, width)
     src_lines = text.replace("\r\n", "\n").replace("\r", "\n").splitlines()
@@ -185,9 +241,9 @@ def render_markdown_ansi(
             i += 1
             continue
 
-        # Fenced code block
+        # Fenced code block (CommonMark: backtick fence info string cannot contain backticks)
         fm = _FENCE_RE.match(line)
-        if fm:
+        if fm and not (fm.group(2)[0] == "`" and "`" in fm.group(3)):
             fc_char = fm.group(2)[0]
             fc_len = len(fm.group(2))
             lang = fm.group(3).strip().split()[0] if fm.group(3).strip() else ""
@@ -211,16 +267,22 @@ def render_markdown_ansi(
         hm = _HEADING_RE.match(line)
         if hm:
             lvl = len(hm.group(1))
-            title = _style_inline(hm.group(2).strip(), acc=acc, dim=dim, code_sgr=code_sgr, rst=rst)
             if out and out[-1] != "":
                 out.append("")
             if lvl == 1:
-                out.append(f"  \x1b[1m{h1_fg}{h1_bg} {title} {rst}")
-            elif lvl == 2:
-                out.append(f"  \x1b[1m{acc}{title}{rst}")
-                out.append(f"  {dim}{'─' * min(w - 4, max(4, _visible_len(title)))}{rst}")
+                h1_sgr = f"\x1b[1m{h1_fg}{h1_bg}"
+                title = _style_inline(
+                    hm.group(2).strip(), acc=acc, dim=dim, code_sgr=code_sgr, rst=rst, restore_sgr=h1_sgr,
+                )
+                out.append(f"  {h1_sgr} {title} {rst}")
             else:
-                out.append(f"  \x1b[1m{acc}{title}{rst}")
+                h_sgr = f"\x1b[1m{acc}"
+                title = _style_inline(
+                    hm.group(2).strip(), acc=acc, dim=dim, code_sgr=code_sgr, rst=rst, restore_sgr=h_sgr,
+                )
+                out.append(f"  {h_sgr}{title}{rst}")
+                if lvl == 2:
+                    out.append(f"  {dim}{'─' * min(w - 4, max(4, _visible_len(title)))}{rst}")
             i += 1
             continue
 
@@ -251,9 +313,8 @@ def render_markdown_ansi(
                 out.extend(_wrap_preserving_prefix(
                     qtext, w, f"  {dim}│{rst} \x1b[3m", f"  {dim}│{rst} \x1b[3m",
                     acc=acc, dim=dim, code_sgr=code_sgr, rst=rst,
+                    restore_sgr="\x1b[3m", line_suffix=rst,
                 ))
-                if out:
-                    out[-1] += rst
             i += 1
             continue
 

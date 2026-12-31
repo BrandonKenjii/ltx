@@ -25,7 +25,7 @@ local function resolve_png_target(raw, buf)
   if not target:lower():match("%.png$") then
     return nil
   end
-  target = vim.fn.expand(target)
+  target = vim.fs.normalize(target)
   if not target:find("^/") then
     local buf_name = vim.api.nvim_buf_get_name(buf)
     if buf_name ~= "" then
@@ -37,7 +37,6 @@ local function resolve_png_target(raw, buf)
     local cwd_rel = vim.fs.normalize(vim.fn.getcwd() .. "/" .. target)
     return vim.fn.filereadable(cwd_rel) == 1 and cwd_rel or nil
   end
-  target = vim.fs.normalize(target)
   return vim.fn.filereadable(target) == 1 and target or nil
 end
 
@@ -116,8 +115,13 @@ local function contains(span, row, col)
   if row == span.start_row and col < span.start_col then
     return false
   end
-  if row == span.end_row and col >= math.max(span.end_col, span.start_col + 1) then
-    return false
+  if row == span.end_row then
+    local max_end = (span.start_row == span.end_row)
+      and math.max(span.end_col, span.start_col + 1)
+      or math.max(span.end_col, 1)
+    if col >= max_end then
+      return false
+    end
   end
   return true
 end
@@ -188,9 +192,17 @@ function M.get_range_text(buf, line1, line2)
   local s = vim.api.nvim_buf_get_mark(buf, "<")
   local e = vim.api.nvim_buf_get_mark(buf, ">")
   local vmode = vim.fn.visualmode()
-  if line1 and line2 and s[1] == line1 and e[1] == line2 and vmode == "v" then
+  local last_cmd = vim.fn.histget(":", -1) or ""
+  local from_visual = (not line1 and not line2) or last_cmd:find("^%s*'<,'>") ~= nil
+  if from_visual and line1 and line2 and s[1] == line1 and e[1] == line2 and vmode == "v" then
     local end_line = vim.api.nvim_buf_get_lines(buf, e[1] - 1, e[1], false)[1] or ""
     local ecol = math.min(#end_line, e[2] + 1)
+    if e[2] < #end_line and vim.str_utf_end then
+      local ok_u, rem = pcall(vim.str_utf_end, end_line, e[2] + 1)
+      if ok_u and type(rem) == "number" and rem > 0 then
+        ecol = math.min(#end_line, e[2] + 1 + rem)
+      end
+    end
     local scol = math.max(0, s[2])
     if s[1] == e[1] and ecol < scol then
       scol, ecol = ecol, scol

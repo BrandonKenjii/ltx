@@ -102,3 +102,31 @@ def is_dark_hex(h: str) -> bool:
 def ansi_fg(h: str) -> str:
     r, g, b = hex_to_rgb(h)
     return f"\x1b[38;2;{r};{g};{b}m"
+
+
+def ansi_bg(h: str) -> str:
+    r, g, b = hex_to_rgb(h)
+    return f"\x1b[48;2;{r};{g};{b}m"
+
+
+def build_ansi_palette(theme: dict[str, str] | None = None, *, is_light: bool = False) -> dict[str, str]:
+    """Build shared ANSI styling escapes for Markdown and Typst terminal renderers."""
+    pal = theme or load_theme()
+    acc_hex = pal.get("ACCENT", DEFAULT_ACCENT)
+    dim_hex = pal.get("FG_DARK", DEFAULT_FG_DARK)
+    bg_sel_hex = pal.get("BG_SELECTED", DEFAULT_BORDER)
+
+    acc = ansi_fg(acc_hex)
+    dim = ansi_fg(dim_hex)
+    code_fg = ansi_fg("#b31d28" if is_light else "#e69875")
+    code_bg = ansi_bg("#eef0f4" if is_light else bg_sel_hex)
+    h1_fg = ansi_fg("#ffffff" if is_dark_hex(acc_hex) else "#1a1a1a")
+    h1_bg = ansi_bg(acc_hex)
+    return {
+        "acc": acc,
+        "dim": dim,
+        "code_sgr": f"{code_fg}{code_bg}",
+        "h1_fg": h1_fg,
+        "h1_bg": h1_bg,
+        "rst": "\x1b[0m",
+    }
