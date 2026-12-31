@@ -1,0 +1,16 @@
+% CircuiTikZ example — Series RLC Band-Pass Filter (`circuitikz` auto-detected).
+% Try:
+%   tikz examples/04-tikz-diagrams/circuit_rlc.tikz
+%   tikz --light -o /tmp/rlc.svg examples/04-tikz-diagrams/circuit_rlc.tikz
+
+\begin{circuitikz}[american, scale=1.05]
+  \draw
+    (0, 0) to[sV, l=$v_{\text{in}}(t)$] (0, 2.6)
+           to[L, l=$L$, i=$i(t)$] (2.8, 2.6)
+           to[C, l=$C$] (5.4, 2.6)
+           to[short, -*] (6.2, 2.6)
+           to[short, -o] (7.4, 2.6) node[right] {$v_{\text{out}}(t)$}
+    (6.2, 2.6) to[R, l=$R$] (6.2, 0)
+    (0, 0) -- (6.2, 0) node[ground] {}
+           to[short, *-o] (7.4, 0) node[right] {GND};
+\end{circuitikz}

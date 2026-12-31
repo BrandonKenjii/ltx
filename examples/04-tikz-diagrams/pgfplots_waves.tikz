@@ -1,0 +1,35 @@
+% PGFPlots example — Fourier partial sums converging to a square wave.
+% `pgfplots` is auto-detected and loaded automatically (no \usepackage needed!).
+% Try:
+%   tikz examples/04-tikz-diagrams/pgfplots_waves.tikz
+%   tikz -o /tmp/fourier.pdf examples/04-tikz-diagrams/pgfplots_waves.tikz
+
+\begin{axis}[
+  width=10.5cm, height=5.4cm,
+  axis lines=middle,
+  xlabel={$x$}, ylabel={$S_N(x)$},
+  xlabel style={anchor=west},
+  ylabel style={anchor=south},
+  xmin=-3.4, xmax=3.5,
+  ymin=-1.45, ymax=1.55,
+  xtick={-3.14159, -1.5708, 1.5708, 3.14159},
+  xticklabels={$-\pi$, $-\frac{\pi}{2}$, $\frac{\pi}{2}$, $\pi$},
+  grid=major,
+  grid style={dashed, ltxdim, opacity=0.35},
+  samples=220,
+  domain=-3.14159:3.14159,
+  legend pos=north west,
+  legend cell align=left,
+  legend style={draw=ltxborder, fill=ltxbg, fill opacity=0.85, text opacity=1, font=\scriptsize}
+]
+  \addplot[ltxdim, dashed, thick] {(4/pi)*sin(deg(x))};
+  \addlegendentry{$N = 1$}
+
+  \addplot[CornflowerBlue, thick]
+    {(4/pi)*(sin(deg(x)) + sin(deg(3*x))/3)};
+  \addlegendentry{$N = 3$}
+
+  \addplot[ltxaccent, very thick]
+    {(4/pi)*(sin(deg(x)) + sin(deg(3*x))/3 + sin(deg(5*x))/5 + sin(deg(7*x))/7)};
+  \addlegendentry{$N = 7$}
+\end{axis}

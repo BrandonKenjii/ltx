@@ -1,0 +1,18 @@
+% Demonstrates automatic dark-theme color adaptation for explicit `black` and `white`.
+% Compare all three modes:
+%   tikz examples/04-tikz-diagrams/dark_vs_light.tikz
+%   tikz --raw-colors examples/04-tikz-diagrams/dark_vs_light.tikz
+%   tikz --light examples/04-tikz-diagrams/dark_vs_light.tikz
+
+\begin{tikzpicture}[>=Stealth]
+  % Explicit `black` strokes & labels adapt to your dark theme foreground automatically,
+  % while `white` fills adapt to dark theme background (unless --raw-colors or --light is passed).
+  \draw[black, very thick, fill=white, rounded corners=5pt] (0, 0) rectangle (4.2, 1.5);
+  \node[black] at (2.1, 0.95) {\textbf{Theme-Adapted Box}};
+  \node[black, font=\small] at (2.1, 0.45) {$f(x) = e^{-x^2}$};
+
+  \draw[black, thick, ->] (4.2, 0.75) -- (5.5, 0.75) node[midway, above, font=\scriptsize] {map};
+
+  \draw[CornflowerBlue, very thick, fill=CornflowerBlue!20] (6.5, 0.75) circle (0.75);
+  \node[black] at (6.5, 0.75) {$\mathbb{R}^n$};
+\end{tikzpicture}

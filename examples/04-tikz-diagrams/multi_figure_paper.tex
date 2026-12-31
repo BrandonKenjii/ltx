@@ -1,0 +1,51 @@
+% Full LaTeX paper excerpt containing multiple figures.
+% `tikz` lifts preamble macros, colors, and libraries automatically and renders each figure!
+% Try:
+%   tikz examples/04-tikz-diagrams/multi_figure_paper.tex
+%   tikz -o /tmp/paper_fig.png examples/04-tikz-diagrams/multi_figure_paper.tex
+
+\documentclass[border=6pt]{article}
+\usepackage{amsmath,amssymb}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+
+\definecolor{signal}{HTML}{66B2FF}
+\definecolor{accent}{HTML}{8EC07C}
+\newcommand{\vect}[1]{\mathbf{#1}}
+
+\title{Two Figures Extracted Directly From a Paper}
+\author{ltx Example}
+
+\begin{document}
+
+\section{Vector Addition}
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[scale=1.25, >=Stealth]
+  \draw[->, very thick, signal] (0,0) -- (2.4, 0.5) node[midway, below right] {$\vect{u}$};
+  \draw[->, very thick, accent] (2.4, 0.5) -- (3.3, 2.0) node[midway, right] {$\vect{v}$};
+  \draw[->, very thick, IndianRed] (0,0) -- (3.3, 2.0) node[midway, above left] {$\vect{u} + \vect{v}$};
+  \draw[dashed, ltxdim] (0,0) -- (0.9, 1.5) -- (3.3, 2.0);
+\end{tikzpicture}
+\end{figure}
+
+\section{Directed 4-Cycle Graph}
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  v/.style={circle, draw=signal, fill=signal!18, thick, minimum size=0.85cm},
+  >=Stealth
+]
+  \node[v] (A) at (0, 1.8) {$v_1$};
+  \node[v] (B) at (2.4, 1.8) {$v_2$};
+  \node[v] (C) at (2.4, 0) {$v_3$};
+  \node[v] (D) at (0, 0) {$v_4$};
+  \draw[->, thick] (A) -- node[above, font=\scriptsize] {$w_{12}$} (B);
+  \draw[->, thick] (B) -- node[right, font=\scriptsize] {$w_{23}$} (C);
+  \draw[->, thick] (C) -- node[below, font=\scriptsize] {$w_{34}$} (D);
+  \draw[->, thick] (D) -- node[left, font=\scriptsize] {$w_{41}$} (A);
+  \draw[->, thick, dashed, accent] (A) -- node[above right, font=\scriptsize] {$w_{13}$} (C);
+\end{tikzpicture}
+\end{figure}
+
+\end{document}

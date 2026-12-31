@@ -1,0 +1,35 @@
+% Forest example — Conditional probability decision tree (`forest` auto-detected).
+% Try:
+%   tikz examples/04-tikz-diagrams/syntax_tree.tikz
+
+\begin{forest}
+  for tree={
+    rounded corners=3pt,
+    draw=ltxborder,
+    fill=ltxbg,
+    thick,
+    inner sep=5pt,
+    grow'=0,
+    parent anchor=east,
+    child anchor=west,
+    l sep=2.2cm,
+    s sep=12pt,
+    edge={-Stealth, thick, draw=ltxdim}
+  }
+  [Start, draw=ltxaccent
+    [{Disease ($D$)},
+      edge label={node[midway, above, sloped, font=\scriptsize] {$0.02$}}
+      [{Test $+$: $0.019$}, draw=MediumSeaGreen,
+        edge label={node[midway, above, sloped, font=\scriptsize] {$0.95$}}]
+      [{Test $-$: $0.001$}, draw=IndianRed,
+        edge label={node[midway, below, sloped, font=\scriptsize] {$0.05$}}]
+    ]
+    [{Healthy ($\neg D$)},
+      edge label={node[midway, below, sloped, font=\scriptsize] {$0.98$}}
+      [{Test $+$: $0.049$}, draw=DarkOrange,
+        edge label={node[midway, above, sloped, font=\scriptsize] {$0.05$}}]
+      [{Test $-$: $0.931$}, draw=CornflowerBlue,
+        edge label={node[midway, below, sloped, font=\scriptsize] {$0.95$}}]
+    ]
+  ]
+\end{forest}

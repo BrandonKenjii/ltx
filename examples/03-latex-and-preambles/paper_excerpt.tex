@@ -1,0 +1,62 @@
+% Complete LaTeX document demonstrating automatic preamble macro extraction
+% and \begin{document}...\end{document} body extraction in `texcat` / `ltx -f`.
+% Run with:
+%   texcat examples/03-latex-and-preambles/paper_excerpt.tex
+%   cat examples/03-latex-and-preambles/paper_excerpt.tex | texcat --tex
+
+\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb,mathtools}
+\usepackage{tikz-cd}
+
+% These macro declarations are automatically lifted by `texcat` for `.tex` files!
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Hilb}{\mathcal{H}}
+\newcommand{\bra}[1]{\langle #1 |}
+\newcommand{\ket}[1]{| #1 \rangle}
+\newcommand{\braket}[2]{\langle #1 \mid #2 \rangle}
+\DeclareMathOperator{\Spec}{Spec}
+\DeclareMathOperator{\Ker}{ker}
+\DeclareMathOperator{\Img}{im}
+\DeclarePairedDelimiter{\abs}{\lvert}{\rvert}
+
+\title{Spectral Decomposition Notes}
+\author{ltx Example}
+
+\begin{document}
+
+=== 1. Delimiter Styles & Lifted Macros ===
+
+Inline dollar math $T : \Hilb \to \Hilb$ and paren math \(\braket{\psi}{\phi} = \overline{\braket{\phi}{\psi}}\)
+both share the custom macros above, including paired delimiters $\abs{\lambda} \le \|T\|$ and operators $\Spec(T) \subset \R$.
+
+Bracket display math (`\[ ... \]`):
+\[
+  \hat{H}\ket{\psi_n} = E_n \ket{\psi_n}, \qquad \sum_{n=1}^\infty \ket{\psi_n}\bra{\psi_n} = I_{\Hilb}
+\]
+
+=== 2. Standard AMS Environments (`align*`, `gather*`, `cases`) ===
+
+\begin{align*}
+  \frac{d}{dt}\braket{\psi(t)}{\psi(t)}
+    &= \braket{\dot{\psi}}{\psi} + \braket{\psi}{\dot{\psi}} \\
+    &= \frac{i}{\hbar}\braket{\hat{H}\psi}{\psi} - \frac{i}{\hbar}\braket{\psi}{\hat{H}\psi} = 0
+\end{align*}
+
+Piecewise indicator and multi-line `gather*`:
+\begin{gather*}
+  \chi_A(x) = \begin{cases} 1, & x \in A, \\ 0, & x \notin A, \end{cases} \\
+  \dim(\Ker T) + \dim(\Img T) = \dim V
+\end{gather*}
+
+=== 3. Embedded Commutative Diagram (`tikzcd`) ===
+
+\begin{tikzcd}[row sep=large, column sep=large]
+  V \arrow[r, "T"] \arrow[d, "\pi"'] & W \\
+  V / \Ker T \arrow[r, "\sim"'] & \Img T \arrow[u, hook]
+\end{tikzcd}
+
+=== 4. Escaped Dollar Signs & Currency Stay Safe ===
+
+Computing the spectrum costs \$0 and saves $50 on textbook software!
+
+\end{document}

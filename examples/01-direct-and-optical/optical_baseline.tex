@@ -1,0 +1,47 @@
+% Optical font matching, sub-cell baseline alignment, and stroke-weight test sheet.
+% Compare modes side-by-side:
+%   texcat examples/01-direct-and-optical/optical_baseline.tex
+%   texcat --no-optical examples/01-direct-and-optical/optical_baseline.tex
+%   texcat --font euler examples/01-direct-and-optical/optical_baseline.tex
+%   texcat --font sfmath examples/01-direct-and-optical/optical_baseline.tex
+%   texcat --weight 1.6 examples/01-direct-and-optical/optical_baseline.tex
+
+\documentclass[12pt]{article}
+\usepackage{amsmath,amssymb}
+\usepackage[dvipsnames,svgnames]{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta}
+
+\begin{document}
+
+\section*{Optical Font \& Sub-Cell Baseline Alignment}
+
+Single-cell rhythm: variables $x$, $y$, $z$, $g$, $p$, and $q$ occupy tight inline widths.
+
+X-height and cap-height match against terminal monospace: Hx $Hx$ Hx, axg $axg$ axg, pqy $pqy$ pqy.
+
+Shared baseline across ascenders, descenders, subscripts, and superscripts:
+$a$, $g$, $p$, $h$, $k$, $x_0$, $e^{i\pi}$, and $f(x_0) + g(y_1) = p_k^2$.
+
+Delicate strokes boosted by automatic alpha-gamma stroke weight:
+$\alpha + \beta = \gamma$, $\sqrt{x^2 + y^2}$, $\frac{a}{b} \le \frac{c}{d}$, $x \in \mathbb{R}^n$.
+
+Tall inline math automatically promotes across multiple rows instead of squashing:
+$M = \begin{pmatrix} 1 & 0 & 2 \\ 0 & 3 & 0 \\ 4 & 0 & 5 \end{pmatrix}$ stays crisp.
+
+Display equation (optical scaling relative to terminal cell height):
+\begin{equation*}
+  \Gamma(z) = \int_0^\infty t^{z-1} e^{-t}\,dt, \qquad
+  \zeta(s) = \sum_{n=1}^\infty \frac{1}{n^s} = \prod_{p\text{ prime}} \frac{1}{1 - p^{-s}}
+\end{equation*}
+
+% Translucent fills stay untouched by automatic stroke-weight compensation (only explicit --weight affects fills).
+\begin{tikzpicture}[>=Stealth]
+  \foreach \op/\i in {0.15/0, 0.35/1, 0.55/2, 0.75/3, 1.00/4} {
+    \fill[CornflowerBlue, fill opacity=\op, draw=CornflowerBlue, draw opacity=1, thick, rounded corners=3pt]
+      (\i*1.6, 0) rectangle ++(1.3, 0.8);
+    \node[below, font=\small] at (\i*1.6 + 0.65, -0.08) {$\alpha=\op$};
+  }
+\end{tikzpicture}
+
+\end{document}

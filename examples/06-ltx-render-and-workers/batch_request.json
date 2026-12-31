@@ -1,0 +1,27 @@
+{
+  "fg": "#e3dcc8",
+  "font": "auto",
+  "preamble": "\\newcommand{\\RR}{\\mathbb{R}}\\newcommand{\\norm}[1]{\\lVert #1 \\rVert}",
+  "items": [
+    {
+      "expr": "e^{i\\pi} + 1 = 0",
+      "display": true,
+      "dpi": 240
+    },
+    {
+      "expr": "x \\in \\RR^n, \\; \\norm{x}_2 = \\sqrt{\\sum_{i=1}^n x_i^2}",
+      "display": false,
+      "dpi": 180
+    },
+    {
+      "expr": "\\int_{-\\infty}^{\\infty} e^{-x^2}\\,dx = \\sqrt{\\pi}",
+      "display": true,
+      "dpi": 240
+    },
+    {
+      "expr": "\\frac{\\cancel{(x-1)}(x+2)}{\\cancel{(x-1)}} = x + 2",
+      "display": true,
+      "dpi": 240
+    }
+  ]
+}

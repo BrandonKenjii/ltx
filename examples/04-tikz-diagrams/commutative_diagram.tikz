@@ -1,0 +1,11 @@
+% Commutative diagram (`tikzcd`) — Universal Property of a Quotient Group.
+% Try:
+%   tikz examples/04-tikz-diagrams/commutative_diagram.tikz
+%   tikz -o /tmp/quotient.svg examples/04-tikz-diagrams/commutative_diagram.tikz
+
+\begin{tikzcd}[row sep=2.6em, column sep=3.4em]
+  N \arrow[r, hook, "\iota"] &
+  G \arrow[r, "\varphi"] \arrow[d, two heads, "\pi"'] &
+  H \\
+  & G / N \arrow[ur, dashed, "\exists!\,\bar{\varphi}"'] &
+\end{tikzcd}

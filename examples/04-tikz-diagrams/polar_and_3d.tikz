@@ -1,0 +1,41 @@
+% Multi-diagram TikZ file demonstrating lifted library directives & auto-detected packages:
+%   1) `polaraxis` via `\usepgfplotslibrary{polar}` (`pgfplots` auto-detected)
+%   2) 3D spherical coordinates via `tikz-3dplot` (auto-detected)
+% When exporting with `tikz -o out.png`, `tikz` automatically writes `out-1.png` and `out-2.png`!
+
+\usepgfplotslibrary{polar}
+\tdplotsetmaincoords{68}{118}
+
+% Diagram 1: Polar Rose Curve r = cos(3*theta)
+\begin{polaraxis}[
+  width=6.2cm,
+  grid=major,
+  grid style={dashed, ltxdim, opacity=0.35},
+  xtick={0, 60, 120, 180, 240, 300},
+  ytick={0.5, 1.0},
+  ymax=1.15,
+  title={$r(\theta) = \cos(3\theta)$},
+  title style={font=\small}
+]
+  \addplot[ltxaccent, very thick, domain=0:360, samples=200] {cos(3*x)};
+\end{polaraxis}
+
+% Diagram 2: Spherical coordinates (r, theta, phi) using `tikz-3dplot`
+\begin{tikzpicture}[scale=2.2, tdplot_main_coords, >=Stealth]
+  \draw[->, ltxdim, thick] (0,0,0) -- (1.25,0,0) node[anchor=north east] {$x$};
+  \draw[->, ltxdim, thick] (0,0,0) -- (0,1.25,0) node[anchor=north west] {$y$};
+  \draw[->, ltxdim, thick] (0,0,0) -- (0,0,1.25) node[anchor=south] {$z$};
+
+  \pgfmathsetmacro{\rvec}{1.0}
+  \pgfmathsetmacro{\thetavec}{46}
+  \pgfmathsetmacro{\phivec}{52}
+  \tdplotsetcoord{P}{\rvec}{\thetavec}{\phivec}
+
+  \draw[very thick, ->, ltxaccent] (0,0,0) -- (P) node[above right] {$P(r,\theta,\phi)$};
+  \draw[dashed, CornflowerBlue] (0,0,0) -- (Pxy);
+  \draw[dashed, CornflowerBlue] (Pxy) -- (P);
+
+  \tdplotdrawarc[->, DarkOrange, thick]{(0,0,0)}{0.38}{0}{\phivec}{anchor=north}{$\phi$}
+  \tdplotsetthetaplanecoords{\phivec}
+  \tdplotdrawarc[tdplot_rotated_coords, ->, IndianRed, thick]{(0,0,0)}{0.42}{0}{\thetavec}{anchor=south west}{$\theta$}
+\end{tikzpicture}

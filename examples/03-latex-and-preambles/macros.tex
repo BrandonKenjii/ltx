@@ -1,0 +1,19 @@
+% Reusable external LaTeX macro preamble for `ltx`, `texcat`, `texmd`, `ltx-render`, and `tikz`.
+% Usage:
+%   texcat -p examples/03-latex-and-preambles/macros.tex ...
+%   texmd  -p examples/03-latex-and-preambles/macros.tex ...
+%   ltx-render -p examples/03-latex-and-preambles/macros.tex '\inner{f}{g}' -o out.png
+% Or copy to ~/.config/ltx/preamble.tex to load globally in every session.
+
+\newcommand{\RR}{\mathbb{R}}
+\newcommand{\CC}{\mathbb{C}}
+\newcommand{\ZZ}{\mathbb{Z}}
+\newcommand{\EE}{\mathbb{E}}
+\newcommand{\dd}{\,\mathrm{d}}
+\newcommand{\norm}[1]{\left\lVert #1 \right\rVert}
+\newcommand{\inner}[2]{\left\langle #1, #2 \right\rangle}
+\newcommand{\pdv}[2]{\frac{\partial #1}{\partial #2}}
+\DeclareMathOperator{\Var}{Var}
+\DeclareMathOperator{\Tr}{Tr}
+\DeclareMathOperator{\rank}{rank}
+\DeclareMathOperator{\spn}{span}

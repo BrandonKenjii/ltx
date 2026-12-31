@@ -1,0 +1,43 @@
+% Theme-synced architecture diagram using built-in `ltxfg`, `ltxbg`, `ltxaccent`, `ltxdim`, `ltxborder`.
+% Try live-reloading while editing colors or nodes:
+%   tikz --watch examples/04-tikz-diagrams/theme_flowchart.tikz
+% Or export as a rounded card:
+%   tikz --card -o /tmp/flowchart.png examples/04-tikz-diagrams/theme_flowchart.tikz
+
+\usetikzlibrary{shapes.geometric,fit,backgrounds}
+
+\tikzset{
+  stage/.style={
+    rectangle, rounded corners=4pt, thick,
+    minimum width=2.2cm, minimum height=0.95cm,
+    align=center, draw=ltxborder, fill=ltxbg, text=ltxfg
+  },
+  accentstage/.style={
+    stage, draw=ltxaccent, very thick, fill=ltxaccent!14
+  },
+  decision/.style={
+    diamond, aspect=1.8, thick, inner sep=2pt,
+    align=center, draw=ltxaccent, fill=ltxbg, text=ltxfg, font=\small
+  },
+  flow/.style={-Stealth, thick, draw=ltxdim},
+  hitflow/.style={-Stealth, thick, draw=ltxaccent}
+}
+
+\begin{tikzpicture}[node distance=1.0cm and 1.15cm]
+  \node[stage] (in) {Input\\{\scriptsize \texttt{.md} / \texttt{.tex} / \texttt{.typ}}};
+  \node[stage, right=of in] (scan) {Smart\\Scanner};
+  \node[decision, right=of scan] (cache) {Cache\\hit?};
+  \node[stage, below=1.0cm of cache] (compile) {Worker\\Compile};
+  \node[accentstage, right=1.35cm of cache] (kitty) {Kitty\\Graphics};
+
+  \draw[flow] (in) -- (scan);
+  \draw[flow] (scan) -- (cache);
+  \draw[hitflow] (cache) -- node[above, font=\scriptsize, text=ltxaccent] {yes} (kitty);
+  \draw[flow] (cache) -- node[right, font=\scriptsize, text=ltxdim] {no} (compile);
+  \draw[flow, rounded corners=6pt] (compile.east) -| (kitty.south);
+
+  \begin{scope}[on background layer]
+    \node[draw=ltxborder, dashed, rounded corners=6pt, inner sep=10pt,
+          fit=(scan)(cache)(compile), label={[font=\scriptsize, text=ltxdim]above:ltx pipeline}] {};
+  \end{scope}
+\end{tikzpicture}
