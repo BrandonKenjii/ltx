@@ -1,4 +1,4 @@
-# ltx — Complete Reference (v0.2.0)
+# ltx — Complete Reference (v0.2.1)
 
 > `ltx` is an open-source (MIT) suite of theme-synced inline LaTeX, Typst, and TikZ rendering tools for the Kitty graphics protocol and Neovim.
 
@@ -6,7 +6,7 @@
 - **Note-Taking Guide:** https://brandonkenjii.github.io/ltx/guide.html
 - **Repository:** https://github.com/BrandonKenjii/ltx
 - **Releases:** https://github.com/BrandonKenjii/ltx/releases
-- **Latest version:** `0.2.0`
+- **Latest version:** `0.2.1`
 - **License:** MIT
 - **Author:** Brandon (tangbrandonk@gmail.com)
 
@@ -75,7 +75,7 @@ sudo pacman -Sy ltx
 ```
 
 AUR (when configured): `yay -S ltx` or `paru -S ltx-git`.
-Direct release package: `sudo pacman -U <url-to-ltx-0.2.0-1-any.pkg.tar.zst>` from https://github.com/BrandonKenjii/ltx/releases.
+Direct release package: `sudo pacman -U <url-to-ltx-0.2.1-1-any.pkg.tar.zst>` from https://github.com/BrandonKenjii/ltx/releases.
 
 ### Debian / Ubuntu (apt — GPG-signed repository)
 
@@ -86,7 +86,7 @@ echo "deb [signed-by=/etc/apt/keyrings/ltx.gpg] https://brandonkenjii.github.io/
 sudo apt update && sudo apt install ltx
 ```
 
-Direct `.deb`: download `ltx_0.2.0-1_all.deb` from GitHub Releases and run `sudo apt install ./ltx_0.2.0-1_all.deb`.
+Direct `.deb`: download `ltx_0.2.1-1_all.deb` from GitHub Releases and run `sudo apt install ./ltx_0.2.1-1_all.deb`.
 
 ### From Source
 

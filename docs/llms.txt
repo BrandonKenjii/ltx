@@ -2,11 +2,11 @@
 
 > Theme-synced math and science note-taking toolkit for Kitty terminals and Neovim supporting LaTeX, Typst, and TikZ—with optical baseline matching, Obsidian-style Markdown callouts and wikilinks, equation numbering, shared vault preambles, live `--watch`, searchable `--pager`, Ask AI study commands (`:save-note`, `:quiz`, `:cards`), and GPG-signed APT/Pacman packages.
 
-`ltx` (v0.2.0, MIT license) solves the problem of rendering crisp, theme-matched mathematical equations and technical diagrams directly inside the terminal and Neovim using the Kitty graphics protocol. It supports LaTeX (via fast precompiled `latex` + `dvipng`, or `pdflatex` + Ghostscript for rich packages/TikZ), Typst (via `typst compile` for math and fenced snippets), and TikZ/PGFPlots/CircuiTikZ/Forest/tikz-cd diagrams.
+`ltx` (v0.2.1, MIT license) solves the problem of rendering crisp, theme-matched mathematical equations and technical diagrams directly inside the terminal and Neovim using the Kitty graphics protocol. It supports LaTeX (via fast precompiled `latex` + `dvipng`, or `pdflatex` + Ghostscript for rich packages/TikZ), Typst (via `typst compile` for math and fenced snippets), and TikZ/PGFPlots/CircuiTikZ/Forest/tikz-cd diagrams.
 
 ## Core Facts
 
-- Latest version: `0.2.0`
+- Latest version: `0.2.1`
 - License: MIT
 - Repository: https://github.com/BrandonKenjii/ltx
 - Website: https://brandonkenjii.github.io/ltx/

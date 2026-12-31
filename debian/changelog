@@ -1,3 +1,21 @@
+ltx (0.2.1-1) unstable; urgency=medium
+
+  * Add Markdown and Typst note-taking workflows: YAML frontmatter cards,
+    Obsidian-style callouts, task checkboxes, wikilinks, equation labels and
+    cross-references, styled `.typ` viewing, upward-discovered shared
+    `preamble.typ`/`preamble.tex`, printable `.typ` to PDF handout export,
+    live `--watch`, searchable `--pager`, and Ask AI study commands
+    (`:save-note`, `:append`, `:quiz`, `:cards`).
+  * Add single-pass exact Typst baseline alignment, span-level conceal and
+    diagnostics in `ltx.nvim`, an `examples/` feature tour, and the GitHub
+    Pages documentation site.
+  * Audit and harden all four tools (`ltx-render`, `ltx`, `tikz`, `ltx.nvim`):
+    atomic disk cache writes, stricter TeX/Typst validation and temp cleanup,
+    scanner and worker reliability fixes, modularized `tikz` PDF patching and
+    plot caching, and `ltx.nvim` preview/split fixes.
+
+ -- Brandon <tangbrandonk@gmail.com>  Thu, 31 Dec 2026 12:26:00 -0700
+
 ltx (0.2.0-1) unstable; urgency=medium
 
   * Add Typst math and snippet support across ltx CLI, filter, markdown,

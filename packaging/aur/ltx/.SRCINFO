@@ -1,6 +1,6 @@
 pkgbase = ltx
 	pkgdesc = Theme-synced inline LaTeX and TikZ renderer for the Kitty graphics protocol
-	pkgver = 0.2.0
+	pkgver = 0.2.1
 	pkgrel = 1
 	url = https://github.com/BrandonKenjii/ltx
 	arch = any
@@ -17,7 +17,7 @@ pkgbase = ltx
 	optdepends = xclip: copy rendered PNGs to X11 clipboard
 	optdepends = kitty: native Kitty graphics protocol terminal
 	optdepends = neovim: auto-loads the bundled ltx.nvim plugin
-	source = ltx-0.2.0.tar.gz::https://github.com/BrandonKenjii/ltx/archive/refs/tags/v0.2.0.tar.gz
+	source = ltx-0.2.1.tar.gz::https://github.com/BrandonKenjii/ltx/archive/refs/tags/v0.2.1.tar.gz
 	sha256sums = 7705d02913a3ae037e3e70ac5f4b013d44aac739a00504474639ee54ecd8a2ea
 
 pkgname = ltx
